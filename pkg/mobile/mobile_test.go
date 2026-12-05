@@ -17,6 +17,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	core "github.com/wencaiwulue/sship/pkg/engine"
+	"github.com/wencaiwulue/sship/pkg/peer"
 )
 
 func TestRingBuffer(t *testing.T) {
@@ -143,6 +144,7 @@ func (l *recordingListener) OnDisconnected(string) {
 	l.mu.Unlock()
 	close(l.disconnected)
 }
+func (l *recordingListener) OnPeerUpdate(string, string) {}
 func (l *recordingListener) snapshot() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -260,6 +262,7 @@ func (l *reentrantStopListener) OnDisconnected(string) {
 	l.disconnectOnce.Do(func() { close(l.disconnectedCalled) })
 	l.disconnectedStop <- l.engine.Stop()
 }
+func (l *reentrantStopListener) OnPeerUpdate(string, string) {}
 
 func TestEngineStopReentrantFromOnConnected(t *testing.T) {
 	original := newFileConn
@@ -424,6 +427,146 @@ func TestPrepareNilConfig(t *testing.T) {
 	t.Cleanup(func() { _ = e.Stop() })
 	if _, err := e.Prepare(nil, nil); err == nil {
 		t.Fatal("expected error for nil config")
+	}
+}
+
+type peerUpdate struct {
+	address string
+	err     string
+}
+
+type peerEventListener struct {
+	updates chan peerUpdate
+}
+
+func (l *peerEventListener) OnConnected()          {}
+func (l *peerEventListener) OnDisconnected(string) {}
+func (l *peerEventListener) OnPeerUpdate(address, err string) {
+	l.updates <- peerUpdate{address: address, err: err}
+}
+
+func startPeerMobileEngine(t *testing.T, cfg *MobileConfig) (*Engine, *fakeCoreEngine, *peerEventListener) {
+	t.Helper()
+	originalNewFileConn := newFileConn
+	t.Cleanup(func() { newFileConn = originalNewFileConn })
+	left, right := net.Pipe()
+	newFileConn = func(int, int) (net.Conn, error) { return left, nil }
+	coreEngine := &fakeCoreEngine{done: make(chan struct{})}
+	e := NewEngine()
+	e.eng = coreEngine
+	t.Cleanup(func() {
+		_ = e.Stop()
+		_ = right.Close()
+	})
+	if _, err := e.Prepare(cfg, nil); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	listener := &peerEventListener{updates: make(chan peerUpdate, 4)}
+	if err := e.Start(7, 1500, listener); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return e, coreEngine, listener
+}
+
+func waitPeerUpdate(t *testing.T, listener *peerEventListener) peerUpdate {
+	t.Helper()
+	select {
+	case update := <-listener.updates:
+		return update
+	case <-time.After(time.Second):
+		t.Fatal("peer status callback was not delivered")
+		return peerUpdate{}
+	}
+}
+
+func TestPeerConfigForwardingAndAddressUpdate(t *testing.T) {
+	e, coreEngine, listener := startPeerMobileEngine(t, &MobileConfig{
+		Addr: "test.invalid:22", User: "alice",
+		PeerSharing: true, ClientID: "profile-id", DisplayName: "Phone",
+		PreferredAddress: "198.18.0.41",
+	})
+	options := coreEngine.runtime.Peer
+	if options == nil {
+		t.Fatal("peer sharing was not forwarded to the engine runtime")
+	}
+	if !options.Enabled || options.ClientID != "profile-id" || options.DisplayName != "Phone" ||
+		options.PreferredAddress != "198.18.0.41" {
+		t.Fatalf("peer options = %+v, want enabled forwarded config", options)
+	}
+	if options.OnUpdate == nil {
+		t.Fatal("peer status callback is missing")
+	}
+
+	options.OnUpdate(peer.Status{Address: "198.18.0.42", Pool: "198.18.0.0/16"})
+
+	update := waitPeerUpdate(t, listener)
+	if update.address != "198.18.0.42" || update.err != "" {
+		t.Fatalf("peer update = %+v, want assigned address", update)
+	}
+	if got := e.PeerAddress(); got != "198.18.0.42" {
+		t.Fatalf("PeerAddress() = %q, want 198.18.0.42", got)
+	}
+}
+
+func TestPeerSharingDisabledDoesNotRegister(t *testing.T) {
+	_, coreEngine, _ := startPeerMobileEngine(t, &MobileConfig{
+		Addr: "test.invalid:22", User: "alice", PeerSharing: false,
+		ClientID: "profile-id", PreferredAddress: "198.18.0.41",
+	})
+	if coreEngine.runtime.Peer != nil {
+		t.Fatalf("disabled peer sharing produced options: %+v", coreEngine.runtime.Peer)
+	}
+}
+
+func TestPeerRegistrationFailureDoesNotDisconnectCore(t *testing.T) {
+	e, coreEngine, listener := startPeerMobileEngine(t, &MobileConfig{
+		Addr: "test.invalid:22", User: "alice", PeerSharing: true, ClientID: "profile-id",
+	})
+	registrationErr := errors.New("duplicate_client: client is already active")
+	coreEngine.runtime.Peer.OnUpdate(peer.Status{Err: registrationErr})
+
+	update := waitPeerUpdate(t, listener)
+	if update.address != "" || !strings.Contains(update.err, "duplicate_client") {
+		t.Fatalf("peer error update = %+v", update)
+	}
+	if got := e.PeerAddress(); got != "" {
+		t.Fatalf("PeerAddress() after failed registration = %q, want empty", got)
+	}
+	select {
+	case <-coreEngine.done:
+		t.Fatal("peer registration failure closed the core VPN")
+	default:
+	}
+	if got := coreEngine.closeCalls.Load(); got != 0 {
+		t.Fatalf("peer registration failure called core Close %d time(s)", got)
+	}
+	if logs := GetLogs(); !strings.Contains(logs, "peer registration failed") ||
+		!strings.Contains(logs, "duplicate_client") {
+		t.Fatalf("peer registration failure was not logged: %q", logs)
+	}
+}
+
+func TestPeerResetLeaseClearsAddressSnapshot(t *testing.T) {
+	e, coreEngine, listener := startPeerMobileEngine(t, &MobileConfig{
+		Addr: "test.invalid:22", User: "alice", PeerSharing: true, ClientID: "profile-id",
+		PreferredAddress: "198.18.0.41",
+	})
+	coreEngine.runtime.Peer.OnUpdate(peer.Status{Address: "198.18.0.41"})
+	_ = waitPeerUpdate(t, listener)
+
+	e.ResetPeerLease()
+	if got := e.PeerAddress(); got != "" {
+		t.Fatalf("PeerAddress() after reset = %q, want empty", got)
+	}
+
+	// A reconnect requests and publishes a fresh address rather than retaining
+	// the reset lease. The Android service also clears the durable profile field.
+	coreEngine.runtime.Peer.OnUpdate(peer.Status{Address: "198.18.0.99"})
+	if got := e.PeerAddress(); got != "198.18.0.99" {
+		t.Fatalf("PeerAddress() after new assignment = %q, want 198.18.0.99", got)
+	}
+	if update := waitPeerUpdate(t, listener); update.address != "198.18.0.99" || update.err != "" {
+		t.Fatalf("new assignment update = %+v", update)
 	}
 }
 
@@ -670,8 +813,9 @@ func TestInstallLogHookIdempotent(t *testing.T) {
 
 type noopListener struct{}
 
-func (noopListener) OnConnected()          {}
-func (noopListener) OnDisconnected(string) {}
+func (noopListener) OnConnected()                {}
+func (noopListener) OnDisconnected(string)       {}
+func (noopListener) OnPeerUpdate(string, string) {}
 
 type noopProtector struct{}
 

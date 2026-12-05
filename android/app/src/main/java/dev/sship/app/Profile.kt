@@ -28,6 +28,8 @@ data class Profile(
     // Package names of apps whose traffic bypasses the VPN entirely (banking
     // apps and others that refuse to work behind a VPN interface).
     val excludedApps: List<String> = emptyList(),
+    val peerSharing: Boolean = true,
+    val preferredPeerAddress: String = "",
 ) {
     // Display name is deliberately optional. Older editors could save it empty,
     // so every display surface falls back to the stable, useful SSH address.
@@ -53,6 +55,7 @@ data class Profile(
         put("hostKeyPin", hostKeyPin)
         put("generation", generation)
         put("mode", mode); put("pac", pac); put("port", port); put("stack", stack); put("installServer", installServer); put("excludedApps", org.json.JSONArray(excludedApps))
+        put("peerSharing", peerSharing); put("preferredPeerAddress", preferredPeerAddress)
     }
 
     companion object {
@@ -92,6 +95,8 @@ data class Profile(
                     val arr = o.optJSONArray("excludedApps")
                     if (arr == null) emptyList() else List(arr.length()) { arr.getString(it) }
                 },
+                peerSharing = o.optBoolean("peerSharing", true),
+                preferredPeerAddress = o.optString("preferredPeerAddress", ""),
             )
         }
     }

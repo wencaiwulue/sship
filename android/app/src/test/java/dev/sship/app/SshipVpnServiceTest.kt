@@ -54,4 +54,40 @@ class SshipVpnServiceTest {
         assertTrue(service.humanReason(changed).contains("reconnect", ignoreCase = true))
         assertTrue(service.humanReason(deleted).contains("reconnect", ignoreCase = true))
     }
+
+    @Test
+    fun stalePeerCallbackCannotUpdateNewerConnectGeneration() {
+        val oldOwner = Any()
+        val newOwner = Any()
+        val currentIdentity = PeerCallbackIdentity(newOwner, "new-profile", generation = 2)
+        val staleIdentity = PeerCallbackIdentity(oldOwner, "old-profile", generation = 1)
+        val newerState = VpnState.Connected(
+            profileName = "new-profile", since = 20,
+            peerAddress = "198.18.0.20", peerError = null,
+        )
+
+        val updated = applyPeerStatus(
+            newerState, currentIdentity, staleIdentity,
+            address = "198.18.0.10", error = "stale failure",
+        )
+
+        assertEquals(newerState, updated)
+    }
+
+    @Test
+    fun peerFailureUpdatesConnectedStatusWithoutReplacingVpnLifecycle() {
+        val owner = Any()
+        val identity = PeerCallbackIdentity(owner, "profile-id", generation = 1)
+        val connected = VpnState.Connected("Phone", since = 20, peerAddress = "198.18.0.20")
+
+        val updated = applyPeerStatus(
+            connected, identity, identity, address = "", error = "duplicate_client: already active",
+        )
+
+        val peerState = updated as VpnState.Connected
+        assertEquals(connected.since, peerState.since)
+        assertEquals(null, peerState.peerAddress)
+        assertEquals("duplicate_client: already active", peerState.peerError)
+    }
+
 }

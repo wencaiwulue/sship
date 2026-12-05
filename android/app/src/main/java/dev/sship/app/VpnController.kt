@@ -12,7 +12,12 @@ sealed interface VpnState {
     data object Disconnected : VpnState
     data class Preparing(val profileName: String) : VpnState
     data class Connecting(val profileName: String) : VpnState
-    data class Connected(val profileName: String, val since: Long) : VpnState
+    data class Connected(
+        val profileName: String,
+        val since: Long,
+        val peerAddress: String? = null,
+        val peerError: String? = null,
+    ) : VpnState
     data class Reconnecting(val profileName: String, val attempt: Int) : VpnState
     data class Failed(val reason: String) : VpnState
 }
@@ -33,5 +38,11 @@ object VpnController {
 
     fun disconnect(ctx: Context) {
         ctx.startService(Intent(ctx, SshipVpnService::class.java).setAction(SshipVpnService.ACTION_DISCONNECT))
+    }
+
+    fun resetPeerLease(ctx: Context) {
+        ctx.startService(
+            Intent(ctx, SshipVpnService::class.java).setAction(SshipVpnService.ACTION_RESET_PEER_LEASE),
+        )
     }
 }
