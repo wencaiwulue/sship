@@ -1,0 +1,463 @@
+package peer
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/yamux"
+	"go.uber.org/goleak"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+
+	"github.com/wencaiwulue/sship/pkg/netstack"
+)
+
+const peerClientTestTimeout = 2 * time.Second
+
+type peerClientFixture struct {
+	client        *Client
+	clientSession *yamux.Session
+	serverSession *yamux.Session
+	requests      chan RegisterRequest
+	statuses      chan Status
+	serverErrors  chan error
+	serverDone    chan struct{}
+}
+
+func newPeerClientFixture(t *testing.T, options Options, respond func(RegisterRequest) *RegisterResponse) *peerClientFixture {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	newSession := func(conn net.Conn, server bool) *yamux.Session {
+		cfg := yamux.DefaultConfig()
+		cfg.EnableKeepAlive = false
+		cfg.StreamCloseTimeout = 0
+		cfg.ConnectionWriteTimeout = peerClientTestTimeout
+		var session *yamux.Session
+		var err error
+		if server {
+			session, err = yamux.Server(conn, cfg)
+		} else {
+			session, err = yamux.Client(conn, cfg)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+	fixture := &peerClientFixture{
+		clientSession: newSession(clientConn, false),
+		serverSession: newSession(serverConn, true),
+		requests:      make(chan RegisterRequest, 1),
+		statuses:      make(chan Status, 4),
+		serverErrors:  make(chan error, 1),
+		serverDone:    make(chan struct{}),
+	}
+	options.OnUpdate = func(status Status) { fixture.statuses <- status }
+	fixture.client = newClient(context.Background(), fixture.clientSession, options)
+
+	go func() {
+		defer close(fixture.serverDone)
+		stream, err := fixture.serverSession.Accept()
+		if err != nil {
+			fixture.serverErrors <- err
+			return
+		}
+		defer stream.Close()
+		var protocol [1]byte
+		if _, err := io.ReadFull(stream, protocol[:]); err != nil {
+			fixture.serverErrors <- err
+			return
+		}
+		if protocol[0] != ProtoControl {
+			fixture.serverErrors <- errors.New("first stream is not a control stream")
+			return
+		}
+		var request RegisterRequest
+		if err := ReadControlMessage(stream, &request); err != nil {
+			fixture.serverErrors <- err
+			return
+		}
+		fixture.requests <- request
+		response := respond(request)
+		if response == nil {
+			// Withhold the response until the client times out and closes control.
+			_, _ = io.Copy(io.Discard, stream)
+			return
+		}
+		if err := WriteControlMessage(stream, response); err != nil {
+			fixture.serverErrors <- err
+			return
+		}
+		if response.Error == nil {
+			// A successful registration control stream remains open for the lease.
+			_, _ = io.Copy(io.Discard, stream)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = fixture.client.Close()
+		_ = fixture.clientSession.Close()
+		_ = fixture.serverSession.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		select {
+		case <-fixture.serverDone:
+		case <-time.After(peerClientTestTimeout):
+			t.Error("fake registration server did not exit")
+		}
+	})
+	return fixture
+}
+
+func successfulRegistration(RegisterRequest) *RegisterResponse {
+	return &RegisterResponse{
+		Version: ControlProtocolVersion, VirtualAddress: "198.18.0.23", PeerAddressPool: "198.18.0.0/16",
+	}
+}
+
+func waitPeerStatus(t *testing.T, fixture *peerClientFixture) Status {
+	t.Helper()
+	select {
+	case status := <-fixture.statuses:
+		return status
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake registration server: %v", err)
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("timed out waiting for registration status")
+	}
+	return Status{}
+}
+
+func assertOnePeerStatus(t *testing.T, fixture *peerClientFixture) {
+	t.Helper()
+	select {
+	case status := <-fixture.statuses:
+		t.Fatalf("unexpected extra status update: %+v", status)
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake registration server: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestPeerClientRegistrationSuccess(t *testing.T) {
+	fixture := newPeerClientFixture(t, Options{
+		Enabled: true, ClientID: "client-1", DisplayName: "laptop", PreferredAddress: "198.18.0.23",
+	}, successfulRegistration)
+
+	status := waitPeerStatus(t, fixture)
+	if status.Err != nil || status.Address != "198.18.0.23" || status.Pool != "198.18.0.0/16" {
+		t.Fatalf("status = %+v, want successful assignment", status)
+	}
+	request := <-fixture.requests
+	if request.Version != ControlProtocolVersion || request.ClientID != "client-1" || request.DisplayName != "laptop" || request.PreferredAddress != "198.18.0.23" {
+		t.Fatalf("registration request = %+v", request)
+	}
+	assertOnePeerStatus(t, fixture)
+	if err := fixture.client.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if fixture.clientSession.IsClosed() {
+		t.Fatal("peer client closed the Engine-owned yamux session")
+	}
+}
+
+func TestPeerClientRegistrationErrorResponse(t *testing.T) {
+	for _, code := range []string{"invalid_request", "duplicate_client"} {
+		t.Run(code, func(t *testing.T) {
+			peerErr := &PeerError{Code: code, Message: "registration rejected"}
+			fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: "client-1"}, func(RegisterRequest) *RegisterResponse {
+				return &RegisterResponse{Version: ControlProtocolVersion, Error: peerErr}
+			})
+			status := waitPeerStatus(t, fixture)
+			var got *PeerError
+			if !errors.As(status.Err, &got) || got.Code != code || got.Message != peerErr.Message {
+				t.Fatalf("status error = %v, want %s PeerError", status.Err, code)
+			}
+			if status.Address != "" || status.Pool != "" {
+				t.Fatalf("failed registration returned assignment: %+v", status)
+			}
+			assertOnePeerStatus(t, fixture)
+			if fixture.clientSession.IsClosed() {
+				t.Fatal("registration error closed the ordinary VPN session")
+			}
+		})
+	}
+}
+
+func TestPeerClientRegistrationTimeout(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	if registrationTimeout != 10*time.Second {
+		t.Fatalf("registration timeout = %v, want 10s", registrationTimeout)
+	}
+	oldTimeout := registrationTimeout
+	registrationTimeout = 25 * time.Millisecond
+	t.Cleanup(func() { registrationTimeout = oldTimeout })
+	fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: "client-1"}, func(RegisterRequest) *RegisterResponse {
+		return nil
+	})
+
+	started := time.Now()
+	status := waitPeerStatus(t, fixture)
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("injected registration timeout took %v", elapsed)
+	}
+	var got *PeerError
+	if !errors.As(status.Err, &got) || got.Code != "registration_timeout" {
+		t.Fatalf("timeout status error = %v, want registration_timeout", status.Err)
+	}
+	assertOnePeerStatus(t, fixture)
+	if fixture.clientSession.IsClosed() {
+		t.Fatal("registration timeout closed the ordinary VPN session")
+	}
+}
+
+func TestPeerClientRegistrationValidationError(t *testing.T) {
+	fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: ""}, successfulRegistration)
+	status := waitPeerStatus(t, fixture)
+	if status.Err == nil {
+		t.Fatal("invalid registration unexpectedly succeeded")
+	}
+	select {
+	case request := <-fixture.requests:
+		t.Fatalf("invalid request was sent: %+v", request)
+	default:
+	}
+	assertOnePeerStatus(t, fixture)
+	if fixture.clientSession.IsClosed() {
+		t.Fatal("validation error closed the ordinary VPN session")
+	}
+}
+
+func reverseTestID(address string, port int) stack.TransportEndpointID {
+	localAddress := net.ParseIP(address)
+	if ipv4 := localAddress.To4(); ipv4 != nil {
+		localAddress = ipv4
+	}
+	return stack.TransportEndpointID{
+		LocalAddress:  tcpip.AddrFromSlice(localAddress),
+		LocalPort:     uint16(port),
+		RemoteAddress: tcpip.AddrFromSlice(net.ParseIP("192.0.2.10").To4()),
+		RemotePort:    4567,
+	}
+}
+
+func startPeerTCPEcho(t *testing.T) (int, <-chan struct{}) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(conn, conn)
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		select {
+		case <-done:
+		case <-time.After(peerClientTestTimeout):
+			t.Error("TCP echo worker did not exit")
+		}
+	})
+	return listener.Addr().(*net.TCPAddr).Port, done
+}
+
+func startPeerUDPEcho(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buffer := make([]byte, netstack.MaxDatagram)
+		n, address, err := conn.ReadFromUDP(buffer)
+		if err == nil {
+			_, _ = conn.WriteToUDP(buffer[:n], address)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = conn.Close()
+		select {
+		case <-done:
+		case <-time.After(peerClientTestTimeout):
+			t.Error("UDP echo worker did not exit")
+		}
+	})
+	return conn.LocalAddr().(*net.UDPAddr).Port
+}
+
+func TestReverseHostTCP(t *testing.T) {
+	fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: "client-1"}, successfulRegistration)
+	if status := waitPeerStatus(t, fixture); status.Err != nil {
+		t.Fatal(status.Err)
+	}
+	port, _ := startPeerTCPEcho(t)
+	stream, err := fixture.serverSession.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if err := stream.SetDeadline(time.Now().Add(peerClientTestTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	if err := netstack.WriteProxyInfo(stream, netstack.ProtoTCP, reverseTestID("127.0.0.1", port)); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("reverse tcp")
+	if _, err := stream.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(stream, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo = %q, want %q", got, payload)
+	}
+}
+
+func TestReverseHostUDP(t *testing.T) {
+	fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: "client-1"}, successfulRegistration)
+	if status := waitPeerStatus(t, fixture); status.Err != nil {
+		t.Fatal(status.Err)
+	}
+	port := startPeerUDPEcho(t)
+	stream, err := fixture.serverSession.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if err := stream.SetDeadline(time.Now().Add(peerClientTestTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	if err := netstack.WriteProxyInfo(stream, netstack.ProtoUDP, reverseTestID("127.0.0.1", port)); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("reverse udp")
+	if err := netstack.WriteDatagram(stream, payload); err != nil {
+		t.Fatal(err)
+	}
+	got, err := netstack.ReadDatagram(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo = %q, want %q", got, payload)
+	}
+}
+
+func TestReverseHostRejectsTargetsWithoutDialing(t *testing.T) {
+	fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: "client-1"}, successfulRegistration)
+	if status := waitPeerStatus(t, fixture); status.Err != nil {
+		t.Fatal(status.Err)
+	}
+	tests := []struct {
+		name  string
+		proto byte
+		id    stack.TransportEndpointID
+	}{
+		{name: "other IPv4 loopback", proto: netstack.ProtoTCP, id: reverseTestID("127.0.0.2", 8080)},
+		{name: "LAN address", proto: netstack.ProtoTCP, id: reverseTestID("192.168.1.20", 8080)},
+		{name: "IPv6 loopback", proto: netstack.ProtoTCP, id: reverseTestID("::1", 8080)},
+		{name: "zero port", proto: netstack.ProtoUDP, id: reverseTestID("127.0.0.1", 0)},
+		{name: "unknown protocol", proto: 0x7f, id: reverseTestID("127.0.0.1", 8080)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := allowReverseTarget(test.proto, test.id); err == nil {
+				t.Fatal("reverse target policy accepted a forbidden target")
+			}
+			stream, err := fixture.serverSession.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			if err := stream.SetDeadline(time.Now().Add(peerClientTestTimeout)); err != nil {
+				t.Fatal(err)
+			}
+			if test.proto == netstack.ProtoTCP || test.proto == netstack.ProtoUDP {
+				err = netstack.WriteProxyInfo(stream, test.proto, test.id)
+			} else {
+				_, err = stream.Write([]byte{test.proto})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var one [1]byte
+			if _, err := stream.Read(one[:]); err == nil {
+				t.Fatal("forbidden reverse stream remained open")
+			}
+		})
+	}
+}
+
+func TestPeerClientCloseJoinsWorkersAndPreservesSession(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: "client-1"}, successfulRegistration)
+	if status := waitPeerStatus(t, fixture); status.Err != nil {
+		t.Fatal(status.Err)
+	}
+	port, _ := startPeerTCPEcho(t)
+	reverse, err := fixture.serverSession.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reverse.Close()
+	if err := netstack.WriteProxyInfo(reverse, netstack.ProtoTCP, reverseTestID("127.0.0.1", port)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reverse.Write([]byte("open flow")); err != nil {
+		t.Fatal(err)
+	}
+
+	closed := make(chan error, 8)
+	for range 8 {
+		go func() { closed <- fixture.client.Close() }()
+	}
+	for range 8 {
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(peerClientTestTimeout):
+			t.Fatal("Close did not unblock Accept and join reverse workers")
+		}
+	}
+	if fixture.clientSession.IsClosed() || fixture.serverSession.IsClosed() {
+		t.Fatal("Client.Close closed the Engine-owned session")
+	}
+	if err := reverse.SetReadDeadline(time.Now().Add(peerClientTestTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err := reverse.Read(one[:]); err == nil {
+		t.Fatal("active reverse stream survived Client.Close")
+	}
+
+	// The same yamux session remains usable for ordinary Engine flows.
+	ordinary, err := fixture.clientSession.Open()
+	if err != nil {
+		t.Fatalf("ordinary Open after peer Close: %v", err)
+	}
+	defer ordinary.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), peerClientTestTimeout)
+	defer cancel()
+	accepted, err := fixture.serverSession.AcceptStreamWithContext(ctx)
+	if err != nil {
+		t.Fatalf("ordinary stream was not accepted after peer Close: %v", err)
+	}
+	_ = accepted.Close()
+}

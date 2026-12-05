@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/config"
+	"github.com/wencaiwulue/sship/pkg/peer"
 	"github.com/wencaiwulue/sship/pkg/ssh"
 )
 
@@ -972,5 +974,209 @@ func TestRemoteIPv6Probe(t *testing.T) {
 				t.Errorf("RemoteIPv6 = %v, want %v", info.RemoteIPv6, tc.want)
 			}
 		})
+	}
+}
+
+type enginePeerFixture struct {
+	engine          *Engine
+	tun             *deadConn
+	clientSession   *yamux.Session
+	serverSession   *yamux.Session
+	clientConn      net.Conn
+	serverConn      net.Conn
+	requests        chan peer.RegisterRequest
+	statuses        chan peer.Status
+	ordinaryStreams chan net.Conn
+	serverErrors    chan error
+	serverDone      chan struct{}
+}
+
+func newEnginePeerFixture(t *testing.T, options peer.Options, response peer.RegisterResponse) *enginePeerFixture {
+	t.Helper()
+	installSuccessfulPrepare(t)
+	oldOpenTunnel := openTunnel
+	t.Cleanup(func() { openTunnel = oldOpenTunnel })
+	fixture := &enginePeerFixture{
+		tun:             newDeadConn(),
+		requests:        make(chan peer.RegisterRequest, 1),
+		statuses:        make(chan peer.Status, 4),
+		ordinaryStreams: make(chan net.Conn, 1),
+		serverErrors:    make(chan error, 4),
+		serverDone:      make(chan struct{}),
+	}
+	openTunnel = func(*gossh.Client, string) (*yamux.Session, error) {
+		fixture.clientConn, fixture.serverConn = net.Pipe()
+		newSession := func(conn net.Conn, server bool) (*yamux.Session, error) {
+			cfg := yamux.DefaultConfig()
+			cfg.EnableKeepAlive = false
+			cfg.StreamCloseTimeout = 0
+			cfg.ConnectionWriteTimeout = peerClientTestTimeoutForEngine
+			if server {
+				return yamux.Server(conn, cfg)
+			}
+			return yamux.Client(conn, cfg)
+		}
+		var err error
+		fixture.clientSession, err = newSession(fixture.clientConn, false)
+		if err != nil {
+			return nil, err
+		}
+		fixture.serverSession, err = newSession(fixture.serverConn, true)
+		if err != nil {
+			return nil, err
+		}
+		go fixture.serveRegistration(response)
+		return fixture.clientSession, nil
+	}
+	options.OnUpdate = func(status peer.Status) { fixture.statuses <- status }
+	fixture.engine = New()
+	if _, err := fixture.engine.Prepare(context.Background(), Config{}, nil); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := fixture.engine.Start(Runtime{TUN: fixture.tun, Peer: &options}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = fixture.engine.Close()
+		_ = fixture.clientSession.Close()
+		_ = fixture.serverSession.Close()
+		_ = fixture.clientConn.Close()
+		_ = fixture.serverConn.Close()
+		select {
+		case <-fixture.serverDone:
+		case <-time.After(peerClientTestTimeoutForEngine):
+			t.Error("Engine peer fake server did not exit")
+		}
+	})
+	return fixture
+}
+
+const peerClientTestTimeoutForEngine = 2 * time.Second
+
+func (f *enginePeerFixture) serveRegistration(response peer.RegisterResponse) {
+	defer close(f.serverDone)
+	control, err := f.serverSession.Accept()
+	if err != nil {
+		f.serverErrors <- err
+		return
+	}
+	var protocol [1]byte
+	if _, err := io.ReadFull(control, protocol[:]); err != nil {
+		f.serverErrors <- err
+		_ = control.Close()
+		return
+	}
+	if protocol[0] != peer.ProtoControl {
+		f.serverErrors <- errors.New("first peer stream is not control")
+		_ = control.Close()
+		return
+	}
+	var request peer.RegisterRequest
+	if err := peer.ReadControlMessage(control, &request); err != nil {
+		f.serverErrors <- err
+		_ = control.Close()
+		return
+	}
+	f.requests <- request
+	if err := peer.WriteControlMessage(control, response); err != nil {
+		f.serverErrors <- err
+		_ = control.Close()
+		return
+	}
+	if response.Error == nil {
+		_, _ = io.Copy(io.Discard, control)
+		_ = control.Close()
+		return
+	}
+	_ = control.Close()
+	ordinary, err := f.serverSession.Accept()
+	if err != nil {
+		f.serverErrors <- err
+		return
+	}
+	f.ordinaryStreams <- ordinary
+}
+
+func TestEnginePeerRegistrationFailureKeepsOrdinaryVPNRunning(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	fixture := newEnginePeerFixture(t, peer.Options{
+		Enabled: true, ClientID: "duplicate", DisplayName: "laptop", PreferredAddress: "198.18.0.44",
+	}, peer.RegisterResponse{
+		Version: peer.ControlProtocolVersion,
+		Error:   &peer.PeerError{Code: "duplicate_client", Message: "client is already active"},
+	})
+
+	select {
+	case status := <-fixture.statuses:
+		var peerErr *peer.PeerError
+		if !errors.As(status.Err, &peerErr) || peerErr.Code != "duplicate_client" {
+			t.Fatalf("registration status = %+v, want duplicate_client", status)
+		}
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake server: %v", err)
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("no registration status")
+	}
+	request := <-fixture.requests
+	if request.ClientID != "duplicate" || request.DisplayName != "laptop" || request.PreferredAddress != "198.18.0.44" {
+		t.Fatalf("registration request = %+v", request)
+	}
+	select {
+	case <-fixture.engine.Done():
+		t.Fatalf("registration failure stopped ordinary VPN: %v", fixture.engine.Wait())
+	default:
+	}
+	if fixture.tun.isClosed() || fixture.clientSession.IsClosed() {
+		t.Fatal("registration failure closed the ordinary data plane or session")
+	}
+
+	ordinary, err := fixture.clientSession.Open()
+	if err != nil {
+		t.Fatalf("ordinary stream Open after registration failure: %v", err)
+	}
+	defer ordinary.Close()
+	select {
+	case accepted := <-fixture.ordinaryStreams:
+		_ = accepted.Close()
+	case err := <-fixture.serverErrors:
+		t.Fatalf("ordinary stream was not accepted: %v", err)
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("ordinary VPN stream did not continue after registration failure")
+	}
+	if err := fixture.engine.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestEnginePeerCloseStopsReverseHost(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	fixture := newEnginePeerFixture(t, peer.Options{Enabled: true, ClientID: "client-1"}, peer.RegisterResponse{
+		Version: peer.ControlProtocolVersion, VirtualAddress: "198.18.0.2", PeerAddressPool: "198.18.0.0/16",
+	})
+	select {
+	case status := <-fixture.statuses:
+		if status.Err != nil || status.Address != "198.18.0.2" {
+			t.Fatalf("registration status = %+v", status)
+		}
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake server: %v", err)
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("no registration status")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- fixture.engine.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("Engine Close did not close transport and join peer Accept")
+	}
+	select {
+	case <-fixture.serverDone:
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("peer control stream remained open after Engine Close")
 	}
 }

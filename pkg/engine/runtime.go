@@ -1,6 +1,10 @@
 package engine
 
-import "net"
+import (
+	"net"
+
+	"github.com/wencaiwulue/sship/pkg/peer"
+)
 
 // Info contains the network information learned while preparing an engine.
 type Info struct {
@@ -18,4 +22,5 @@ type Runtime struct {
 	TUN         net.Conn
 	Network     NetworkGuard
 	OnDNSAnswer func([]byte)
+	Peer        *peer.Options
 }

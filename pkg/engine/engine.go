@@ -14,6 +14,7 @@ import (
 
 	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/netstack"
+	"github.com/wencaiwulue/sship/pkg/peer"
 	"github.com/wencaiwulue/sship/pkg/ssh"
 )
 
@@ -89,6 +90,7 @@ type engineState struct {
 	prepared  preparedTransport
 	runtime   Runtime
 	dataPlane *dataPlane
+	peer      *peer.Client
 
 	prepareOutcomes <-chan prepareOutcome
 	prepareDone     <-chan struct{}
@@ -318,6 +320,9 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 				outcome.command.result <- result
 				return result
 			}
+			if options := state.runtime.Peer; options != nil && options.Enabled {
+				state.peer = peer.NewClient(ctx, state.prepared.transport.session, *options)
+			}
 			state.phase = "Running"
 			linkDead = state.dataPlane.runtime.linkDead
 			if state.dataPlane.flows != nil {
@@ -412,6 +417,11 @@ func (s *engineState) shutdown(cause error) error {
 		cleanup = errors.Join(cleanup, s.dataPlane.closeFlows())
 	}
 	cleanup = errors.Join(cleanup, closeRuntime(s.runtime))
+	if s.peer != nil {
+		// The transport above owns and closes yamux before peer Close joins Accept.
+		cleanup = errors.Join(cleanup, s.peer.Close())
+		s.peer = nil
+	}
 	cleanup = errors.Join(cleanup, s.closePendingPrepare())
 	cleanup = errors.Join(cleanup, s.closePendingStart())
 	if s.prepareDone != nil {
