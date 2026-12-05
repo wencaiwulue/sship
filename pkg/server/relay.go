@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -17,6 +18,11 @@ import (
 
 var reverseOperationTimeout = 5 * time.Second
 
+type peerRelayOperations struct {
+	open func() (net.Conn, error)
+	pipe func(net.Conn, net.Conn) error
+}
+
 type peerRelay struct {
 	actor       *lifecycle.Actor
 	initiator   net.Conn
@@ -24,6 +30,7 @@ type peerRelay struct {
 	proto       byte
 	id          stack.TransportEndpointID
 	target      peerRecord
+	operations  peerRelayOperations
 }
 
 // newPeerRelay starts a TCP relay and takes ownership of initiator.
@@ -32,7 +39,17 @@ func newPeerRelay(ctx context.Context, initiator net.Conn, id stack.TransportEnd
 }
 
 func newPeerRelayForProtocol(ctx context.Context, initiator net.Conn, proto byte, id stack.TransportEndpointID, target peerRecord, initiatorID string) *peerRelay {
-	relay := &peerRelay{initiator: initiator, initiatorID: initiatorID, proto: proto, id: id, target: target}
+	return newPeerRelayWithOperations(ctx, initiator, proto, id, target, initiatorID, peerRelayOperations{})
+}
+
+func newPeerRelayWithOperations(ctx context.Context, initiator net.Conn, proto byte, id stack.TransportEndpointID, target peerRecord, initiatorID string, operations peerRelayOperations) *peerRelay {
+	if operations.open == nil {
+		operations.open = target.session.Open
+	}
+	if operations.pipe == nil {
+		operations.pipe = netstack.Pipe
+	}
+	relay := &peerRelay{initiator: initiator, initiatorID: initiatorID, proto: proto, id: id, target: target, operations: operations}
 	relay.actor = lifecycle.Start(ctx, "peer-relay", relay.run)
 	return relay
 }
@@ -72,24 +89,28 @@ func (r *peerRelay) run(ctx context.Context, actor *lifecycle.Actor) (err error)
 
 	opened := make(chan reverseOpenResult, 1)
 	if !actor.Go("reverse-open", func(context.Context) {
-		reverse, openErr := r.target.session.Open()
-		if openErr == nil {
+		result := reverseOpenResult{}
+		defer func() {
+			if value := recover(); value != nil {
+				result.err = errors.Join(result.err, &lifecycle.PanicError{Worker: "reverse-open", Value: value, Stack: debug.Stack()})
+			}
+			// Exactly one buffered result is delivered on normal return and panic.
+			opened <- result
+		}()
+		result.conn, result.err = r.operations.open()
+		if result.err == nil {
 			deadline, _ := opCtx.Deadline()
-			if deadlineErr := reverse.SetWriteDeadline(deadline); deadlineErr != nil {
-				openErr = deadlineErr
+			if deadlineErr := result.conn.SetWriteDeadline(deadline); deadlineErr != nil {
+				result.err = deadlineErr
 			} else {
 				targetID := r.id
 				targetID.LocalAddress = tcpip.AddrFromSlice(net.ParseIP("127.0.0.1").To4())
-				openErr = netstack.WriteProxyInfo(reverse, r.proto, targetID)
+				result.err = netstack.WriteProxyInfo(result.conn, r.proto, targetID)
 			}
-			if clearErr := reverse.SetWriteDeadline(time.Time{}); openErr == nil {
-				openErr = clearErr
+			if clearErr := result.conn.SetWriteDeadline(time.Time{}); result.err == nil {
+				result.err = clearErr
 			}
 		}
-		// The result channel is buffered and has exactly one sender/receiver.
-		// Always deliver it: the cancellation path joins this worker by receiving
-		// the result before it returns.
-		opened <- reverseOpenResult{conn: reverse, err: openErr}
 	}) {
 		return net.ErrClosed
 	}
@@ -98,7 +119,11 @@ func (r *peerRelay) run(ctx context.Context, actor *lifecycle.Actor) (err error)
 	select {
 	case result := <-opened:
 		if result.err != nil {
-			_ = closeRelayStream(result.conn)
+			closeErr := closeRelayStream(result.conn)
+			var panicErr *lifecycle.PanicError
+			if errors.As(result.err, &panicErr) {
+				return errors.Join(result.err, closeErr)
+			}
 			log.Debugf("reverse Open to %s failed: %v", r.target.sessionID, result.err)
 			return nil
 		}
@@ -107,19 +132,27 @@ func (r *peerRelay) run(ctx context.Context, actor *lifecycle.Actor) (err error)
 		// Closing the target session in AfterFunc unblocks yamux Open and also
 		// makes its PeerSession revoke the now-unusable registration.
 		result := <-opened
-		_ = closeRelayStream(result.conn)
+		closeErr := closeRelayStream(result.conn)
+		var panicErr *lifecycle.PanicError
+		if errors.As(result.err, &panicErr) {
+			return errors.Join(result.err, closeErr)
+		}
 		log.Debugf("reverse Open to %s timed out", r.target.sessionID)
 		return nil
 	case <-ctx.Done():
 		// Do not revoke an otherwise healthy target merely because the
 		// initiator closed while Open was still in progress. The independent
 		// operation timeout remains armed until the worker has exited.
+		var result reverseOpenResult
 		select {
-		case result := <-opened:
-			_ = closeRelayStream(result.conn)
+		case result = <-opened:
 		case <-opCtx.Done():
-			result := <-opened
-			_ = closeRelayStream(result.conn)
+			result = <-opened
+		}
+		closeErr := closeRelayStream(result.conn)
+		var panicErr *lifecycle.PanicError
+		if errors.As(result.err, &panicErr) {
+			return errors.Join(result.err, closeErr)
 		}
 		return nil
 	}
@@ -128,7 +161,15 @@ func (r *peerRelay) run(ctx context.Context, actor *lifecycle.Actor) (err error)
 
 	copied := make(chan error, 1)
 	if !actor.Go("reverse-copy", func(context.Context) {
-		copied <- netstack.Pipe(r.initiator, reverse)
+		var copyErr error
+		defer func() {
+			if value := recover(); value != nil {
+				copyErr = errors.Join(copyErr, &lifecycle.PanicError{Worker: "reverse-copy", Value: value, Stack: debug.Stack()})
+			}
+			// Exactly one buffered result is delivered on normal return and panic.
+			copied <- copyErr
+		}()
+		copyErr = r.operations.pipe(r.initiator, reverse)
 	}) {
 		return net.ErrClosed
 	}
@@ -142,12 +183,14 @@ func (r *peerRelay) run(ctx context.Context, actor *lifecycle.Actor) (err error)
 		err = errors.Join(err, closeRelayStream(r.initiator), closeRelayStream(reverse))
 		copyErr = <-copied
 	}
-	if copyErr != nil && ctx.Err() == nil {
+	if copyErr != nil {
 		var panicErr *lifecycle.PanicError
 		if errors.As(copyErr, &panicErr) {
 			return errors.Join(err, copyErr)
 		}
-		log.Debugf("peer relay %s -> %s ended: %v", r.initiatorID, r.target.sessionID, copyErr)
+		if ctx.Err() == nil {
+			log.Debugf("peer relay %s -> %s ended: %v", r.initiatorID, r.target.sessionID, copyErr)
+		}
 	}
 	return err
 }

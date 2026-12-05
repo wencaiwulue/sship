@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -18,11 +19,6 @@ import (
 )
 
 const registrationResponseTimeout = 10 * time.Second
-
-type acceptedPeerStream struct {
-	stream net.Conn
-	proto  byte
-}
 
 type peerRelayStart struct {
 	relay *peerRelay
@@ -40,17 +36,18 @@ type peerRevocationRequest struct {
 // PeerSession owns one accepted transport, its yamux session, control
 // registration, ordinary flow workers, and relays initiated by that client.
 type PeerSession struct {
-	id        string
-	conn      net.Conn
-	session   *yamux.Session
-	registry  *PeerRegistry
-	setupErr  error
-	actor     *lifecycle.Actor
-	accepted  chan acceptedPeerStream
-	acceptEnd chan error
-	starts    chan peerRelayStart
-	finished  chan peerRelayFinished
-	revoke    chan peerRevocationRequest
+	id          string
+	conn        net.Conn
+	session     *yamux.Session
+	registry    *PeerRegistry
+	setupErr    error
+	actor       *lifecycle.Actor
+	accepted    chan net.Conn
+	acceptEnd   chan error
+	controlSeen atomic.Bool
+	starts      chan peerRelayStart
+	finished    chan peerRelayFinished
+	revoke      chan peerRevocationRequest
 }
 
 // newPeerSession takes ownership of conn immediately, including when yamux
@@ -59,7 +56,7 @@ func newPeerSession(ctx context.Context, id string, conn net.Conn, registry *Pee
 	yamuxSession, err := netstack.ServeTunnel(conn)
 	session := &PeerSession{
 		id: id, conn: conn, session: yamuxSession, registry: registry, setupErr: err,
-		accepted: make(chan acceptedPeerStream), acceptEnd: make(chan error, 1),
+		accepted: make(chan net.Conn), acceptEnd: make(chan error, 1),
 		starts: make(chan peerRelayStart), finished: make(chan peerRelayFinished),
 		revoke: make(chan peerRevocationRequest),
 	}
@@ -87,7 +84,6 @@ func (s *PeerSession) run(ctx context.Context, actor *lifecycle.Actor) (err erro
 	if !actor.Go("peer-accept", s.accept) {
 		return net.ErrClosed
 	}
-	controlSeen := false
 	for {
 		// Administrative cancellation wins if stream/session failure became
 		// ready at the same time as Close.
@@ -99,23 +95,9 @@ func (s *PeerSession) run(ctx context.Context, actor *lifecycle.Actor) (err erro
 			return nil
 		case <-s.acceptEnd:
 			return nil
-		case accepted := <-s.accepted:
-			switch accepted.proto {
-			case peer.ProtoControl:
-				if controlSeen {
-					s.rejectControl(accepted.stream, errors.New("invalid_request: registration control stream already exists"))
-					continue
-				}
-				controlSeen = true
-				if !actor.Go("peer-register", func(context.Context) { s.register(accepted.stream) }) {
-					_ = accepted.stream.Close()
-				}
-			case netstack.ProtoTCP, netstack.ProtoUDP:
-				if !actor.Go("peer-flow", func(ctx context.Context) { s.dispatchFlow(ctx, accepted.stream, accepted.proto) }) {
-					_ = accepted.stream.Close()
-				}
-			default:
-				_ = accepted.stream.Close()
+		case stream := <-s.accepted:
+			if !actor.Go("peer-stream", func(ctx context.Context) { s.handleStream(ctx, stream) }) {
+				_ = stream.Close()
 			}
 		case start := <-s.starts:
 			// Lookup and admission are separate events. Revalidate at admission so
@@ -173,20 +155,32 @@ func (s *PeerSession) accept(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		var protocol [1]byte
-		if _, err := io.ReadFull(stream, protocol[:]); err != nil {
-			_ = stream.Close()
-			if ctx.Err() != nil {
-				return
-			}
-			continue
-		}
 		select {
-		case s.accepted <- acceptedPeerStream{stream: stream, proto: protocol[0]}:
+		case s.accepted <- stream:
 		case <-ctx.Done():
 			_ = stream.Close()
 			return
 		}
+	}
+}
+
+func (s *PeerSession) handleStream(ctx context.Context, stream net.Conn) {
+	var protocol [1]byte
+	if _, err := io.ReadFull(stream, protocol[:]); err != nil {
+		_ = stream.Close()
+		return
+	}
+	switch protocol[0] {
+	case peer.ProtoControl:
+		if !s.controlSeen.CompareAndSwap(false, true) {
+			s.rejectControl(stream, errors.New("invalid_request: registration control stream already exists"))
+			return
+		}
+		s.register(stream)
+	case netstack.ProtoTCP, netstack.ProtoUDP:
+		s.dispatchFlow(ctx, stream, protocol[0])
+	default:
+		_ = stream.Close()
 	}
 }
 

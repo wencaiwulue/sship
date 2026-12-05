@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
+	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/netstack"
 	"github.com/wencaiwulue/sship/pkg/peer"
 )
@@ -285,6 +287,22 @@ func TestPeerSessionRegistersControlAndRejectsSecondControl(t *testing.T) {
 	}
 	if err := fixture.peer.Close(); err != nil {
 		t.Fatalf("second Close = %v", err)
+	}
+}
+
+func TestPeerSessionIncompleteProtocolDoesNotBlockSubsequentStreams(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	t.Cleanup(func() { _ = registry.Close() })
+	fixture := newPeerSessionFixture(t, context.Background(), registry, "session-1")
+	quiet, err := fixture.client.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer quiet.Close()
+
+	_, response := registerTestClient(t, fixture.client, "client-1", "198.18.0.2")
+	if response.Error != nil {
+		t.Fatalf("subsequent control response = %+v", response.Error)
 	}
 }
 
@@ -606,6 +624,39 @@ func TestPeerSessionRejectsRelayWhoseTargetWasRevokedBeforeAdmission(t *testing.
 	}
 	fixture.peer.starts <- peerRelayStart{relay: relay}
 	waitPeerRelayDone(t, relay)
+}
+
+func assertPeerRelayPanic(t *testing.T, relay *peerRelay, message string) {
+	t.Helper()
+	waitPeerRelayDone(t, relay)
+	var panicErr *lifecycle.PanicError
+	if err := relay.Close(); !errors.As(err, &panicErr) {
+		t.Fatalf("Close error = %v, want *lifecycle.PanicError", err)
+	} else if !strings.Contains(panicErr.Error(), message) {
+		t.Fatalf("panic error = %v, want %q", panicErr, message)
+	}
+}
+
+func TestPeerRelayOpenWorkerPanicIsReturned(t *testing.T) {
+	_, targetServer := newTestYamuxPair(t)
+	initiator, initiatorPeer := net.Pipe()
+	defer initiatorPeer.Close()
+	relay := newPeerRelayWithOperations(context.Background(), initiator, netstack.ProtoTCP,
+		testFlowID("198.18.0.2", 8080), peerRecord{sessionID: "target-session", session: targetServer}, "",
+		peerRelayOperations{open: func() (net.Conn, error) { panic("open worker boom") }})
+	assertPeerRelayPanic(t, relay, "open worker boom")
+}
+
+func TestPeerRelayPipeWorkerPanicIsReturned(t *testing.T) {
+	_, port := startTCPEcho(t, "127.0.0.1:0")
+	targetClient, targetServer := newTestYamuxPair(t)
+	acceptOneReverseFlow(t, targetClient)
+	initiator, initiatorPeer := net.Pipe()
+	defer initiatorPeer.Close()
+	relay := newPeerRelayWithOperations(context.Background(), initiator, netstack.ProtoTCP,
+		testFlowID("198.18.0.2", port), peerRecord{sessionID: "target-session", session: targetServer}, "",
+		peerRelayOperations{pipe: func(net.Conn, net.Conn) error { panic("pipe worker boom") }})
+	assertPeerRelayPanic(t, relay, "pipe worker boom")
 }
 
 func TestPeerRelayCloseReturnsInitiatorCloseError(t *testing.T) {
