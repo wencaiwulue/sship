@@ -19,6 +19,10 @@ import (
 
 var registrationTimeout = 10 * time.Second
 
+// openOutcomePublicationHook is nil in production. Tests use it to coordinate
+// the linearization point between Open returning and its outcome publication.
+var openOutcomePublicationHook func()
+
 // Options configures automatic peer registration and localhost reverse flows.
 type Options struct {
 	Enabled          bool
@@ -140,6 +144,9 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 				})
 			}
 			// Exactly one buffered outcome is delivered on return or panic.
+			if hook := openOutcomePublicationHook; hook != nil {
+				hook()
+			}
 			opened <- result
 		}()
 		result.control, result.err = c.session.Open()
@@ -152,6 +159,10 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 	select {
 	case openResult = <-opened:
 	case <-opCtx.Done():
+		// Buffered outcome publication is the Open-completion linearization point:
+		// before publication the operation is still in flight and Close may close
+		// the session; once published, Close must close only the returned control
+		// stream and preserve the session, even if cancellation wins this select.
 		select {
 		case openResult = <-opened:
 			// Open completed concurrently with cancellation; it is not stuck and

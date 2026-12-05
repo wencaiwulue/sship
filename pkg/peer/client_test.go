@@ -445,8 +445,13 @@ func TestPeerClientCloseJoinsWorkersAndPreservesSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	var one [1]byte
-	if _, err := reverse.Read(one[:]); err == nil {
-		t.Fatal("active reverse stream survived Client.Close")
+	for {
+		// Echo bytes may already be buffered when Close completes. Drain those
+		// bytes and require the terminal read error instead of assuming the first
+		// read cannot return data.
+		if _, err := reverse.Read(one[:]); err != nil {
+			break
+		}
 	}
 
 	// The same yamux session remains usable for ordinary Engine flows.
@@ -516,6 +521,95 @@ func newPendingOpenPeerClient(t *testing.T) (*Client, *yamux.Session, <-chan str
 		t.Fatal("registration Open did not reach the controlled pending write")
 	}
 	return client, session, conn.done, statuses
+}
+
+func TestPeerClientCloseAfterOpenPublicationPreservesSession(t *testing.T) {
+	fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: "client-1"}, func(RegisterRequest) *RegisterResponse {
+		return nil // Hold the response after the server has received the request.
+	})
+	select {
+	case <-fixture.requests:
+		// Receiving the request proves the Open outcome was published and consumed.
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake registration server: %v", err)
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("registration did not publish and consume its Open outcome")
+	}
+	if err := fixture.client.Close(); err != nil {
+		t.Fatalf("Close after Open publication: %v", err)
+	}
+	if fixture.clientSession.IsClosed() || fixture.serverSession.IsClosed() {
+		t.Fatal("Close after Open publication closed the session")
+	}
+
+	ordinary, err := fixture.clientSession.Open()
+	if err != nil {
+		t.Fatalf("ordinary Open after published-Open Close: %v", err)
+	}
+	defer ordinary.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), peerClientTestTimeout)
+	defer cancel()
+	accepted, err := fixture.serverSession.AcceptStreamWithContext(ctx)
+	if err != nil {
+		t.Fatalf("session was not usable after published-Open Close: %v", err)
+	}
+	_ = accepted.Close()
+}
+
+func TestPeerClientCloseBeforeOpenPublicationClosesSession(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	oldHook := openOutcomePublicationHook
+	t.Cleanup(func() { openOutcomePublicationHook = oldHook })
+	openReturned := make(chan struct{})
+	publish := make(chan struct{})
+	var publishOnce sync.Once
+	allowPublication := func() { publishOnce.Do(func() { close(publish) }) }
+	openOutcomePublicationHook = func() {
+		close(openReturned)
+		<-publish
+	}
+	fixture := newPeerClientFixture(t, Options{Enabled: true, ClientID: "client-1"}, successfulRegistration)
+	// Cleanup must release the hook before Client.Close joins the open worker.
+	t.Cleanup(allowPublication)
+	select {
+	case <-openReturned:
+		// yamux Open has returned, but the outcome is deliberately unpublished.
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("Open did not reach the pre-publication test point")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- fixture.client.Close() }()
+	select {
+	case <-fixture.clientSession.CloseChan():
+		// The cancellation branch observed no published outcome and applied the
+		// approved in-flight recovery before publication was released.
+	case <-time.After(200 * time.Millisecond):
+		allowPublication()
+		_ = fixture.clientSession.Close()
+		<-closed
+		t.Fatal("unpublished Open outcome did not follow in-flight cancellation")
+	}
+	allowPublication()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close before Open publication: %v", err)
+		}
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("Close did not join the pre-publication Open worker")
+	}
+	if !fixture.clientSession.IsClosed() {
+		t.Fatal("in-flight cancellation did not close the session")
+	}
+	select {
+	case status := <-fixture.statuses:
+		if status.Err == nil {
+			t.Fatal("pre-publication cancellation reported successful registration")
+		}
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("pre-publication cancellation did not emit terminal status")
+	}
 }
 
 func TestPeerClientCloseDuringPendingOpenClosesSession(t *testing.T) {
