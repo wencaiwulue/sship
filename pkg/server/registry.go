@@ -8,6 +8,7 @@ import (
 	"net"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/yamux"
 
@@ -72,6 +73,11 @@ type registryState struct {
 	bySession map[string]*registryEntry
 	byClient  map[string]*registryEntry
 	watchers  sync.WaitGroup
+
+	// Watcher-driven cleanup has no public caller to receive its errors. Keep
+	// them for the synchronous Close result instead of discarding them.
+	backgroundErr error
+	fatalErr      error
 }
 
 // PeerRegistry serializes registration state in its event loop. Register takes
@@ -89,7 +95,15 @@ type PeerRegistry struct {
 	closed    bool
 	result    error
 
-	onRevoke func(sessionID string)
+	// startWatcher must not launch run before returning false or panicking.
+	// The event loop owns WaitGroup admission and rolls it back on either path.
+	startWatcher func(run func()) bool
+
+	// Revocation notifications are data, not callbacks executed by the event
+	// loop. The queue survives Close so the server can drain every event.
+	revocationMu    sync.Mutex
+	revocations     []string
+	revocationReady chan struct{}
 }
 
 func newPeerRegistry(parent context.Context, pool *addressPool) *PeerRegistry {
@@ -100,7 +114,11 @@ func newPeerRegistry(parent context.Context, pool *addressPool) *PeerRegistry {
 		pool:     pool,
 		commands: make(chan registryCommand),
 		done:     make(chan struct{}),
-		onRevoke: func(string) {},
+		startWatcher: func(run func()) bool {
+			go run()
+			return true
+		},
+		revocationReady: make(chan struct{}, 1),
 	}
 	go registry.run()
 	return registry
@@ -140,6 +158,51 @@ func (r *PeerRegistry) Lookup(address string) (peerRecord, bool) {
 	}
 	reply, _ := r.execute(command)
 	return reply.record, reply.ok && reply.err == nil
+}
+
+// NextRevocation returns each revoked session ID exactly once. It is safe for
+// a consumer to call any registry method, including Close, while handling an
+// event. Once Close has completed and the queue is drained it returns
+// net.ErrClosed.
+func (r *PeerRegistry) NextRevocation(ctx context.Context) (string, error) {
+	for {
+		if sessionID, ok := r.popRevocation(); ok {
+			return sessionID, nil
+		}
+		select {
+		case <-r.revocationReady:
+			continue
+		case <-r.done:
+			if sessionID, ok := r.popRevocation(); ok {
+				return sessionID, nil
+			}
+			return "", net.ErrClosed
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+}
+
+func (r *PeerRegistry) queueRevocation(sessionID string) {
+	r.revocationMu.Lock()
+	r.revocations = append(r.revocations, sessionID)
+	r.revocationMu.Unlock()
+	select {
+	case r.revocationReady <- struct{}{}:
+	default:
+	}
+}
+
+func (r *PeerRegistry) popRevocation() (string, bool) {
+	r.revocationMu.Lock()
+	defer r.revocationMu.Unlock()
+	if len(r.revocations) == 0 {
+		return "", false
+	}
+	sessionID := r.revocations[0]
+	r.revocations[0] = ""
+	r.revocations = r.revocations[1:]
+	return sessionID, true
 }
 
 // Close rejects new commands, revokes every registration, joins all control
@@ -212,35 +275,39 @@ func (r *PeerRegistry) serve() (err error) {
 		}
 		r.cancel()
 		for _, entry := range state.bySession {
-			cleanupErr, _ := r.unregister(state, entry)
-			err = errors.Join(err, cleanupErr)
+			err = errors.Join(err, r.unregister(state, entry))
 		}
 		state.watchers.Wait()
+		err = errors.Join(err, state.backgroundErr)
 	}()
 
 	for {
+		// Administrative cancellation wins when a child failure became ready
+		// while the event loop was finishing another command.
+		if r.ctx.Err() != nil {
+			return nil
+		}
 		select {
 		case <-r.ctx.Done():
 			return nil
-		case err := <-watcherFatal:
-			return err
+		case watcherErr := <-watcherFatal:
+			if r.ctx.Err() != nil {
+				return nil
+			}
+			return watcherErr
 		case command := <-r.commands:
 			switch command.kind {
 			case registryRegister:
 				response, registerErr := r.register(state, command.registration, watcherFatal)
 				command.reply <- registryReply{response: response, err: registerErr}
+				if state.fatalErr != nil {
+					return registerErr
+				}
 			case registryUnregister:
 				entry := state.bySession[command.sessionID]
-				unregisterErr, fatal := r.unregister(state, entry)
-				command.reply <- registryReply{err: unregisterErr}
-				if fatal {
-					return unregisterErr
-				}
+				command.reply <- registryReply{err: r.unregister(state, entry)}
 			case registryWatcherUnregister:
-				unregisterErr, fatal := r.unregister(state, command.entry)
-				if fatal {
-					return unregisterErr
-				}
+				state.backgroundErr = errors.Join(state.backgroundErr, r.unregister(state, command.entry))
 			case registryLookup:
 				entry, ok := state.byAddress[command.address]
 				var record peerRecord
@@ -254,10 +321,43 @@ func (r *PeerRegistry) serve() (err error) {
 }
 
 func (r *PeerRegistry) register(state *registryState, registration peerRegistration, watcherFatal chan<- error) (response RegisterResponse, err error) {
-	published := false
+	var (
+		address          string
+		entry            *registryEntry
+		watcherAdmitted  bool
+		watcherStarted   bool
+		registrationDone bool
+	)
 	defer func() {
-		if !published && registration.control != nil {
+		recovered := recover()
+		if registrationDone && recovered == nil {
+			return
+		}
+		// A panic can happen after allocation or between index writes. Remove
+		// only this attempt's entries and release the lease before closing.
+		if entry != nil {
+			if state.byAddress[address] == entry {
+				delete(state.byAddress, address)
+			}
+			if state.bySession[registration.sessionID] == entry {
+				delete(state.bySession, registration.sessionID)
+			}
+			if state.byClient[registration.clientID] == entry {
+				delete(state.byClient, registration.clientID)
+			}
+		}
+		if address != "" {
+			r.pool.Release(address)
+		}
+		if watcherAdmitted && !watcherStarted {
+			state.watchers.Done()
+		}
+		if registration.control != nil {
 			err = errors.Join(err, closeRegistryControl(registration.control))
+		}
+		if recovered != nil {
+			state.fatalErr = newRegistryPanic("peer-registry-register", recovered)
+			err = errors.Join(err, state.fatalErr)
 		}
 	}()
 
@@ -283,11 +383,11 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 		return RegisterResponse{}, fmt.Errorf("invalid_request: session_id %q is already registered", registration.sessionID)
 	}
 
-	address, err := r.pool.Allocate(registration.preferredAddress)
+	address, err = r.pool.Allocate(registration.preferredAddress)
 	if err != nil {
 		return RegisterResponse{}, err
 	}
-	entry := &registryEntry{
+	entry = &registryEntry{
 		record: peerRecord{
 			sessionID:   registration.sessionID,
 			clientID:    registration.clientID,
@@ -297,17 +397,25 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 		},
 		control: registration.control,
 	}
-	state.byAddress[address] = entry
-	state.bySession[registration.sessionID] = entry
-	state.byClient[registration.clientID] = entry
-	state.watchers.Add(1)
-	go r.watchControl(entry, &state.watchers, watcherFatal)
-	published = true
-	return RegisterResponse{
+	response = RegisterResponse{
 		Version:         peer.ControlProtocolVersion,
 		VirtualAddress:  address,
 		PeerAddressPool: r.pool.CIDR(),
-	}, nil
+	}
+	state.byAddress[address] = entry
+	state.bySession[registration.sessionID] = entry
+	state.byClient[registration.clientID] = entry
+
+	state.watchers.Add(1)
+	watcherAdmitted = true
+	watcherStarted = r.startWatcher(func() {
+		r.watchControl(entry, &state.watchers, watcherFatal)
+	})
+	if !watcherStarted {
+		return RegisterResponse{}, errors.New("registry control watcher startup failed")
+	}
+	registrationDone = true
+	return response, nil
 }
 
 func (r *PeerRegistry) watchControl(entry *registryEntry, watchers *sync.WaitGroup, fatal chan<- error) {
@@ -330,30 +438,38 @@ func (r *PeerRegistry) watchControl(entry *registryEntry, watchers *sync.WaitGro
 
 // unregister removes only the exact published entry, so a late watcher event
 // cannot revoke a replacement that reused the same session or client ID.
-func (r *PeerRegistry) unregister(state *registryState, entry *registryEntry) (error, bool) {
+func (r *PeerRegistry) unregister(state *registryState, entry *registryEntry) error {
 	if entry == nil || state.bySession[entry.record.sessionID] != entry {
-		return nil, false
+		return nil
 	}
 	delete(state.bySession, entry.record.sessionID)
 	delete(state.byClient, entry.record.clientID)
 	delete(state.byAddress, entry.record.address)
 	closeErr := closeRegistryControl(entry.control)
 	r.pool.Release(entry.record.address)
-	revokeErr := r.invokeOnRevoke(entry.record.sessionID)
-	return errors.Join(closeErr, revokeErr), revokeErr != nil
+	r.queueRevocation(entry.record.sessionID)
+	return closeErr
 }
 
-func (r *PeerRegistry) invokeOnRevoke(sessionID string) (err error) {
+func closeRegistryControl(control net.Conn) error {
+	// yamux Stream.Close is only a local write half-close. Expire its local
+	// read deadline first so the watcher cannot wait for a remote FIN, without
+	// closing the yamux session or interrupting unrelated VPN streams.
+	deadlineErr := setRegistryReadDeadline(control)
+	closeErr := closeRegistryStream(control)
+	return errors.Join(deadlineErr, closeErr)
+}
+
+func setRegistryReadDeadline(control net.Conn) (err error) {
 	defer func() {
 		if value := recover(); value != nil {
-			err = newRegistryPanic("registry-on-revoke", value)
+			err = newRegistryPanic("registry-control-deadline", value)
 		}
 	}()
-	r.onRevoke(sessionID)
-	return nil
+	return control.SetReadDeadline(time.Now())
 }
 
-func closeRegistryControl(control net.Conn) (err error) {
+func closeRegistryStream(control net.Conn) (err error) {
 	defer func() {
 		if value := recover(); value != nil {
 			err = newRegistryPanic("registry-control-close", value)

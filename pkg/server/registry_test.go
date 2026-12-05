@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/yamux"
 )
 
 func newTestPool(t *testing.T) *addressPool {
@@ -234,8 +236,6 @@ func TestRegistryUnregisterClosesRegistrationAndReleasesAddress(t *testing.T) {
 	if err != nil || response.VirtualAddress != "198.18.0.2" {
 		t.Fatalf("Register = %#v, %v", response, err)
 	}
-	revoked := make(chan string, 1)
-	registry.onRevoke = func(sessionID string) { revoked <- sessionID }
 	if err := registry.Unregister("session-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -243,8 +243,9 @@ func TestRegistryUnregisterClosesRegistrationAndReleasesAddress(t *testing.T) {
 		t.Fatal("unregistered address still resolves")
 	}
 	assertPeerClosed(t, peer)
-	if sessionID := <-revoked; sessionID != "session-1" {
-		t.Fatalf("onRevoke session = %q", sessionID)
+	revoked := nextRegistryRevocation(t, registry)
+	if revoked != "session-1" {
+		t.Fatalf("revoked session = %q", revoked)
 	}
 	if err := registry.Unregister("session-1"); err != nil {
 		t.Fatalf("stale Unregister = %v", err)
@@ -261,8 +262,6 @@ func TestRegistryUnregisterClosesRegistrationAndReleasesAddress(t *testing.T) {
 func TestRegistryControlStreamCloseRevokesRecord(t *testing.T) {
 	registry := newPeerRegistry(context.Background(), newTestPool(t))
 	t.Cleanup(func() { _ = registry.Close() })
-	revoked := make(chan string, 2)
-	registry.onRevoke = func(sessionID string) { revoked <- sessionID }
 	stream, peer := net.Pipe()
 	if _, err := registry.Register(testRegistration("session-1", "client-1", "198.18.0.2", stream)); err != nil {
 		t.Fatal(err)
@@ -271,13 +270,8 @@ func TestRegistryControlStreamCloseRevokesRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	select {
-	case sessionID := <-revoked:
-		if sessionID != "session-1" {
-			t.Fatalf("onRevoke session = %q", sessionID)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("closing the control stream did not revoke the registration")
+	if sessionID := nextRegistryRevocation(t, registry); sessionID != "session-1" {
+		t.Fatalf("revoked session = %q", sessionID)
 	}
 	if _, ok := registry.Lookup("198.18.0.2"); ok {
 		t.Fatal("closed control stream left its record published")
@@ -366,26 +360,61 @@ func TestRegistryConcurrentCloseReturnsSameResult(t *testing.T) {
 	control.assertReadExited(t)
 }
 
-func TestRegistryRevokePanicIsReturnedAndCleanupIsJoined(t *testing.T) {
+func TestRegistryRevocationConsumerMayCallRegistry(t *testing.T) {
 	registry := newPeerRegistry(context.Background(), newTestPool(t))
-	closeErr := errors.New("revoked control close")
-	control := newRegistryTrackingConn(closeErr)
-	registry.onRevoke = func(string) { panic("revoke boom") }
-	if _, err := registry.Register(testRegistration("session-1", "client-1", "", control)); err != nil {
+	first := newRegistryTrackingConn(nil)
+	if _, err := registry.Register(testRegistration("session-1", "client-1", "", first)); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Unregister("session-1"); err != nil {
 		t.Fatal(err)
 	}
 
-	err := registry.Unregister("session-1")
-	if err == nil || !strings.Contains(err.Error(), "revoke boom") || !errors.Is(err, closeErr) {
-		t.Fatalf("Unregister error = %v, panic and close error", err)
-	}
-	control.assertReadExited(t)
-	if _, ok := registry.Lookup(controlAddress); ok {
-		t.Fatal("panic left the revoked record published")
-	}
-	closeResult := registry.Close()
-	if closeResult == nil || !strings.Contains(closeResult.Error(), "revoke boom") || !errors.Is(closeResult, closeErr) {
-		t.Fatalf("Close after panic = %v", closeResult)
+	consumerDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sessionID, err := registry.NextRevocation(ctx)
+		if err != nil || sessionID != "session-1" {
+			consumerDone <- errors.Join(errors.New("first revocation"), err)
+			return
+		}
+		if _, ok := registry.Lookup(controlAddress); ok {
+			consumerDone <- errors.New("revoked address still resolves")
+			return
+		}
+		if err := registry.Unregister("missing"); err != nil {
+			consumerDone <- err
+			return
+		}
+		second, secondPeer := net.Pipe()
+		defer secondPeer.Close()
+		if _, err := registry.Register(testRegistration("session-2", "client-2", "198.18.0.2", second)); err != nil {
+			consumerDone <- err
+			return
+		}
+		if err := registry.Close(); err != nil {
+			consumerDone <- err
+			return
+		}
+		sessionID, err = registry.NextRevocation(ctx)
+		if err != nil || sessionID != "session-2" {
+			consumerDone <- errors.Join(errors.New("second revocation"), err)
+			return
+		}
+		if _, err := registry.NextRevocation(ctx); !errors.Is(err, net.ErrClosed) {
+			consumerDone <- errors.Join(errors.New("duplicate revocation"), err)
+			return
+		}
+		consumerDone <- nil
+	}()
+	select {
+	case err := <-consumerDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("revocation consumer reentered the registry and deadlocked")
 	}
 }
 
@@ -406,7 +435,183 @@ func TestRegistryParentCancellationClosesAndJoinsWatcher(t *testing.T) {
 	}
 }
 
+func TestRegistryCloseWithYamuxControlDoesNotWaitForRemoteClose(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	clientSession, err := yamux.Client(clientConn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSession, err := yamux.Server(serverConn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	clientControl, err := clientSession.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = clientControl.Close() })
+	serverControl, err := serverSession.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	if _, err := registry.Register(testRegistration("session-1", "client-1", "", serverControl)); err != nil {
+		t.Fatal(err)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- registry.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close = %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+		<-closed
+		t.Fatal("Close waited for the remote yamux stream to close")
+	}
+	if clientSession.IsClosed() || serverSession.IsClosed() {
+		t.Fatal("registry Close shut down unrelated yamux session traffic")
+	}
+}
+
+func TestRegistryWatcherUnregisterErrorIsStoredForClose(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	closeErr := errors.New("watcher close failure")
+	control := newRegistryTrackingConn(closeErr)
+	if _, err := registry.Register(testRegistration("session-1", "client-1", "", control)); err != nil {
+		t.Fatal(err)
+	}
+	control.endRead()
+	if sessionID := nextRegistryRevocation(t, registry); sessionID != "session-1" {
+		t.Fatalf("revoked session = %q", sessionID)
+	}
+	if err := registry.Close(); !errors.Is(err, closeErr) {
+		t.Fatalf("Close = %v, want watcher-driven close error", err)
+	}
+}
+
+func TestRegistryWatcherStartPanicRollsBackLeaseAndIndexes(t *testing.T) {
+	pool := newTestPool(t)
+	registry := newPeerRegistry(context.Background(), pool)
+	registry.startWatcher = func(func()) bool { panic("watcher start boom") }
+	stream, peer := net.Pipe()
+	closeErr := errors.New("panic rollback close")
+	control := &closeErrorConn{Conn: stream, err: closeErr}
+	_, err := registry.Register(testRegistration("session-1", "client-1", "198.18.0.2", control))
+	if err == nil || !strings.Contains(err.Error(), "watcher start boom") || !errors.Is(err, closeErr) {
+		t.Fatalf("Register error = %v, want watcher-start panic and rollback close error", err)
+	}
+	assertPeerClosed(t, peer)
+	_ = peer.Close()
+	if closeResult := registry.Close(); closeResult == nil || !strings.Contains(closeResult.Error(), "watcher start boom") || !errors.Is(closeResult, closeErr) {
+		t.Fatalf("Close = %v, want watcher-start panic and rollback close error", closeResult)
+	}
+	address, allocateErr := pool.Allocate("198.18.0.2")
+	if allocateErr != nil || address != "198.18.0.2" {
+		t.Fatalf("lease after panic = %q, %v; want released 198.18.0.2", address, allocateErr)
+	}
+	pool.Release(address)
+}
+
+func TestRegistryWatcherStartFailureRollsBackAdmissionAndAllowsRetry(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	startWatcher := registry.startWatcher
+	registry.startWatcher = func(func()) bool { return false }
+	stream, peer := net.Pipe()
+	if _, err := registry.Register(testRegistration("session-1", "client-1", "198.18.0.2", stream)); err == nil {
+		t.Fatal("Register succeeded without a control watcher")
+	}
+	assertPeerClosed(t, peer)
+	_ = peer.Close()
+
+	registry.startWatcher = startWatcher
+	retry, retryPeer := net.Pipe()
+	response, err := registry.Register(testRegistration("session-1", "client-1", "198.18.0.2", retry))
+	if err != nil || response.VirtualAddress != "198.18.0.2" {
+		t.Fatalf("retry Register = %#v, %v", response, err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- registry.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close retained a phantom watcher count")
+	}
+	_ = retryPeer.Close()
+}
+
+func TestRegistryCloseWinsWatcherPanic(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	firstWatcherDone := make(chan struct{})
+	registry.startWatcher = func(run func()) bool {
+		go func() {
+			defer close(firstWatcherDone)
+			run()
+		}()
+		return true
+	}
+	control := newRegistryPanicReadConn()
+	if _, err := registry.Register(testRegistration("session-1", "client-1", "", control)); err != nil {
+		t.Fatal(err)
+	}
+
+	secondStarted := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	registry.startWatcher = func(run func()) bool {
+		close(secondStarted)
+		<-releaseSecond
+		go run()
+		return true
+	}
+	second := newRegistryTrackingConn(nil)
+	secondRegistered := make(chan error, 1)
+	go func() {
+		_, err := registry.Register(testRegistration("session-2", "client-2", "", second))
+		secondRegistered <- err
+	}()
+	<-secondStarted
+	control.releaseRead()
+	<-firstWatcherDone
+
+	closed := make(chan error, 1)
+	go func() { closed <- registry.Close() }()
+	<-registry.ctx.Done()
+	close(releaseSecond)
+	select {
+	case err := <-closed:
+		if err != nil && strings.Contains(err.Error(), "watcher read boom") {
+			t.Fatalf("administrative Close returned watcher panic: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish")
+	}
+	<-secondRegistered
+}
+
 const controlAddress = "198.18.0.2"
+
+func nextRegistryRevocation(t *testing.T, registry *PeerRegistry) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	sessionID, err := registry.NextRevocation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sessionID
+}
 
 func assertPeerClosed(t *testing.T, peer net.Conn) {
 	t.Helper()
@@ -461,6 +666,10 @@ func (c *registryTrackingConn) Close() error {
 	return c.closeErr
 }
 
+func (c *registryTrackingConn) endRead() {
+	c.closeOnce.Do(func() { close(c.closed) })
+}
+
 func (c *registryTrackingConn) LocalAddr() net.Addr              { return registryTestAddr("local") }
 func (c *registryTrackingConn) RemoteAddr() net.Addr             { return registryTestAddr("remote") }
 func (c *registryTrackingConn) SetDeadline(time.Time) error      { return nil }
@@ -473,6 +682,33 @@ func (c *registryTrackingConn) assertReadExited(t *testing.T) {
 	default:
 		t.Fatal("registry returned before the control watcher exited")
 	}
+}
+
+type registryPanicReadConn struct {
+	*registryTrackingConn
+	releaseOnce sync.Once
+	startedOnce sync.Once
+	started     chan struct{}
+	release     chan struct{}
+}
+
+func newRegistryPanicReadConn() *registryPanicReadConn {
+	return &registryPanicReadConn{
+		registryTrackingConn: newRegistryTrackingConn(nil),
+		started:              make(chan struct{}),
+		release:              make(chan struct{}),
+	}
+}
+
+func (c *registryPanicReadConn) Read([]byte) (int, error) {
+	c.startedOnce.Do(func() { close(c.started) })
+	<-c.release
+	panic("watcher read boom")
+}
+
+func (c *registryPanicReadConn) releaseRead() {
+	<-c.started
+	c.releaseOnce.Do(func() { close(c.release) })
 }
 
 type registryTestAddr string
