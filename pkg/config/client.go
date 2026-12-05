@@ -20,6 +20,11 @@ type ClientConfig struct {
 	ExtraCIDR []string      `yaml:"extra-cidr"`
 	Port      int           `yaml:"port"` // server loopback port
 	LogLevel  string        `yaml:"log-level"`
+	// PeerSharing registers this client for reverse connections from other
+	// clients on the same server.
+	PeerSharing bool `yaml:"peer-sharing"`
+	// ResetPeerLease is a one-shot CLI action, not a config-file key.
+	ResetPeerLease bool `yaml:"-"`
 	// InstallServer auto-installs and starts the server on the remote host
 	// over SSH when nothing is listening on the loopback port (opt-in).
 	InstallServer bool `yaml:"install-server"`
@@ -30,10 +35,11 @@ type ClientConfig struct {
 
 func DefaultClientConfig() *ClientConfig {
 	return &ClientConfig{
-		Mode:     string(ProxyTypeGlobal),
-		Stack:    string(DualStack),
-		Port:     DefaultPort,
-		LogLevel: "debug",
+		Mode:        string(ProxyTypeGlobal),
+		Stack:       string(DualStack),
+		Port:        DefaultPort,
+		LogLevel:    "debug",
+		PeerSharing: true,
 		// CLI silently auto-installs the server when it isn't running.
 		// Opt out with --install-server=false or install-server: false.
 		InstallServer: true,

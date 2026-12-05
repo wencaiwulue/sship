@@ -65,6 +65,40 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
+func TestClientConfigPeerSharingDefaultsTrue(t *testing.T) {
+	if !DefaultClientConfig().PeerSharing {
+		t.Fatal("default peer-sharing = false, want true")
+	}
+
+	path := filepath.Join(t.TempDir(), "client.yaml")
+	contents := []byte("ssh:\n  addr: 203.0.113.10:22\n  username: root\n")
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadClientConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.PeerSharing {
+		t.Fatal("loaded peer-sharing default = false, want true")
+	}
+}
+
+func TestClientConfigPeerSharingExplicitFalse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "client.yaml")
+	contents := []byte("ssh:\n  addr: 203.0.113.10:22\n  username: root\npeer-sharing: false\n")
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadClientConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PeerSharing {
+		t.Fatal("explicit peer-sharing false was ignored")
+	}
+}
+
 func TestValidatePacUsesBuiltInWhenPathEmpty(t *testing.T) {
 	// mode=pac without a path falls back to the built-in rules (no error).
 	cfg := DefaultClientConfig()

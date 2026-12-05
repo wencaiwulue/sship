@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 
 	log "github.com/sirupsen/logrus"
 
 	"github.com/wencaiwulue/sship/pkg/config"
 	"github.com/wencaiwulue/sship/pkg/engine"
+	"github.com/wencaiwulue/sship/pkg/peer"
 	"github.com/wencaiwulue/sship/pkg/tun"
 	"github.com/wencaiwulue/sship/pkg/util"
 )
@@ -18,6 +20,38 @@ import (
 // tunnel) → TUN + local DNS (CLI bootstrap) → engine.Start (gVisor stack +
 // forwarders) → wait for ctx or tunnel death.
 func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
+	serverKey := cfg.SSH.Addr + "\x00" + cfg.SSH.User
+	if cfg.ResetPeerLease {
+		if err := resetPeerLease(serverKey); err != nil {
+			return err
+		}
+	}
+	var peerOptions *peer.Options
+	if cfg.PeerSharing {
+		clientID, preferred, err := loadPeerLease(serverKey)
+		if err != nil {
+			return err
+		}
+		hostname, err := os.Hostname()
+		if err != nil {
+			return fmt.Errorf("get hostname for peer registration: %w", err)
+		}
+		peerOptions = &peer.Options{
+			Enabled: true, ClientID: clientID, DisplayName: hostname, PreferredAddress: preferred,
+			OnUpdate: func(status peer.Status) {
+				if status.Err != nil {
+					log.Errorf("peer registration failed: %v", status.Err)
+					return
+				}
+				if err := savePeerLease(serverKey, clientID, status.Address); err != nil {
+					log.Errorf("save peer lease: %v", err)
+					return
+				}
+				log.Infof("本机虚拟内网地址: %s", status.Address)
+			},
+		}
+	}
+
 	e := engine.New()
 	engineConfig := engine.Config{
 		SSH: cfg.SSH, Mode: cfg.Mode, PAC: cfg.PAC, Port: cfg.Port,
@@ -78,6 +112,7 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
 	}
 	runtime.Network = guard
 	runtime.OnDNSAnswer = newDNSAnswerRouter(device.Name)
+	runtime.Peer = peerOptions
 
 	startCalled = true
 	if err := e.Start(runtime); err != nil {
