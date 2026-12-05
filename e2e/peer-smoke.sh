@@ -50,11 +50,17 @@ start_client() {
   $compose exec -T -d "$service" sh -c '
     echo $$ > /tmp/sship.pid
     exec sship client --ssh-addr sshd:22 --ssh-username root --ssh-password testpassword \
-      --port 56788 --stack ipv4 --extra-cidr '"$PEER_POOL"' \
+      --port 56788 --stack ipv4 \
       --install-server=false --peer-sharing='"$sharing"' > /tmp/sship.log 2>&1'
   for i in $(seq 1 40); do
     if $compose exec -T "$service" grep -q "sship is up" /tmp/sship.log 2>/dev/null; then
       if [ "$sharing" = false ] || [ -n "$(assigned_address "$service")" ]; then
+        pid=$(client_pid "$service")
+        [ -n "$pid" ] || { echo "ERROR: $service did not record its PID" >&2; return 1; }
+        case "$service" in
+          client) CLIENT_A_PID=$pid ;;
+          client-b) CLIENT_B_PID=$pid ;;
+        esac
         return 0
       fi
     fi
@@ -142,6 +148,8 @@ for i in $(seq 1 10); do
   [ "$i" = 10 ] && { echo "ERROR: loopback HTTP service did not start" >&2; exit 1; }
   sleep 1
 done
+HTTPD_PID=$($compose exec -T client sh -c 'cat /tmp/httpd.pid 2>/dev/null || true')
+[ -n "$HTTPD_PID" ] || { echo "ERROR: HTTP service did not record its PID" >&2; exit 1; }
 
 # 4. No second registration: B uses A's virtual IP and the unchanged port.
 if ! HTTP_CODE=$($compose exec -T client-b curl -sS -m 10 -o /tmp/peer-http-response \
@@ -170,6 +178,8 @@ for i in $(seq 1 10); do
   }
   sleep 1
 done
+UDP_ECHO_PID=$($compose exec -T client sh -c 'cat /tmp/udp-echo.pid 2>/dev/null || true')
+[ -n "$UDP_ECHO_PID" ] || { echo "ERROR: UDP service did not record its PID" >&2; exit 1; }
 UDP_STARTED=$(date +%s)
 if ! UDP_RESPONSE=$($compose exec -T client-b sh -c \
   "printf peer-udp-ok | socat -t 5 -T 5 - UDP:$A_ADDRESS:$UDP_PORT"); then
@@ -222,8 +232,13 @@ stop_client client
 stop_client client-b
 stop_test_services client
 for service in client client-b; do
-  if client_running "$service"; then
-    echo "ERROR: $service client process is still running" >&2
+  case "$service" in
+    client) pid=$CLIENT_A_PID ;;
+    client-b) pid=$CLIENT_B_PID ;;
+  esac
+  [ -n "$pid" ] || { echo "ERROR: $service PID was not captured" >&2; exit 1; }
+  if $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
+    echo "ERROR: $service client process $pid is still running" >&2
     exit 1
   fi
   ROUTES=$($compose exec -T "$service" ip route show "$PEER_POOL")
@@ -232,13 +247,21 @@ for service in client client-b; do
   [ -z "$SESSIONS" ] || { echo "ERROR: $service retained SSH session: $SESSIONS" >&2; exit 1; }
 done
 for name in httpd udp-echo; do
-  if $compose exec -T client sh -c "cat /tmp/$name.pid 2>/dev/null" | grep -q .; then
-    echo "ERROR: test service $name left a pid file after cleanup" >&2
+  case "$name" in
+    httpd) pid=$HTTPD_PID ;;
+    udp-echo) pid=$UDP_ECHO_PID ;;
+  esac
+  if $compose exec -T client kill -0 "$pid" 2>/dev/null; then
+    echo "ERROR: test service $name process $pid is still running" >&2
     exit 1
   fi
 done
 if $compose exec -T client nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
   echo "ERROR: test HTTP service still accepts connections" >&2
+  exit 1
+fi
+if $compose exec -T client ss -H -u -l | grep -F "127.0.0.1:$UDP_PORT" >/dev/null; then
+  echo "ERROR: test UDP listener is still present" >&2
   exit 1
 fi
 

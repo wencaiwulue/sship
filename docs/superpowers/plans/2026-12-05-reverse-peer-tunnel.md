@@ -13,7 +13,7 @@
 - Implement `docs/superpowers/specs/2026-12-05-reverse-peer-tunnel-design.md`; do not add full IP packet routing, LAN access, user ACLs, port scanning, service discovery or a server lease database.
 - `peer-sharing` defaults to true. Disabled clients do not register or accept reverse streams but may access participating peers.
 - One client receives one virtual IPv4 address; the port is unchanged. Only `127.0.0.1` is a valid reverse target.
-- Default pool is `198.18.0.0/16`, configurable with server YAML `peer-address-pool`; reserve `.1` and allocate `.2` through `.255.254`.
+- Default pool is `198.18.0.0/16`, configurable with server YAML `peer-address-pool`; reserve `.1` and allocate `.2` through `.255.254`. CLI also accepts client YAML/flag `peer-address-pool` as the initial route hint. Registered clients install the server-returned pool; outbound-only clients must configure the same custom pool as the server. Android retains its `0.0.0.0/0` route.
 - Control uses `ProtoControl = 0x03`, two-byte big-endian length plus JSON, maximum 4096 bytes, protocol version 1.
 - Registration response timeout is 10 seconds; reverse Open and local target dial each use 5 seconds. Yamux keepalive remains 15 seconds; UDP idle remains 60 seconds.
 - Server errors: `invalid_request`, `duplicate_client`, `address_conflict`, `address_out_of_pool`, `pool_exhausted`. `registration_timeout` is generated locally by the client.
@@ -272,6 +272,7 @@ type peerRecord struct {
 }
 
 type peerRegistration struct {
+    version          int
     sessionID        string
     clientID         string
     displayName      string
@@ -335,7 +336,7 @@ Expected: compile failure because PeerRegistry is undefined.
 
 - [ ] **Step 3: Implement the Registry actor**
 
-Keep all maps in the Registry event loop: by address, by session ID and by client ID. `Register` calls `RegisterRequest.Validate`, rejects an active duplicate clientID, allocates through the pool, then atomically publishes the record and starts one tracked control-stream watcher. Any failure before publication closes the supplied stream; no partial record remains.
+Keep all maps in the Registry event loop: by address, by session ID and by client ID. PeerSession copies the original request version into `peerRegistration`; `Register` reconstructs `RegisterRequest` with that exact version and calls `RegisterRequest.Validate` before allocation. Version 2 returns `invalid_request` without consuming an address. `Register` rejects an active duplicate clientID, allocates through the pool, then atomically publishes the record and starts one tracked control-stream watcher. Any failure before publication closes the supplied stream; no partial record remains.
 
 `Unregister` deletes the record, closes the registration stream, releases the address and invokes `onRevoke(sessionID)` so the server closes relays involving that session. `Lookup` returns a copy of the record. `Close` rejects new commands, unregisters every session, joins watchers and returns joined cleanup errors. Unknown or stale unregister events are no-ops.
 
@@ -425,7 +426,7 @@ git commit -m "feat: relay peer flows through reverse yamux streams" -m "Co-Auth
 **Interfaces:**
 - Produces: `peer.Options{Enabled bool, ClientID, DisplayName, PreferredAddress string, OnUpdate func(Status)}`.
 - Produces: `Status{Address, Pool string; Err error}`.
-- Produces: `newClient(ctx, session, options) *Client`, `Close() error`.
+- Produces: `newClient(ctx, session, options) *Client`, `Done()`, `Wait()`, `Close() error`. Engine monitors peer completion: ordinary registration rejection remains nonfatal, while a peer `lifecycle.PanicError` terminates Engine after full cleanup.
 - Extends `engine.Runtime` with `Peer *peer.Options`.
 
 - [ ] **Step 1: Write failing registration and ReverseHost tests**
@@ -489,7 +490,7 @@ git commit -m "feat: add automatic client peer registration" -m "Co-Authored-By:
 - Modify: `examples/client.yaml`
 
 **Interfaces:**
-- Produces: `ClientConfig.PeerSharing bool` with default true and YAML `peer-sharing`.
+- Produces: `ClientConfig.PeerSharing bool` with default true and YAML `peer-sharing`; `ClientConfig.PeerAddressPool string` with default `198.18.0.0/16`, YAML/flag `peer-address-pool`, and automatic CLI TUN pool routing.
 - Produces: `loadPeerLease(serverKey string) (clientID, preferred string, err error)` and `savePeerLease(serverKey, clientID, preferred string) error`.
 - Produces: CLI `--reset-peer-lease`.
 
@@ -526,7 +527,7 @@ Expected: compile failure for the new config and lease functions.
 
 Use a versioned JSON document keyed by `SSH address + "\x00" + username`. Generate a UUID once with `uuid.NewString()`, save it before network registration, and never replace it during preferred-address updates. Write to a same-directory temporary file, `Sync`, `Close`, chmod 0600, rename, and sync the directory. Loading a missing file creates a new record; malformed JSON returns an actionable error instead of silently changing identity.
 
-`Connect` constructs `peer.Options` with the stored identity, hostname display name and `OnUpdate` logging. On successful registration, save the returned address before logging the peer endpoint. `--reset-peer-lease` deletes the record before loading so a fresh clientID and address are requested.
+`Connect` constructs `peer.Options` with the stored identity, hostname display name and `OnUpdate` logging. `buildTunConf` adds the configured client pool as the initial route; successful registration calls the existing TUN route helper with the returned pool, then saves the returned address before logging the peer endpoint. Outbound-only mode retains the configured initial route. `--reset-peer-lease` deletes the record before loading so a fresh clientID and address are requested.
 
 - [ ] **Step 4: Verify GREEN and commit**
 
@@ -618,7 +619,7 @@ Extend the compose stack with `client-b` using the same privileged TUN setup. Ad
 5. Start a UDP echo service after registration and verify a datagram response.
 6. Restart A and assert its preferred address is reused.
 7. Disable A's peer-sharing and assert B cannot open the previous address.
-8. Stop both clients and assert routes, sessions and test services are gone.
+8. Stop both clients and assert routes, sessions and test services are gone using captured PIDs for direct `kill -0` checks; also assert the UDP listener is gone. Do not pass a manual peer-pool `--extra-cidr`, so the default automatic CLI routing is exercised.
 
 Run the new script before wiring the feature to prove it fails with connection refusal, then implement/fix until it passes.
 

@@ -75,6 +75,12 @@ PeerRegistration and LeaseStore retain its identity and preferred address for
 reconnection. The normal TUN address and ordinary forward protocol framing are
 unchanged.
 
+The CLI adds its client-side `peer-address-pool` (default `198.18.0.0/16`) to
+the initial TUN routes. Successful registration installs/replaces the route
+with the authoritative pool in the server response. Outbound-only clients do
+not receive that response, so a custom server pool must also be configured on
+those clients. Android retains its existing `0.0.0.0/0` full-tunnel route.
+
 ```text
 Server
 ├── PeerRegistry actor   sole owner of virtual IP -> session leases

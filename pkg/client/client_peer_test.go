@@ -11,7 +11,67 @@ import (
 
 	"github.com/wencaiwulue/sship/pkg/config"
 	"github.com/wencaiwulue/sship/pkg/peer"
+	"github.com/wencaiwulue/sship/pkg/tun"
 )
+
+func TestBuildTunConfAddsConfiguredPeerPoolRoute(t *testing.T) {
+	cfg := config.DefaultClientConfig()
+	cfg.Stack = string(config.SingleStackIPv4)
+	cfg.PeerAddressPool = "100.64.0.0/16"
+	conf, err := buildTunConf(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range conf.Routes {
+		if route.Dst.String() == "100.64.0.0/16" {
+			return
+		}
+	}
+	t.Fatalf("TUN routes do not contain peer pool: %+v", conf.Routes)
+}
+
+func TestRegisteredPeerStatusReplacesPoolRoute(t *testing.T) {
+	originalAddRoutes := addPeerPoolRoutes
+	t.Cleanup(func() { addPeerPoolRoutes = originalAddRoutes })
+	var gotName string
+	var gotRoutes []tun.Route
+	addPeerPoolRoutes = func(name string, routes ...tun.Route) error {
+		gotName = name
+		gotRoutes = append(gotRoutes, routes...)
+		return nil
+	}
+	updated := false
+	options := &peer.Options{OnUpdate: func(peer.Status) { updated = true }}
+	withPeerPoolRoute(options, "tun-test")
+	options.OnUpdate(peer.Status{Address: "100.65.0.2", Pool: "100.65.0.0/16"})
+	if gotName != "tun-test" || len(gotRoutes) != 1 || gotRoutes[0].Dst.String() != "100.65.0.0/16" {
+		t.Fatalf("installed route = %q %+v, want tun-test 100.65.0.0/16", gotName, gotRoutes)
+	}
+	if !updated {
+		t.Fatal("pool route wrapper suppressed registration persistence callback")
+	}
+
+	addPeerPoolRoutes = func(string, ...tun.Route) error {
+		t.Fatal("registration rejection attempted to install a peer route")
+		return nil
+	}
+	options.OnUpdate(peer.Status{Err: errors.New("duplicate_client")})
+}
+
+func TestBuildTunConfDefaultPeerPoolRoute(t *testing.T) {
+	cfg := config.DefaultClientConfig()
+	cfg.Stack = string(config.SingleStackIPv4)
+	conf, err := buildTunConf(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range conf.Routes {
+		if route.Dst.String() == "198.18.0.0/16" {
+			return
+		}
+	}
+	t.Fatalf("default TUN routes do not contain peer pool: %+v", conf.Routes)
+}
 
 func TestPeerOptionsResetBeforeLoadIsOneShot(t *testing.T) {
 	setPeerLeaseHome(t)

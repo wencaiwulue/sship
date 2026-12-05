@@ -83,6 +83,11 @@ func newTestYamuxPair(t *testing.T) (*yamux.Session, *yamux.Session) {
 
 func sendTestRegistration(t *testing.T, session *yamux.Session, clientID, preferred string) (net.Conn, RegisterResponse) {
 	t.Helper()
+	return sendTestRegistrationVersion(t, session, clientID, preferred, peer.ControlProtocolVersion)
+}
+
+func sendTestRegistrationVersion(t *testing.T, session *yamux.Session, clientID, preferred string, version int) (net.Conn, RegisterResponse) {
+	t.Helper()
 	control, err := session.Open()
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +96,7 @@ func sendTestRegistration(t *testing.T, session *yamux.Session, clientID, prefer
 		t.Fatal(err)
 	}
 	request := peer.RegisterRequest{
-		Version:          peer.ControlProtocolVersion,
+		Version:          version,
 		ClientID:         clientID,
 		DisplayName:      clientID + " display",
 		PreferredAddress: preferred,
@@ -287,6 +292,27 @@ func TestPeerSessionRegistersControlAndRejectsSecondControl(t *testing.T) {
 	}
 	if err := fixture.peer.Close(); err != nil {
 		t.Fatalf("second Close = %v", err)
+	}
+}
+
+func TestPeerSessionRejectsVersionTwoWithoutAllocatingAddress(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	t.Cleanup(func() { _ = registry.Close() })
+	fixture := newPeerSessionFixture(t, context.Background(), registry, "version-2-session")
+
+	control, response := sendTestRegistrationVersion(t, fixture.client, "version-2-client", "", peer.ControlProtocolVersion+1)
+	defer control.Close()
+	if response.Error == nil || response.Error.Code != "invalid_request" {
+		t.Fatalf("version 2 response = %#v, want invalid_request", response)
+	}
+	if response.VirtualAddress != "" {
+		t.Fatalf("version 2 response allocated address %q", response.VirtualAddress)
+	}
+
+	valid := newPeerSessionFixture(t, context.Background(), registry, "valid-session")
+	_, validResponse := registerTestClient(t, valid.client, "valid-client", "")
+	if validResponse.VirtualAddress != "198.18.0.2" {
+		t.Fatalf("first valid allocation = %q, want unused first address 198.18.0.2", validResponse.VirtualAddress)
 	}
 }
 

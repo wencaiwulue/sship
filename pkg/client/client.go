@@ -17,6 +17,8 @@ import (
 	"github.com/wencaiwulue/sship/pkg/util"
 )
 
+var addPeerPoolRoutes = tun.AddRoutes
+
 // Connect brings up the VPN: engine.Prepare (SSH, remote DNS, router,
 // tunnel) → TUN + local DNS (CLI bootstrap) → engine.Start (gVisor stack +
 // forwarders) → wait for ctx or tunnel death.
@@ -86,6 +88,7 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
 	}
 	runtime.Network = guard
 	runtime.OnDNSAnswer = newDNSAnswerRouter(device.Name)
+	withPeerPoolRoute(peerOptions, device.Name)
 	runtime.Peer = peerOptions
 
 	startCalled = true
@@ -145,10 +148,39 @@ func peerOptionsForConfig(cfg *config.ClientConfig) (*peer.Options, error) {
 	}, nil
 }
 
+// withPeerPoolRoute installs the authoritative server pool after registration.
+// Outbound-only clients have no registration callback and retain the initial
+// route installed from ClientConfig.PeerAddressPool by buildTunConf.
+func withPeerPoolRoute(options *peer.Options, tunName string) {
+	if options == nil {
+		return
+	}
+	onUpdate := options.OnUpdate
+	options.OnUpdate = func(status peer.Status) {
+		if status.Err == nil {
+			pool, err := config.ParsePeerAddressPool(status.Pool)
+			if err == nil {
+				err = addPeerPoolRoutes(tunName, tun.Route{Dst: *pool})
+			}
+			if err != nil {
+				log.Warnf("add peer pool route %s: %v", status.Pool, err)
+			}
+		}
+		if onUpdate != nil {
+			onUpdate(status)
+		}
+	}
+}
+
 // buildTunConf builds the TUN device config: addresses per stack setting,
 // routes for the configured extra CIDRs and host routes for remote DNS servers.
 func buildTunConf(cfg *config.ClientConfig, servers []string) (tun.Config, error) {
 	var routes []tun.Route
+	pool, err := config.ParsePeerAddressPool(cfg.PeerAddressPool)
+	if err != nil {
+		return tun.Config{}, err
+	}
+	routes = append(routes, tun.Route{Dst: *pool})
 	for _, r := range cfg.ExtraCIDR {
 		_, c, err := net.ParseCIDR(r)
 		if err != nil {

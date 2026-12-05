@@ -30,6 +30,7 @@ type peerRecord struct {
 }
 
 type peerRegistration struct {
+	version          int
 	sessionID        string
 	clientID         string
 	displayName      string
@@ -362,7 +363,7 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 	}()
 
 	request := peer.RegisterRequest{
-		Version:          peer.ControlProtocolVersion,
+		Version:          registration.version,
 		ClientID:         registration.clientID,
 		DisplayName:      registration.displayName,
 		PreferredAddress: registration.preferredAddress,

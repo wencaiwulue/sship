@@ -84,6 +84,39 @@ func TestClientConfigPeerSharingDefaultsTrue(t *testing.T) {
 	}
 }
 
+func TestClientConfigPeerAddressPoolDefaultAndYAML(t *testing.T) {
+	if got := DefaultClientConfig().PeerAddressPool; got != "198.18.0.0/16" {
+		t.Fatalf("default peer-address-pool = %q, want 198.18.0.0/16", got)
+	}
+
+	path := filepath.Join(t.TempDir(), "client.yaml")
+	contents := []byte("ssh:\n  addr: 203.0.113.10:22\n  username: root\npeer-address-pool: 100.64.0.0/16\n")
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadClientConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PeerAddressPool != "100.64.0.0/16" {
+		t.Fatalf("loaded peer-address-pool = %q, want 100.64.0.0/16", cfg.PeerAddressPool)
+	}
+	if err := cfg.Apply(); err != nil {
+		t.Fatalf("Apply custom client pool: %v", err)
+	}
+}
+
+func TestClientConfigPeerAddressPoolRejectsInvalid(t *testing.T) {
+	cfg := DefaultClientConfig()
+	cfg.SSH.Addr = "203.0.113.10:22"
+	for _, pool := range []string{"", "not-a-cidr", "2001:db8::/64"} {
+		cfg.PeerAddressPool = pool
+		if err := cfg.Apply(); err == nil {
+			t.Errorf("Apply accepted peer-address-pool %q", pool)
+		}
+	}
+}
+
 func TestClientConfigPeerSharingExplicitFalse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "client.yaml")
 	contents := []byte("ssh:\n  addr: 203.0.113.10:22\n  username: root\npeer-sharing: false\n")

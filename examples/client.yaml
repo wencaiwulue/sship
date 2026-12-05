@@ -11,3 +11,4 @@ extra-cidr:
 port: 56788                 # server 环回监听端口，与 server 约定
 log-level: info
 peer-sharing: true           # 允许同 server 客户端访问本机 localhost 服务
+peer-address-pool: 198.18.0.0/16 # 初始对端路由；仅出站且 server 自定义池时必须保持一致

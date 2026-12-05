@@ -108,6 +108,7 @@ mode: global                # global | pac
 pac: /etc/sship/proxy.pac  # 本地路径或 https URL，mode=pac 时必填
 stack: dual                 # ipv4 | ipv6 | dual
 peer-sharing: true          # register this client for reverse peer connections
+peer-address-pool: 198.18.0.0/16 # initial CLI peer route hint
 extra-cidr:
   - 192.168.0.0/24
 port: 56788                 # server 环回监听端口，与 server 约定
@@ -130,7 +131,7 @@ Notes:
   readable (`0644`); the systemd unit runs the server under a `DynamicUser`,
   which cannot read a `0600` file.
 - Most config keys can equally be passed as CLI flags
-  (`--ssh-addr`, `--mode`, `--pac`, `--stack`, `--extra-cidr`, `--port`, ...).
+  (`--ssh-addr`, `--mode`, `--pac`, `--stack`, `--extra-cidr`, `--peer-address-pool`, `--port`, ...).
   Exceptions: `log-level` and `ssh.jump` are config-file only — there are no
   `--log-level` or `--ssh-jump` flags.
 
@@ -230,6 +231,15 @@ enabled; there is no user-level ACL or per-service authorization. Set
 **Allow clients on this server to access local services** profile switch, to disable
 inbound sharing. A client with sharing disabled can still access other clients
 that share.
+
+The CLI routes the peer pool through TUN automatically; `--extra-cidr` is not
+needed. Its client-side `peer-address-pool` (YAML or `--peer-address-pool`)
+defaults to `198.18.0.0/16` as an initial route hint. A registered client then
+installs/replaces the route with the pool returned by the server. An
+outbound-only client (`peer-sharing: false`) receives no registration response,
+so when the server uses a custom pool it must configure the same pool itself.
+Android keeps its existing `0.0.0.0/0` full-tunnel route and does not use this
+CLI-only setting.
 
 The client saves its stable identity and preferred address per SSH server and
 requests the same address after reconnecting or a server restart. An address

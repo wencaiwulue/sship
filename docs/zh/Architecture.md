@@ -64,6 +64,10 @@ yamux stream 实现 `net.Conn`，服务端"解析代理信息 + 双向 pipe"的�
 `peer-address-pool` 为每个客户端分配一个 IPv4 地址；客户端的 PeerRegistration 与
 LeaseStore 保存身份和首选地址供重连恢复。原有 TUN 地址与普通正向协议分帧保持不变。
 
+CLI 将客户端 `peer-address-pool`（默认 `198.18.0.0/16`）加入初始 TUN 路由。注册成功后，
+按 server 响应中的权威地址池安装/替换路由。仅出站客户端没有注册响应，因此 server 使用自定义池时
+也必须在这些客户端配置相同的池。Android 保持现有 `0.0.0.0/0` 全隧道路由。
+
 ```text
 Server
 ├── PeerRegistry actor   独占维护 虚拟IP -> session 租约映射

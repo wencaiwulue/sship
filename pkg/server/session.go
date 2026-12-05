@@ -254,7 +254,7 @@ func (s *PeerSession) register(stream net.Conn) {
 
 	control := &registrationControl{Conn: stream, registering: true}
 	response, registerErr := s.registry.Register(peerRegistration{
-		sessionID: s.id, clientID: request.ClientID, displayName: request.DisplayName,
+		version: request.Version, sessionID: s.id, clientID: request.ClientID, displayName: request.DisplayName,
 		preferredAddress: request.PreferredAddress, session: s.session, control: control,
 	})
 	if registerErr != nil {

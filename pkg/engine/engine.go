@@ -231,7 +231,7 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 	started := make(chan startOutcome, 1)
 	state.prepareOutcomes = prepared
 	state.startOutcomes = started
-	var tunnelDead, linkDead, flowsDone <-chan struct{}
+	var tunnelDead, linkDead, flowsDone, peerDone <-chan struct{}
 
 	for {
 		select {
@@ -322,6 +322,7 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 			}
 			if options := state.runtime.Peer; options != nil && options.Enabled {
 				state.peer = peer.NewClient(ctx, state.prepared.transport.session, *options)
+				peerDone = state.peer.Done()
 			}
 			state.phase = "Running"
 			linkDead = state.dataPlane.runtime.linkDead
@@ -330,6 +331,18 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 			}
 			outcome.command.result <- nil
 
+		case <-peerDone:
+			peerDone = nil
+			if ctx.Err() != nil {
+				return state.shutdown(nil)
+			}
+			err := state.peer.Wait()
+			var panicErr *lifecycle.PanicError
+			if errors.As(err, &panicErr) {
+				return state.shutdown(err)
+			}
+			// Ordinary registration rejection is a nonfatal, stable nil result.
+			// The nilled channel above prevents a closed Done from spinning.
 		case <-tunnelDead:
 			return state.shutdownChild(ctx, errors.New("tunnel closed"))
 		case <-linkDead:

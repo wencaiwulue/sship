@@ -980,6 +980,7 @@ func TestRemoteIPv6Probe(t *testing.T) {
 type enginePeerFixture struct {
 	engine          *Engine
 	tun             *deadConn
+	guard           *recordingGuard
 	clientSession   *yamux.Session
 	serverSession   *yamux.Session
 	clientConn      net.Conn
@@ -998,6 +999,7 @@ func newEnginePeerFixture(t *testing.T, options peer.Options, response peer.Regi
 	t.Cleanup(func() { openTunnel = oldOpenTunnel })
 	fixture := &enginePeerFixture{
 		tun:             newDeadConn(),
+		guard:           &recordingGuard{},
 		requests:        make(chan peer.RegisterRequest, 1),
 		statuses:        make(chan peer.Status, 4),
 		ordinaryStreams: make(chan net.Conn, 1),
@@ -1028,12 +1030,18 @@ func newEnginePeerFixture(t *testing.T, options peer.Options, response peer.Regi
 		go fixture.serveRegistration(response)
 		return fixture.clientSession, nil
 	}
-	options.OnUpdate = func(status peer.Status) { fixture.statuses <- status }
+	onUpdate := options.OnUpdate
+	options.OnUpdate = func(status peer.Status) {
+		fixture.statuses <- status
+		if onUpdate != nil {
+			onUpdate(status)
+		}
+	}
 	fixture.engine = New()
 	if _, err := fixture.engine.Prepare(context.Background(), Config{}, nil); err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
-	if err := fixture.engine.Start(Runtime{TUN: fixture.tun, Peer: &options}); err != nil {
+	if err := fixture.engine.Start(Runtime{TUN: fixture.tun, Network: fixture.guard, Peer: &options}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() {
@@ -1145,6 +1153,51 @@ func TestEnginePeerRegistrationFailureKeepsOrdinaryVPNRunning(t *testing.T) {
 	}
 	if err := fixture.engine.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestEnginePeerWorkerPanicTerminatesEngine(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	fixture := newEnginePeerFixture(t, peer.Options{
+		Enabled: true, ClientID: "panic-client",
+		OnUpdate: func(status peer.Status) {
+			if status.Err == nil {
+				panic("peer worker boom")
+			}
+		},
+	}, peer.RegisterResponse{
+		Version: peer.ControlProtocolVersion, VirtualAddress: "198.18.0.2", PeerAddressPool: "198.18.0.0/16",
+	})
+
+	select {
+	case status := <-fixture.statuses:
+		if status.Err != nil {
+			t.Fatalf("registration status = %+v, want success before injected panic", status)
+		}
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake server: %v", err)
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("registration did not reach the peer worker")
+	}
+	select {
+	case <-fixture.engine.Done():
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("peer worker panic did not terminate Engine")
+	}
+	var panicErr *lifecycle.PanicError
+	if err := fixture.engine.Wait(); !errors.As(err, &panicErr) {
+		t.Fatalf("Wait = %v, want peer worker PanicError", err)
+	} else if panicErr.Worker != "peer-registration" || panicErr.Value != "peer worker boom" || len(panicErr.Stack) == 0 {
+		t.Fatalf("Wait lost original panic: %#v", panicErr)
+	}
+	if !fixture.tun.isClosed() || !fixture.clientSession.IsClosed() || fixture.guard.restores.Load() != 1 {
+		t.Fatalf("peer panic cleanup incomplete: tun closed=%v session closed=%v restores=%d",
+			fixture.tun.isClosed(), fixture.clientSession.IsClosed(), fixture.guard.restores.Load())
+	}
+	select {
+	case <-fixture.serverDone:
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("peer panic returned before fake server and control stream cleanup")
 	}
 }
 

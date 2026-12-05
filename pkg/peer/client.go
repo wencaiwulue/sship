@@ -336,6 +336,12 @@ func closeClientStream(stream net.Conn) error {
 	return nil
 }
 
+// Done closes after registration, reverse Accept and all owned workers stop.
+func (c *Client) Done() <-chan struct{} { return c.actor.Done() }
+
+// Wait returns the stable terminal peer-client result after Done closes.
+func (c *Client) Wait() error { return c.actor.Wait() }
+
 // Close synchronously closes owned streams and joins registration, Accept and
 // reverse workers. It is idempotent and safe for concurrent callers. If Open is
 // still pending, Close also closes session to release that operation; otherwise

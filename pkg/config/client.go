@@ -23,6 +23,9 @@ type ClientConfig struct {
 	// PeerSharing registers this client for reverse connections from other
 	// clients on the same server.
 	PeerSharing bool `yaml:"peer-sharing"`
+	// PeerAddressPool is the initial CLI route hint for outbound peer traffic.
+	// Registered clients replace it with the pool returned by the server.
+	PeerAddressPool string `yaml:"peer-address-pool"`
 	// ResetPeerLease is a one-shot CLI action, not a config-file key.
 	ResetPeerLease bool `yaml:"-"`
 	// InstallServer auto-installs and starts the server on the remote host
@@ -35,11 +38,12 @@ type ClientConfig struct {
 
 func DefaultClientConfig() *ClientConfig {
 	return &ClientConfig{
-		Mode:        string(ProxyTypeGlobal),
-		Stack:       string(DualStack),
-		Port:        DefaultPort,
-		LogLevel:    "debug",
-		PeerSharing: true,
+		Mode:            string(ProxyTypeGlobal),
+		Stack:           string(DualStack),
+		Port:            DefaultPort,
+		LogLevel:        "debug",
+		PeerSharing:     true,
+		PeerAddressPool: defaultPeerAddressPool,
 		// CLI silently auto-installs the server when it isn't running.
 		// Opt out with --install-server=false or install-server: false.
 		InstallServer: true,
@@ -71,6 +75,9 @@ func (c *ClientConfig) Apply() error {
 	case string(SingleStackIPv4), string(SingleStackIPv6), string(DualStack):
 	default:
 		return fmt.Errorf("invalid stack %q, want ipv4/ipv6/dual", c.Stack)
+	}
+	if _, err := ParsePeerAddressPool(c.PeerAddressPool); err != nil {
+		return err
 	}
 	for _, cidr := range c.ExtraCIDR {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {

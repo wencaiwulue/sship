@@ -105,6 +105,7 @@ mode: global                # global | pac
 pac: /etc/sship/proxy.pac  # 本地路径或 https URL，mode=pac 时必填
 stack: dual                 # ipv4 | ipv6 | dual
 peer-sharing: true          # 注册本客户端，允许同 server 客户端反向访问
+peer-address-pool: 198.18.0.0/16 # CLI 初始对端路由提示
 extra-cidr:
   - 192.168.0.0/24
 port: 56788                 # server 环回监听端口，与 server 约定
@@ -126,7 +127,7 @@ log-level: info
   保持 root 所有、其他用户可读（`0644`）即可；systemd unit 以 `DynamicUser`
   运行 server，读不了 `0600` 的文件。
 - 绝大多数配置键同样可以以命令行参数传入
-  （`--ssh-addr`、`--mode`、`--pac`、`--stack`、`--extra-cidr`、`--port` 等）。
+  （`--ssh-addr`、`--mode`、`--pac`、`--stack`、`--extra-cidr`、`--peer-address-pool`、`--port` 等）。
   例外：`log-level` 与 `ssh.jump` 仅支持配置文件 —— 没有
   `--log-level` / `--ssh-jump` 这样的 flag。
 
@@ -213,6 +214,12 @@ Android 在 **Local peer address** 中显示地址并提供复制操作。
 `--peer-sharing=false`（YAML：`peer-sharing: false`），或关闭 Android profile 中的
 **Allow clients on this server to access local services** 开关来禁止反向访问本机。关闭共享的
 客户端仍可访问其他已共享的客户端。
+
+CLI 会自动把对端地址池路由到 TUN，无需配置 `--extra-cidr`。客户端的
+`peer-address-pool`（YAML 或 `--peer-address-pool`）默认是
+`198.18.0.0/16`，作为初始路由提示；注册成功后，CLI 按 server 返回的地址池安装/替换路由。
+仅出站客户端（`peer-sharing: false`）没有注册响应，因此 server 使用自定义池时，必须给该客户端
+配置相同的地址池。Android 保持现有 `0.0.0.0/0` 全隧道路由，不使用此 CLI 专用设置。
 
 客户端按 SSH server 保存稳定身份和首选地址，在重连或 server 重启后请求原地址。
 地址被占用或不在当前地址池时会拒绝注册，而不会静默换址。CLI 使用
