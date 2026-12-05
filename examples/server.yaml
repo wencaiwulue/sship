@@ -1,2 +1,3 @@
 listen-addr: 127.0.0.1:56788  # 只监听环回，经由 sshd 认证的转发连接可达
 log-level: info
+peer-address-pool: 198.18.0.0/16  # 对端虚拟 IPv4 地址池，保留网络地址、.1 和广播地址

@@ -111,6 +111,52 @@ func TestLoadServerConfig(t *testing.T) {
 	}
 }
 
+func TestServerConfigPeerAddressPoolDefault(t *testing.T) {
+	cfg := DefaultServerConfig()
+	if cfg.PeerAddressPool != "198.18.0.0/16" {
+		t.Errorf("default peer-address-pool = %q, want %q", cfg.PeerAddressPool, "198.18.0.0/16")
+	}
+	if err := cfg.Apply(); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+}
+
+func TestServerConfigPeerAddressPoolCustom(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "server.yaml")
+	contents := []byte("listen-addr: 127.0.0.1:56790\npeer-address-pool: 10.42.0.0/24\n")
+	if err := os.WriteFile(p, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadServerConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PeerAddressPool != "10.42.0.0/24" {
+		t.Errorf("peer-address-pool = %q, want %q", cfg.PeerAddressPool, "10.42.0.0/24")
+	}
+	if err := cfg.Apply(); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+}
+
+func TestServerConfigPeerAddressPoolRejectsInvalid(t *testing.T) {
+	for _, pool := range []string{
+		"",
+		"not-a-cidr",
+		"198.18.0.0/33",
+		"2001:db8::/64",
+		"::ffff:198.18.0.0/120",
+	} {
+		t.Run(pool, func(t *testing.T) {
+			cfg := DefaultServerConfig()
+			cfg.PeerAddressPool = pool
+			if err := cfg.Apply(); err == nil {
+				t.Fatalf("Apply() accepted peer-address-pool %q", pool)
+			}
+		})
+	}
+}
+
 func TestInvalidLogLevelWarns(t *testing.T) {
 	logger := log.StandardLogger()
 	originalOut := logger.Out
