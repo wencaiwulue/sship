@@ -16,6 +16,7 @@ sship/
 │   ├── ssh/                 # 拨号、认证、跳板、远程执行
 │   ├── tun/                 # TUN 创建、路由、wintun（Windows）
 │   ├── netstack/            # gVisor 栈、TCP/UDP 转发、yamux 传输
+│   ├── peer/                # 对端控制协议、自动注册、ReverseHost
 │   ├── client/              # 客户端编排：组装 ssh + tun + netstack
 │   ├── server/              # 服务端编排：yamux accept、出口拨号
 │   ├── dns/                 # 三平台 DNS 处理 + resolv.conf 解析器
@@ -55,6 +56,38 @@ UDP：
 
 yamux stream 实现 `net.Conn`，服务端"解析代理信息 + 双向 pipe"的逻辑不变，
 只是 accept 来源从两个 `net.Listener` 换成一个 `yamux.Session`。
+
+### 自动对端共享（反向流）
+
+对端共享新增了客户端之间的 TCP/UDP 流，不需要额外的公网监听或逐服务注册。每个开启共享的
+客户端通过已有出站 SSH/yamux session 打开一条 `ProtoControl` 注册流。server 从
+`peer-address-pool` 为每个客户端分配一个 IPv4 地址；客户端的 PeerRegistration 与
+LeaseStore 保存身份和首选地址供重连恢复。原有 TUN 地址与普通正向协议分帧保持不变。
+
+```text
+Server
+├── PeerRegistry actor   独占维护 虚拟IP -> session 租约映射
+├── PeerSession actor    每个已接受的客户端 SSH/yamux 传输对应一个
+└── Relay actor          每条客户端间 TCP/UDP 流对应一个
+
+共享客户端
+├── PeerRegistration     单次注册与首选地址恢复
+├── LeaseStore           本地客户端身份与首选地址
+└── ReverseHost actor    接受反向流，仅拨号 127.0.0.1:port
+```
+
+PeerRegistry 负责租约校验、分配、恢复与注销，是唯一可修改地址到 session 映射的组件。
+PeerSession 区分注册流与普通流，并在 session 关闭时注销其租约。对于地址池内目标，
+它向 Registry 查询目标 session；租约不存在时直接拒绝，绝不退化为 server 普通出口拨号。
+
+每条对端流由 Relay 在目标客户端已有的出站 yamux session 上打开反向 stream，将目标改写为
+相同端口的 `127.0.0.1`，再双向转发。目标客户端的 ReverseHost 只接受 TCP/UDP 和合法的
+`127.0.0.1` 目标，随后直接拨号环回服务，不把报文重新注入自己的 gVisor 栈。因此注册后
+新启动的服务无需再次注册，端口保持不变，LAN 或非环回目标均被拒绝。
+
+连接到同一 server 的所有客户端属于同一信任域，不提供用户级 ACL。注册流或 session 关闭会
+撤销租约并关闭相关 Relay。Relay 与 ReverseHost 关闭时关闭其 stream 并等待复制协程退出；
+正常 TCP 半关闭及 UDP 分帧、空闲超时行为保持不变。
 
 ### PAC 模式
 

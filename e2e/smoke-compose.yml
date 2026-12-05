@@ -40,6 +40,18 @@ services:
     networks:
       - tunnelnet
 
+  # Second real TUN client for automatic peer registration and reverse TCP/UDP
+  # verification. It intentionally has no route to targetnet either.
+  client-b:
+    build: ./client
+    privileged: true
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ../bin/sship:/usr/local/bin/sship:ro
+    networks:
+      - tunnelnet
+
 networks:
   # SSH leg: client <-> sshd
   tunnelnet:

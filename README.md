@@ -107,6 +107,7 @@ ssh:
 mode: global                # global | pac
 pac: /etc/sship/proxy.pac  # 本地路径或 https URL，mode=pac 时必填
 stack: dual                 # ipv4 | ipv6 | dual
+peer-sharing: true          # register this client for reverse peer connections
 extra-cidr:
   - 192.168.0.0/24
 port: 56788                 # server 环回监听端口，与 server 约定
@@ -117,6 +118,7 @@ log-level: info
 
 ```yaml
 listen-addr: 127.0.0.1:56788  # 只监听环回，经由 sshd 认证的转发连接可达
+peer-address-pool: 198.18.0.0/16 # 客户端虚拟 IPv4 地址池
 log-level: info
 ```
 
@@ -203,6 +205,46 @@ the client resolves the name locally. A PAC that fails to load or parse at
 startup aborts the client (no silent fallback to global mode); a single
 failed decision at runtime sends that connection through the tunnel and logs
 a warning.
+
+### Automatic peer-to-peer localhost sharing
+
+Peer sharing is **enabled by default** (`peer-sharing: true`). After the normal
+VPN connection starts, each participating client automatically registers once
+and receives one unique virtual IPv4 address. The default server pool is
+`198.18.0.0/16` and can be changed with the server's `peer-address-pool`
+setting. The CLI logs the assigned address; Android shows it as **Local peer
+address** with a copy action.
+
+Other clients connected to the same sship server can then reach any TCP or UDP
+service on that client's loopback interface at `<peer-IP>:<port>`. Ports are not
+mapped or rewritten: a service on `127.0.0.1:8080` is accessed as
+`<peer-IP>:8080`. Services started after registration work immediately; there is
+no per-service or per-port registration. Only that client's own
+`127.0.0.1` services are exposed—this feature does **not** provide access to its
+LAN, and it opens no public listening port.
+
+**Trust model:** clients connected to the same server trust one another. Every
+such client can access every TCP/UDP loopback port on a client with sharing
+enabled; there is no user-level ACL or per-service authorization. Set
+`--peer-sharing=false` (YAML: `peer-sharing: false`), or turn off Android's
+**Allow clients on this server to access local services** profile switch, to disable
+inbound sharing. A client with sharing disabled can still access other clients
+that share.
+
+The client saves its stable identity and preferred address per SSH server and
+requests the same address after reconnecting or a server restart. An address
+that is occupied or outside the configured pool is rejected rather than silently
+changed. Use `--reset-peer-lease` on the CLI to reset that server's client
+identity and request a fresh address. On Android, **Reset peer address** clears
+the profile's preferred address and reconnects to request a new one. The server
+itself does not persist leases.
+
+Peer addresses are IPv4-only in this version. A client accessing a peer must use
+`stack: ipv4` or `stack: dual`; IPv6-only mode cannot access peer services. The
+built-in PAC proxies the default pool. A custom PAC must return `PROXY` for the
+server's configured peer pool (for example, an `isInNet` rule for
+`198.18.0.0/255.255.0.0`); a `DIRECT` rule for that pool bypasses the tunnel and
+breaks peer access.
 
 ### Open local PC browser to visit web via SSH server network
 
@@ -403,8 +445,11 @@ the tunnel works, but the IP does not change.
 `make smoke-linux` is the automated Linux variant: it runs the same kind of
 real-client test inside a privileged docker container that gets a real kernel
 TUN device (`/dev/net/tun`), so the Linux TUN/route/resolv.conf code paths are
-exercised in CI without a physical Linux host. `make smoke-test` above remains
-the way to validate against a real external SSH server.
+exercised in CI without a physical Linux host. Its two-client phase also checks
+automatic peer registration, dynamically started TCP and UDP loopback services,
+address reuse after restart, rejection after sharing is disabled, and cleanup of
+routes, sessions, and test services. `make smoke-test` above remains the way to
+validate against a real external SSH server.
 
 ## Architecture
 

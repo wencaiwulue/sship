@@ -104,6 +104,7 @@ ssh:
 mode: global                # global | pac
 pac: /etc/sship/proxy.pac  # 本地路径或 https URL，mode=pac 时必填
 stack: dual                 # ipv4 | ipv6 | dual
+peer-sharing: true          # 注册本客户端，允许同 server 客户端反向访问
 extra-cidr:
   - 192.168.0.0/24
 port: 56788                 # server 环回监听端口，与 server 约定
@@ -114,6 +115,7 @@ log-level: info
 
 ```yaml
 listen-addr: 127.0.0.1:56788  # 只监听环回，经由 sshd 认证的转发连接可达
+peer-address-pool: 198.18.0.0/16 # 客户端虚拟 IPv4 地址池
 log-level: info
 ```
 
@@ -192,6 +194,35 @@ INFO[0001] you can use VPN now~
 `shExpMatch`）仅在客户端本地完成解析时才会命中。PAC 启动时加载或解析失败
 会直接报错退出（不静默回退全局模式）；运行中单次判定失败时该连接走隧道
 并记 warning。
+
+### 客户端间自动共享 localhost 服务
+
+客户端间共享**默认开启**（`peer-sharing: true`）。正常 VPN 连接启动后，每个
+参与共享的客户端自动注册一次，并获得一个唯一的虚拟 IPv4 地址。server 默认地址池为
+`198.18.0.0/16`，可通过服务端 `peer-address-pool` 修改。CLI 会打印分配到的地址；
+Android 在 **Local peer address** 中显示地址并提供复制操作。
+
+连接到同一 sship server 的其他客户端可通过 `<对端虚拟IP>:<端口>` 访问该客户端
+环回接口上的任意 TCP/UDP 服务。端口不做映射或改写：监听 `127.0.0.1:8080` 的服务，
+通过对端地址的 `8080` 端口访问。注册完成后新启动的服务立即可用，不需要逐服务或
+逐端口再次注册。只暴露该客户端自己的 `127.0.0.1` 服务，**不能**借此访问其 LAN
+中的其他主机，也不会新增公网监听端口。
+
+**信任模型：** 连接到同一 server 的客户端彼此互信。任何此类客户端都能访问已开启
+共享客户端的所有 TCP/UDP 环回端口；不提供用户级 ACL 或逐服务授权。可设置
+`--peer-sharing=false`（YAML：`peer-sharing: false`），或关闭 Android profile 中的
+**Allow clients on this server to access local services** 开关来禁止反向访问本机。关闭共享的
+客户端仍可访问其他已共享的客户端。
+
+客户端按 SSH server 保存稳定身份和首选地址，在重连或 server 重启后请求原地址。
+地址被占用或不在当前地址池时会拒绝注册，而不会静默换址。CLI 使用
+`--reset-peer-lease` 重置当前 server 对应的客户端身份并申请新地址；Android 使用
+**Reset peer address** 清除该 profile 的首选地址并重新连接申请。server 自身不持久化租约。
+
+本版本的对端地址仅支持 IPv4。访问方客户端必须使用 `stack: ipv4` 或 `stack: dual`；
+IPv6-only 模式不能访问对端服务。内置 PAC 默认让默认地址池走隧道。自定义 PAC 必须让
+server 配置的对端地址池返回 `PROXY`（例如针对 `198.18.0.0/255.255.0.0` 使用
+`isInNet` 规则）；若该地址池命中 `DIRECT`，流量会绕过隧道，导致对端访问失败。
 
 ### 打开本地浏览器，然后电脑上所有的流量都是通过 SSH server 访问的
 
@@ -367,8 +398,10 @@ SSHIP_SSH_ADDR=user@host:22 SSHIP_SSH_PASSWORD=xxx make smoke-test
 
 `make smoke-linux` 是自动化的 Linux 版本：在特权 docker 容器内（分配真实内核
 TUN 设备 `/dev/net/tun`）运行同样的真实 client 测试，因此 Linux 的
-TUN/路由/resolv.conf 代码路径可以在 CI 中验证，无需物理 Linux 机器。上面的
-`make smoke-test` 仍然是对接真实外部 SSH server 的验证方式。
+TUN/路由/resolv.conf 代码路径可以在 CI 中验证，无需物理 Linux 机器。双客户端阶段还会验证
+自动对端注册、注册后动态启动的 TCP/UDP 环回服务、重启后的地址恢复、关闭共享后的拒绝，
+以及路由、会话和测试服务清理。上面的 `make smoke-test` 仍然是对接真实外部 SSH server
+的验证方式。
 
 ## 架构
 

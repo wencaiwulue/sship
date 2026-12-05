@@ -17,6 +17,9 @@
 #   3. SIGTERM: `systemctl stop`-style shutdown exits the client cleanly and
 #      the TUN route (172.28.2.0/24) is gone afterwards
 #   4. post:    httpbin is unreachable again after the client stopped
+#   5. peers:   two clients share dynamic localhost TCP/UDP services, recover
+#               A's lease after restart, reject it after sharing is disabled,
+#               and clean up all routes, sessions, and test services
 set -e
 if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
 cd "$(dirname "$0")/.."
@@ -112,5 +115,8 @@ if $compose exec -T client curl -s -m 3 -o /dev/null "http://$TARGET_IP/get"; th
   exit 1
 fi
 echo "post: httpbin unreachable again (200 above really went through the tunnel)"
+
+# 5. Real two-client peer TCP/UDP and lease lifecycle verification.
+./e2e/peer-smoke.sh
 
 echo "SMOKE LINUX OK"
