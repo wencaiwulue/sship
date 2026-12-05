@@ -1180,3 +1180,91 @@ func TestEnginePeerCloseStopsReverseHost(t *testing.T) {
 		t.Fatal("peer control stream remained open after Engine Close")
 	}
 }
+
+func TestEngineWithoutPeerOptionsKeepsOutboundYamuxStreams(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	installSuccessfulPrepare(t)
+	var clientSession, serverSession *yamux.Session
+	var clientConn, serverConn net.Conn
+	openTunnel = func(*gossh.Client, string) (*yamux.Session, error) {
+		clientConn, serverConn = net.Pipe()
+		cfg := yamux.DefaultConfig()
+		cfg.EnableKeepAlive = false
+		cfg.StreamCloseTimeout = 0
+		cfg.ConnectionWriteTimeout = peerClientTestTimeoutForEngine
+		var err error
+		serverSession, err = yamux.Server(serverConn, cfg)
+		if err != nil {
+			return nil, err
+		}
+		clientSession, err = yamux.Client(clientConn, cfg)
+		return clientSession, err
+	}
+	engine := New()
+	if _, err := engine.Prepare(context.Background(), Config{}, nil); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	// Runtime.Peer=nil is the production peer-sharing=false path: Engine must
+	// start neither registration nor ReverseHost, while retaining outbound Open.
+	if err := engine.Start(Runtime{TUN: newDeadConn(), Peer: nil}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	serverDone := make(chan error, 1)
+	go func() {
+		stream, err := serverSession.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer stream.Close()
+		request := make([]byte, 4)
+		if _, err := io.ReadFull(stream, request); err != nil {
+			serverDone <- err
+			return
+		}
+		if string(request) != "ping" {
+			serverDone <- errors.New("first stream is peer registration, not ordinary outbound traffic")
+			return
+		}
+		_, err = stream.Write([]byte("pong"))
+		serverDone <- err
+	}()
+	t.Cleanup(func() {
+		_ = engine.Close()
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+
+	stream, err := clientSession.Open()
+	if err != nil {
+		t.Fatalf("outbound Open on prepared Engine session: %v", err)
+	}
+	defer stream.Close()
+	if _, err := stream.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	response := make([]byte, 4)
+	if _, err := io.ReadFull(stream, response); err != nil {
+		t.Fatal(err)
+	}
+	if string(response) != "pong" {
+		t.Fatalf("outbound response = %q", response)
+	}
+	select {
+	case err := <-serverDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("outbound stream was not accepted")
+	}
+	if err := engine.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_ = clientSession.Close()
+	_ = serverSession.Close()
+	_ = clientConn.Close()
+	_ = serverConn.Close()
+}

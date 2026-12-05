@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
 
@@ -121,6 +122,8 @@ func peerOptionsForConfig(cfg *config.ClientConfig) (*peer.Options, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get hostname for peer registration: %w", err)
 	}
+	var callbackMu sync.Mutex
+	currentRevision := lease.Revision
 	return &peer.Options{
 		Enabled: true, ClientID: lease.ClientID, DisplayName: hostname, PreferredAddress: lease.PreferredAddress,
 		OnUpdate: func(status peer.Status) {
@@ -128,12 +131,15 @@ func peerOptionsForConfig(cfg *config.ClientConfig) (*peer.Options, error) {
 				log.Errorf("peer registration failed: %v", status.Err)
 				return
 			}
-			if err := savePeerLeaseRevision(serverKey, lease.ClientID, status.Address, lease.Revision); err != nil {
+			callbackMu.Lock()
+			defer callbackMu.Unlock()
+			if err := savePeerLeaseRevision(serverKey, lease.ClientID, status.Address, currentRevision); err != nil {
 				if !errors.Is(err, errStalePeerLease) {
 					log.Errorf("save peer lease: %v", err)
 				}
 				return
 			}
+			currentRevision++
 			log.Infof("本机虚拟内网地址: %s", status.Address)
 		},
 	}, nil
