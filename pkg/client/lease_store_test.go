@@ -12,7 +12,7 @@ import (
 )
 
 func TestPeerLeaseRoundTrip(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setPeerLeaseHome(t)
 	serverKey := "example.com:22\x00root"
 	id, preferred, err := loadPeerLease(serverKey)
 	if err != nil || id == "" || preferred != "" {
@@ -37,9 +37,9 @@ func TestPeerLeaseRoundTrip(t *testing.T) {
 }
 
 func TestPeerLeaseServerKeyIsolation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	firstKey := "first.example.com:22\x00root"
-	secondKey := "second.example.com:22\x00root"
+	setPeerLeaseHome(t)
+	firstKey := "same.example.com:22\x00root"
+	secondKey := "same.example.com:22\x00alice"
 
 	firstID, _, err := loadPeerLease(firstKey)
 	if err != nil {
@@ -79,7 +79,7 @@ func TestPeerLeaseServerKeyIsolation(t *testing.T) {
 }
 
 func TestPeerLeaseReset(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setPeerLeaseHome(t)
 	resetKey := "reset.example.com:22\x00root"
 	otherKey := "other.example.com:22\x00root"
 	oldID, _, err := loadPeerLease(resetKey)
@@ -123,8 +123,7 @@ func TestPeerLeaseReset(t *testing.T) {
 }
 
 func TestPeerLeaseMissingFilePermissions(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := setPeerLeaseHome(t)
 	path := filepath.Join(home, ".local", "state", "sship", "peer-lease.json")
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("initial lease file stat error = %v, want not exist", err)
@@ -152,8 +151,7 @@ func TestPeerLeaseMissingFilePermissions(t *testing.T) {
 }
 
 func TestPeerLeaseMalformedJSON(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := setPeerLeaseHome(t)
 	path := filepath.Join(home, ".local", "state", "sship", "peer-lease.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -183,8 +181,7 @@ func TestPeerLeaseMalformedJSON(t *testing.T) {
 }
 
 func TestPeerLeaseAtomicSavePreservesPreviousRecord(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := setPeerLeaseHome(t)
 	serverKey := "atomic.example.com:22\x00root"
 	id, _, err := loadPeerLease(serverKey)
 	if err != nil {
@@ -223,7 +220,9 @@ func TestPeerLeaseAtomicSavePreservesPreviousRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "peer-lease.json" {
-		t.Fatalf("interrupted save left temporary files: %v", entries)
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("interrupted save left temporary file %s", entry.Name())
+		}
 	}
 }

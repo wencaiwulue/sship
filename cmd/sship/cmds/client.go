@@ -94,10 +94,7 @@ func CmdClient() *cobra.Command {
 			if cmd.Flags().Changed("install-server") {
 				cfg.InstallServer = installServer
 			}
-			if f.Changed("peer-sharing") {
-				cfg.PeerSharing = peerSharing
-			}
-			cfg.ResetPeerLease = resetPeerLease
+			applyPeerFlags(cmd, cfg, peerSharing, resetPeerLease)
 			cfg.Version = Version // for --install-server release asset selection
 			if err := cfg.Apply(); err != nil {
 				return err
@@ -128,10 +125,17 @@ func CmdClient() *cobra.Command {
 	cmd.Flags().StringArrayVar(&extraCIDR, "extra-cidr", []string{}, "extra CIDRs to route via VPN, eg --extra-cidr 192.168.0.0/24")
 	cmd.Flags().IntVar(&port, "port", config.DefaultPort, "sship server port on the remote host")
 	cmd.Flags().BoolVar(&installServer, "install-server", true, "auto-install and start the sship server on the remote host if it is not running (disable with --install-server=false)")
-	cmd.Flags().BoolVar(&peerSharing, "peer-sharing", true, "allow other clients on the same server to access this client's localhost services")
+	cmd.Flags().BoolVar(&peerSharing, "peer-sharing", config.DefaultClientConfig().PeerSharing, "allow other clients on the same server to access this client's localhost services")
 	cmd.Flags().BoolVar(&resetPeerLease, "reset-peer-lease", false, "reset this server's client identity and request a fresh peer address")
 	addSshFlags(cmd, &sshConf)
 	return cmd
+}
+
+func applyPeerFlags(cmd *cobra.Command, cfg *config.ClientConfig, peerSharing, resetPeerLease bool) {
+	if cmd.Flags().Changed("peer-sharing") {
+		cfg.PeerSharing = peerSharing
+	}
+	cfg.ResetPeerLease = resetPeerLease
 }
 
 func addSshFlags(cmd *cobra.Command, sshConf *ssh.SshConfig) {

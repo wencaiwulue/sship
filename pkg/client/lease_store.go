@@ -7,14 +7,18 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/gofrs/flock"
 	"github.com/google/uuid"
 )
 
 const peerLeaseVersion = 1
 
+var errStalePeerLease = errors.New("stale peer lease update")
+
 type peerLease struct {
-	ClientID         string `json:"client_id"`
+	ClientID         string `json:"client_id,omitempty"`
 	PreferredAddress string `json:"preferred_address,omitempty"`
+	Revision         uint64 `json:"revision"`
 }
 
 type peerLeaseDocument struct {
@@ -25,43 +29,124 @@ type peerLeaseDocument struct {
 var renamePeerLease = os.Rename
 
 func loadPeerLease(serverKey string) (clientID, preferred string, err error) {
-	document, path, err := readPeerLeaseDocument()
+	lease, err := loadPeerLeaseState(serverKey)
 	if err != nil {
 		return "", "", err
-	}
-	lease, ok := document.Leases[serverKey]
-	if !ok {
-		clientID = uuid.NewString()
-		if err := savePeerLease(serverKey, clientID, ""); err != nil {
-			return "", "", err
-		}
-		return clientID, "", nil
-	}
-	if lease.ClientID == "" {
-		return "", "", fmt.Errorf("read peer lease file %s: empty client_id for server key %q; repair the JSON or remove the file to recreate all peer leases", path, serverKey)
 	}
 	return lease.ClientID, lease.PreferredAddress, nil
 }
 
+func loadPeerLeaseState(serverKey string) (lease peerLease, err error) {
+	err = withPeerLeaseLock(func() error {
+		document, path, err := readPeerLeaseDocument()
+		if err != nil {
+			return err
+		}
+		var ok bool
+		lease, ok = document.Leases[serverKey]
+		if !ok || (lease.ClientID == "" && lease.Revision > 0) {
+			if !ok {
+				lease.Revision = 1
+			}
+			lease.ClientID = uuid.NewString()
+			lease.PreferredAddress = ""
+			document.Leases[serverKey] = lease
+			return writePeerLeaseDocument(document)
+		}
+		if lease.ClientID == "" {
+			return fmt.Errorf("read peer lease file %s: empty client_id for server key %q; repair the JSON or remove the file to recreate all peer leases", path, serverKey)
+		}
+		return nil
+	})
+	return lease, err
+}
+
 func savePeerLease(serverKey, clientID, preferred string) error {
-	document, _, err := readPeerLeaseDocument()
-	if err != nil {
-		return err
+	if clientID == "" {
+		return errors.New("save peer lease: empty client ID")
 	}
-	document.Leases[serverKey] = peerLease{ClientID: clientID, PreferredAddress: preferred}
-	return writePeerLeaseDocument(document)
+	return withPeerLeaseLock(func() error {
+		document, _, err := readPeerLeaseDocument()
+		if err != nil {
+			return err
+		}
+		lease, ok := document.Leases[serverKey]
+		if ok {
+			if lease.ClientID != clientID {
+				return fmt.Errorf("%w for server key %q", errStalePeerLease, serverKey)
+			}
+			lease.Revision++
+		} else {
+			lease = peerLease{ClientID: clientID, Revision: 1}
+		}
+		lease.PreferredAddress = preferred
+		document.Leases[serverKey] = lease
+		return writePeerLeaseDocument(document)
+	})
+}
+
+// savePeerLeaseRevision persists a registration callback only if neither a
+// reset nor a newer callback has advanced the captured per-server revision.
+func savePeerLeaseRevision(serverKey, clientID, preferred string, revision uint64) error {
+	return withPeerLeaseLock(func() error {
+		document, _, err := readPeerLeaseDocument()
+		if err != nil {
+			return err
+		}
+		lease, ok := document.Leases[serverKey]
+		if !ok || lease.ClientID == "" || lease.ClientID != clientID || lease.Revision != revision {
+			return fmt.Errorf("%w for server key %q", errStalePeerLease, serverKey)
+		}
+		lease.PreferredAddress = preferred
+		lease.Revision++
+		document.Leases[serverKey] = lease
+		return writePeerLeaseDocument(document)
+	})
 }
 
 func resetPeerLease(serverKey string) error {
-	document, _, err := readPeerLeaseDocument()
+	return withPeerLeaseLock(func() error {
+		document, _, err := readPeerLeaseDocument()
+		if err != nil {
+			return err
+		}
+		lease := document.Leases[serverKey]
+		lease.ClientID = ""
+		lease.PreferredAddress = ""
+		lease.Revision++
+		// Keep a tombstone so a callback from before reset cannot recreate the
+		// old identity, even before the next load generates a replacement UUID.
+		document.Leases[serverKey] = lease
+		return writePeerLeaseDocument(document)
+	})
+}
+
+func withPeerLeaseLock(operation func() error) (result error) {
+	path, err := peerLeasePath()
 	if err != nil {
 		return err
 	}
-	if _, ok := document.Leases[serverKey]; !ok {
-		return nil
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("create peer lease directory %s: %w", directory, err)
 	}
-	delete(document.Leases, serverKey)
-	return writePeerLeaseDocument(document)
+	if err := os.Chmod(directory, 0o700); err != nil {
+		return fmt.Errorf("secure peer lease directory %s: %w", directory, err)
+	}
+	lockPath := filepath.Join(directory, "peer-lease.lock")
+	lock := flock.New(lockPath)
+	if err := lock.Lock(); err != nil {
+		return fmt.Errorf("lock peer lease file %s: %w", lockPath, err)
+	}
+	defer func() {
+		if err := lock.Unlock(); err != nil {
+			result = errors.Join(result, fmt.Errorf("unlock peer lease file %s: %w", lockPath, err))
+		}
+	}()
+	if err := os.Chmod(lockPath, 0o600); err != nil {
+		return fmt.Errorf("secure peer lease lock %s: %w", lockPath, err)
+	}
+	return operation()
 }
 
 func readPeerLeaseDocument() (peerLeaseDocument, string, error) {
@@ -149,19 +234,5 @@ func writePeerLeaseDocument(document peerLeaseDocument) (result error) {
 		return fmt.Errorf("replace peer lease file %s: %w", path, err)
 	}
 	temporaryPath = ""
-
-	directoryFile, err := os.Open(directory)
-	if err != nil {
-		return fmt.Errorf("open peer lease directory %s for sync: %w", directory, err)
-	}
-	if err := directoryFile.Sync(); err != nil {
-		return errors.Join(
-			fmt.Errorf("sync peer lease directory %s: %w", directory, err),
-			directoryFile.Close(),
-		)
-	}
-	if err := directoryFile.Close(); err != nil {
-		return fmt.Errorf("close peer lease directory %s: %w", directory, err)
-	}
-	return nil
+	return syncPeerLeaseDirectory(directory)
 }
