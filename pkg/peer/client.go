@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -35,7 +36,8 @@ type Status struct {
 }
 
 // Client supervises one registration, reverse Accept, and all reverse flows.
-// It never owns or closes session; the Engine retains that ownership.
+// The Engine owns session. Client closes it only to interrupt an actually
+// pending Open when registration is canceled or reaches its deadline.
 type Client struct {
 	session *yamux.Session
 	options Options
@@ -44,13 +46,15 @@ type Client struct {
 	registrationResult chan bool
 	acceptDone         chan struct{}
 
-	mu      sync.Mutex
-	closing bool
-	streams map[net.Conn]struct{}
+	mu        sync.Mutex
+	closing   bool
+	streams   map[net.Conn]struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
-// NewClient starts a peer client without taking ownership of session. Close
-// terminates only the client's streams and workers; the caller closes session.
+// NewClient starts a peer client without taking ordinary ownership of session.
+// The caller closes session, except for the documented pending-Open recovery.
 func NewClient(ctx context.Context, session *yamux.Session, options Options) *Client {
 	return newClient(ctx, session, options)
 }
@@ -74,7 +78,7 @@ func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 		c.update(Status{Err: errors.New("nil peer yamux session")})
 		return nil
 	}
-	if !actor.Go("peer-registration", c.register) {
+	if !actor.Go("peer-registration", func(ctx context.Context) { c.register(ctx, actor) }) {
 		return net.ErrClosed
 	}
 	registrationResult := c.registrationResult
@@ -103,7 +107,12 @@ func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 	}
 }
 
-func (c *Client) register(ctx context.Context) {
+type registrationOpenResult struct {
+	control net.Conn
+	err     error
+}
+
+func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 	status := Status{}
 	registered := false
 	defer func() {
@@ -119,9 +128,57 @@ func (c *Client) register(ctx context.Context) {
 		status.Err = err
 		return
 	}
-	control, err := c.session.Open()
-	if err != nil {
-		status.Err = fmt.Errorf("open registration control stream: %w", err)
+	opCtx, opCancel := context.WithTimeout(ctx, registrationTimeout)
+	defer opCancel()
+	opened := make(chan registrationOpenResult, 1)
+	if !actor.Go("peer-registration-open", func(context.Context) {
+		result := registrationOpenResult{}
+		defer func() {
+			if value := recover(); value != nil {
+				result.err = errors.Join(result.err, &lifecycle.PanicError{
+					Worker: "peer-registration-open", Value: value, Stack: debug.Stack(),
+				})
+			}
+			// Exactly one buffered outcome is delivered on return or panic.
+			opened <- result
+		}()
+		result.control, result.err = c.session.Open()
+	}) {
+		status.Err = net.ErrClosed
+		return
+	}
+
+	var openResult registrationOpenResult
+	select {
+	case openResult = <-opened:
+	case <-opCtx.Done():
+		select {
+		case openResult = <-opened:
+			// Open completed concurrently with cancellation; it is not stuck and
+			// the Engine-owned session must remain usable for ordinary Close.
+		default:
+			// yamux has no context-aware Open. The approved exceptional recovery
+			// for an actually pending Open is to close the session, unblock the
+			// tracked operation, and let the normal reconnect path recover.
+			sessionCloseErr := c.session.Close()
+			openResult = <-opened
+			status.Err = errors.Join(
+				registrationStatusError(opCtx.Err()), sessionCloseErr,
+				openResult.err, closeClientStream(openResult.control),
+			)
+			return
+		}
+	}
+	if openResult.err != nil {
+		status.Err = errors.Join(
+			fmt.Errorf("open registration control stream: %w", openResult.err),
+			closeClientStream(openResult.control),
+		)
+		return
+	}
+	control := openResult.control
+	if control == nil {
+		status.Err = errors.New("registration Open returned a nil stream")
 		return
 	}
 	if !c.addStream(control) {
@@ -135,10 +192,15 @@ func (c *Client) register(ctx context.Context) {
 			_ = closeClientStream(control)
 		}
 	}()
-
-	if err := control.SetDeadline(time.Now().Add(registrationTimeout)); err != nil {
-		status.Err = err
+	if err := opCtx.Err(); err != nil {
+		status.Err = registrationStatusError(err)
 		return
+	}
+	if deadline, ok := opCtx.Deadline(); ok {
+		if err := control.SetDeadline(deadline); err != nil {
+			status.Err = err
+			return
+		}
 	}
 	if _, err := control.Write([]byte{ProtoControl}); err != nil {
 		status.Err = registrationStatusError(err)
@@ -235,20 +297,21 @@ func (c *Client) removeStream(stream net.Conn) {
 }
 
 func (c *Client) closeStreams() error {
-	c.mu.Lock()
-	c.closing = true
-	streams := make([]net.Conn, 0, len(c.streams))
-	for stream := range c.streams {
-		streams = append(streams, stream)
-		delete(c.streams, stream)
-	}
-	c.mu.Unlock()
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closing = true
+		streams := make([]net.Conn, 0, len(c.streams))
+		for stream := range c.streams {
+			streams = append(streams, stream)
+			delete(c.streams, stream)
+		}
+		c.mu.Unlock()
 
-	var result error
-	for _, stream := range streams {
-		result = errors.Join(result, closeClientStream(stream))
-	}
-	return result
+		for _, stream := range streams {
+			c.closeErr = errors.Join(c.closeErr, closeClientStream(stream))
+		}
+	})
+	return c.closeErr
 }
 
 func closeClientStream(stream net.Conn) error {
@@ -263,7 +326,9 @@ func closeClientStream(stream net.Conn) error {
 }
 
 // Close synchronously closes owned streams and joins registration, Accept and
-// reverse workers. It is idempotent and safe for concurrent callers.
+// reverse workers. It is idempotent and safe for concurrent callers. If Open is
+// still pending, Close also closes session to release that operation; otherwise
+// session remains open and usable by its owner.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil

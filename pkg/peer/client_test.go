@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -460,4 +462,172 @@ func TestPeerClientCloseJoinsWorkersAndPreservesSession(t *testing.T) {
 		t.Fatalf("ordinary stream was not accepted after peer Close: %v", err)
 	}
 	_ = accepted.Close()
+}
+
+type pendingOpenConn struct {
+	net.Conn
+	writeStarted chan struct{}
+	done         chan struct{}
+	writeOnce    sync.Once
+	closeOnce    sync.Once
+	closeErr     error
+}
+
+func (c *pendingOpenConn) Write([]byte) (int, error) {
+	c.writeOnce.Do(func() { close(c.writeStarted) })
+	<-c.done
+	return 0, net.ErrClosed
+}
+
+func (c *pendingOpenConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		c.closeErr = c.Conn.Close()
+	})
+	return c.closeErr
+}
+
+func newPendingOpenPeerClient(t *testing.T) (*Client, *yamux.Session, <-chan struct{}, chan Status) {
+	t.Helper()
+	left, right := net.Pipe()
+	conn := &pendingOpenConn{Conn: left, writeStarted: make(chan struct{}), done: make(chan struct{})}
+	cfg := yamux.DefaultConfig()
+	cfg.EnableKeepAlive = false
+	cfg.StreamOpenTimeout = 0
+	cfg.StreamCloseTimeout = 0
+	cfg.ConnectionWriteTimeout = time.Hour
+	cfg.LogOutput = io.Discard
+	session, err := yamux.Client(conn, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := make(chan Status, 2)
+	client := newClient(context.Background(), session, Options{
+		Enabled: true, ClientID: "client-1", OnUpdate: func(status Status) { statuses <- status },
+	})
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = session.Close()
+		_ = right.Close()
+	})
+	select {
+	case <-conn.writeStarted:
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("registration Open did not reach the controlled pending write")
+	}
+	return client, session, conn.done, statuses
+}
+
+func TestPeerClientCloseDuringPendingOpenClosesSession(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	client, session, _, statuses := newPendingOpenPeerClient(t)
+	closed := make(chan error, 1)
+	go func() { closed <- client.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		// Unblock the broken implementation before failing so RED has no leak.
+		_ = session.Close()
+		<-closed
+		t.Fatal("Close remained blocked in cancellation-unaware yamux Open")
+	}
+	if !session.IsClosed() {
+		t.Fatal("stuck Open was abandoned without closing the session for reconnect")
+	}
+	if _, err := session.Open(); !errors.Is(err, yamux.ErrSessionShutdown) {
+		t.Fatalf("Open after stuck-Open Close = %v, want session shutdown", err)
+	}
+	select {
+	case status := <-statuses:
+		if status.Err == nil {
+			t.Fatal("canceled pending Open reported successful registration")
+		}
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("pending Open Close did not emit its terminal status")
+	}
+}
+
+func TestPeerClientPendingOpenDeadlineClosesSession(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	oldTimeout := registrationTimeout
+	registrationTimeout = 25 * time.Millisecond
+	t.Cleanup(func() { registrationTimeout = oldTimeout })
+	client, session, _, statuses := newPendingOpenPeerClient(t)
+	select {
+	case status := <-statuses:
+		var peerErr *PeerError
+		if !errors.As(status.Err, &peerErr) || peerErr.Code != "registration_timeout" {
+			t.Fatalf("pending Open status = %+v, want registration_timeout", status)
+		}
+	case <-time.After(200 * time.Millisecond):
+		_ = session.Close()
+		_ = client.Close()
+		t.Fatal("registration deadline did not interrupt pending yamux Open")
+	}
+	if !session.IsClosed() {
+		t.Fatal("pending Open deadline did not close the session for reconnect")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close after pending Open timeout: %v", err)
+	}
+}
+
+type closeSentinelConn struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (c *closeSentinelConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (c *closeSentinelConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *closeSentinelConn) Close() error                     { c.calls.Add(1); return c.err }
+func (c *closeSentinelConn) LocalAddr() net.Addr              { return &net.IPAddr{} }
+func (c *closeSentinelConn) RemoteAddr() net.Addr             { return &net.IPAddr{} }
+func (c *closeSentinelConn) SetDeadline(time.Time) error      { return nil }
+func (c *closeSentinelConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *closeSentinelConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestPeerClientAutomaticCleanupErrorSurvivesClose(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseUpdate := func() { releaseOnce.Do(func() { close(release) }) }
+	client := newClient(context.Background(), nil, Options{Enabled: true, OnUpdate: func(Status) {
+		close(entered)
+		<-release
+	}})
+	t.Cleanup(func() {
+		releaseUpdate()
+		_ = client.Close()
+	})
+	select {
+	case <-entered:
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("client did not reach the controlled automatic-cleanup point")
+	}
+	sentinel := errors.New("automatic stream close sentinel")
+	stream := &closeSentinelConn{err: sentinel}
+	if !client.addStream(stream) {
+		t.Fatal("stream was not admitted before automatic cleanup")
+	}
+	releaseUpdate()
+	<-client.actor.Done() // Automatic deferred cleanup has completed before Close.
+	if got := stream.calls.Load(); got != 1 {
+		t.Fatalf("automatic stream Close calls = %d, want 1", got)
+	}
+
+	results := make(chan error, 8)
+	for range 8 {
+		go func() { results <- client.Close() }()
+	}
+	for range 8 {
+		if err := <-results; !errors.Is(err, sentinel) {
+			t.Fatalf("Close after automatic cleanup = %v, want sentinel", err)
+		}
+	}
+	if got := stream.calls.Load(); got != 1 {
+		t.Fatalf("stream Close calls after repeated Close = %d, want 1", got)
+	}
 }
