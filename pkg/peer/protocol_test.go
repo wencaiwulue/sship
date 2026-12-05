@@ -33,7 +33,7 @@ func TestControlMessageRoundTrip(t *testing.T) {
 func TestControlMessageRoundTripResponse(t *testing.T) {
 	input := RegisterResponse{
 		Version: ControlProtocolVersion, VirtualAddress: "198.18.0.2",
-		PeerAddressPool: "198.18.0.0/16", Error: &PeerError{Code: "invalid_request", Message: "bad request"},
+		PeerAddressPool: "198.18.0.0/16",
 	}
 	var wire bytes.Buffer
 	if err := WriteControlMessage(&wire, &input); err != nil {
@@ -45,6 +45,30 @@ func TestControlMessageRoundTripResponse(t *testing.T) {
 	}
 	if !reflect.DeepEqual(output, input) {
 		t.Fatalf("output = %#v, want %#v", output, input)
+	}
+	if output.Error != nil {
+		t.Fatalf("successful response error = %#v, want nil", output.Error)
+	}
+}
+
+func TestControlErrorResponseRoundTrip(t *testing.T) {
+	input := RegisterResponse{
+		Version: ControlProtocolVersion,
+		Error:   &PeerError{Code: "invalid_request", Message: "bad request"},
+	}
+	var wire bytes.Buffer
+	if err := WriteControlMessage(&wire, &input); err != nil {
+		t.Fatal(err)
+	}
+	var output RegisterResponse
+	if err := ReadControlMessage(&wire, &output); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(output, input) {
+		t.Fatalf("output = %#v, want %#v", output, input)
+	}
+	if output.VirtualAddress != "" || output.PeerAddressPool != "" {
+		t.Fatalf("error response contains assignment fields: %#v", output)
 	}
 }
 
