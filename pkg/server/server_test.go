@@ -2,90 +2,181 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"github.com/wencaiwulue/sship/pkg/config"
 	"github.com/wencaiwulue/sship/pkg/netstack"
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-func TestServeEndToEndTCPFlow(t *testing.T) {
-	// upstream echo target
-	target, err := net.Listen("tcp", "127.0.0.1:0")
+func availableServerAddress(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer target.Close()
-	go func() {
-		for {
-			c, err := target.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) { defer c.Close(); _, _ = io.Copy(c, c) }(c)
-		}
-	}()
-	targetPort := target.Addr().(*net.TCPAddr).Port
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return address
+}
 
-	const listenAddr = "127.0.0.1:45678"
+func startTestServer(t *testing.T, cfg *config.ServerConfig) (context.CancelFunc, <-chan error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- Serve(ctx, listenAddr) }()
+	go func() { errCh <- Serve(ctx, cfg) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("Serve cleanup returned %v", err)
+			}
+		case <-time.After(sessionTestTimeout):
+			t.Error("Serve did not stop during cleanup")
+		}
+	})
+	return cancel, errCh
+}
 
-	time.Sleep(300 * time.Millisecond)
-
-	conn, err := net.Dial("tcp", listenAddr)
-	if err != nil {
-		t.Fatalf("dial server: %v", err)
+func dialTestServer(t *testing.T, address string, serveErrors <-chan error) *yamux.Session {
+	t.Helper()
+	deadline := time.Now().Add(sessionTestTimeout)
+	var conn net.Conn
+	for {
+		var err error
+		conn, err = net.DialTimeout("tcp", address, 100*time.Millisecond)
+		if err == nil {
+			break
+		}
+		select {
+		case serveErr := <-serveErrors:
+			t.Fatalf("Serve exited before accepting a client: %v", serveErr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("dial server %s: %v", address, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	defer conn.Close()
-	session, err := yamux.Client(conn, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	client := newTestYamuxClient(t, conn)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = conn.Close()
+	})
+	return client
+}
 
-	stream, err := session.Open()
+func TestServeEndToEndTCPFlow(t *testing.T) {
+	_, targetPort := startTCPEcho(t, "127.0.0.1:0")
+	cfg := config.DefaultServerConfig()
+	cfg.ListenAddr = availableServerAddress(t)
+	cancel, serveErrors := startTestServer(t, cfg)
+	client := dialTestServer(t, cfg.ListenAddr, serveErrors)
+
+	stream, err := client.Open()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stream.Close()
-
-	id := stack.TransportEndpointID{
-		LocalAddress:  tcpip.AddrFromSlice(net.ParseIP("127.0.0.1").To4()),
-		LocalPort:     uint16(targetPort),
-		RemoteAddress: tcpip.AddrFromSlice(net.ParseIP("127.0.0.1").To4()),
-		RemotePort:    12345,
-	}
-	if err := netstack.WriteProxyInfo(stream, netstack.ProtoTCP, id); err != nil {
+	if err := netstack.WriteProxyInfo(stream, netstack.ProtoTCP, testFlowID("127.0.0.1", targetPort)); err != nil {
 		t.Fatal(err)
 	}
-	msg := []byte("round trip through server")
-	if _, err := stream.Write(msg); err != nil {
+	message := []byte("round trip through server")
+	if _, err := stream.Write(message); err != nil {
 		t.Fatal(err)
 	}
-	got := make([]byte, len(msg))
-	_ = stream.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got := make([]byte, len(message))
+	_ = stream.SetReadDeadline(time.Now().Add(sessionTestTimeout))
 	if _, err := io.ReadFull(stream, got); err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != string(msg) {
-		t.Errorf("got %q, want %q", got, msg)
+	if string(got) != string(message) {
+		t.Errorf("got %q, want %q", got, message)
 	}
 
-	// shutdown must not error
 	cancel()
-	select {
-	case err := <-errCh:
-		if err != nil && err != context.Canceled {
-			t.Errorf("Serve returned %v, want context.Canceled or nil", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Error("Serve did not return after ctx cancel")
+	deadline := time.Now().Add(sessionTestTimeout)
+	for !client.IsClosed() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
+	if !client.IsClosed() {
+		t.Fatal("Serve returned before the accepted yamux transport closed")
+	}
+}
+
+func TestServeRevocationClosesRelayForInitiatorOrTarget(t *testing.T) {
+	for _, revokedSide := range []string{"initiator", "target"} {
+		t.Run(revokedSide, func(t *testing.T) {
+			_, targetPort := startTCPEcho(t, "127.0.0.1:0")
+			cfg := config.DefaultServerConfig()
+			cfg.ListenAddr = availableServerAddress(t)
+			cancel, serveErrors := startTestServer(t, cfg)
+			targetClient := dialTestServer(t, cfg.ListenAddr, serveErrors)
+			initiatorClient := dialTestServer(t, cfg.ListenAddr, serveErrors)
+			targetControl, targetRegistration := registerTestClient(t, targetClient, "target-client", "198.18.0.2")
+			initiatorControl, _ := registerTestClient(t, initiatorClient, "initiator-client", "198.18.0.3")
+			_, reverseDone := acceptOneReverseFlow(t, targetClient)
+
+			stream, err := initiatorClient.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			if err := netstack.WriteProxyInfo(stream, netstack.ProtoTCP, testFlowID(targetRegistration.VirtualAddress, targetPort)); err != nil {
+				t.Fatal(err)
+			}
+			message := []byte("active peer relay")
+			if _, err := stream.Write(message); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, len(message))
+			_ = stream.SetReadDeadline(time.Now().Add(sessionTestTimeout))
+			if _, err := io.ReadFull(stream, got); err != nil {
+				t.Fatal(err)
+			}
+
+			if revokedSide == "initiator" {
+				_ = initiatorControl.Close()
+			} else {
+				_ = targetControl.Close()
+			}
+			if _, err := stream.Read(make([]byte, 1)); err == nil {
+				t.Fatal("relay remained open after revocation")
+			}
+			select {
+			case <-reverseDone:
+			case <-time.After(sessionTestTimeout):
+				t.Fatal("reverse copier did not exit after revocation")
+			}
+			select {
+			case err := <-serveErrors:
+				t.Fatalf("peer revocation stopped Serve: %v", err)
+			default:
+			}
+
+			cancel()
+		})
+	}
+}
+
+func TestServeRejectsInvalidPeerPoolBeforeListening(t *testing.T) {
+	cfg := config.DefaultServerConfig()
+	cfg.ListenAddr = availableServerAddress(t)
+	cfg.PeerAddressPool = "not-a-cidr"
+	if err := Serve(context.Background(), cfg); err == nil {
+		t.Fatal("Serve accepted an invalid peer pool")
+	}
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		t.Fatalf("invalid Serve retained its listener: %v", err)
+	}
+	_ = listener.Close()
 }

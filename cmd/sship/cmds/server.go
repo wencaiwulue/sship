@@ -46,7 +46,7 @@ func CmdServer() *cobra.Command {
 				<-signals
 				cancel()
 			}()
-			return server.Serve(ctx, cfg.ListenAddr)
+			return server.Serve(ctx, cfg)
 		},
 		SilenceUsage: true,
 	}
