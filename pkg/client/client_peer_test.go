@@ -1,7 +1,9 @@
 package client
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	log "github.com/sirupsen/logrus"
@@ -10,6 +12,42 @@ import (
 	"github.com/wencaiwulue/sship/pkg/config"
 	"github.com/wencaiwulue/sship/pkg/peer"
 )
+
+func TestConnectRetriesOnlySubscriptionInterruption(t *testing.T) {
+	oldRun, oldDelay := runClientSession, peerSubscriptionReconnectDelay
+	t.Cleanup(func() {
+		runClientSession, peerSubscriptionReconnectDelay = oldRun, oldDelay
+	})
+	peerSubscriptionReconnectDelay = 0
+
+	calls := 0
+	runClientSession = func(context.Context, *config.ClientConfig) error {
+		calls++
+		if calls == 1 {
+			return fmt.Errorf("fresh session required: %w", peer.ErrPeerSubscription)
+		}
+		return nil
+	}
+	if err := Connect(context.Background(), config.DefaultClientConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("Connect attempts = %d, want fresh registration after subscription failure", calls)
+	}
+
+	ordinaryErr := errors.New("ordinary tunnel failure")
+	calls = 0
+	runClientSession = func(context.Context, *config.ClientConfig) error {
+		calls++
+		return ordinaryErr
+	}
+	if err := Connect(context.Background(), config.DefaultClientConfig()); !errors.Is(err, ordinaryErr) {
+		t.Fatalf("Connect error = %v, want ordinary error", err)
+	}
+	if calls != 1 {
+		t.Fatalf("ordinary failure triggered %d reconnects, want none", calls)
+	}
+}
 
 func TestBuildTunConfHasNoPoolRoute(t *testing.T) {
 	cfg := config.DefaultClientConfig()

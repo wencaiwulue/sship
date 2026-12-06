@@ -340,6 +340,68 @@ func TestRegistrySlowSubscriberDoesNotBlockCommandsAndCloseJoinsWriter(t *testin
 	}
 }
 
+func TestRegistryWriterFailureRevokesWhileControlReadStaysOpen(t *testing.T) {
+	writeErr := errors.New("injected snapshot write failure")
+	for _, tt := range []struct {
+		name       string
+		writeErr   error
+		panicValue any
+	}{
+		{name: "write error", writeErr: writeErr},
+		{name: "write panic", panicValue: "snapshot write boom"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := newPeerRegistry(context.Background(), newTestPool(t))
+			t.Cleanup(func() { _ = registry.Close() })
+			observer := newRegistryTestControl(t)
+			if err := registry.Subscribe("observer-session", "observer-client", "observer", observer); err != nil {
+				t.Fatal(err)
+			}
+			if snapshot := readOneCompleteSnapshot(t, observer); snapshot.Revision != 0 || len(snapshot.Addresses) != 0 {
+				t.Fatalf("observer initial snapshot = %#v", snapshot)
+			}
+
+			control := &registryWriteFailureControl{
+				registryTestControl: newRegistryTestControl(t), writeErr: tt.writeErr, panicValue: tt.panicValue,
+			}
+			registration := testSharedRegistration(t, "failed-session", "failed-client")
+			registration.control = control
+			registration.preferredAddress = "198.18.0.2"
+			response, err := registry.Register(registration)
+			if err != nil || response.VirtualAddress != "198.18.0.2" {
+				t.Fatalf("Register = %#v, %v", response, err)
+			}
+
+			// The client side deliberately remains open and readable. Revocation
+			// must come from supervising the failed writer, not from read EOF.
+			if revoked := nextRegistryRevocation(t, registry); revoked != "failed-session" {
+				t.Fatalf("revoked session = %q, want failed-session", revoked)
+			}
+			if _, ok := registry.Lookup("198.18.0.2"); ok {
+				t.Fatal("failed writer left its Registry entry and address lease published")
+			}
+			assertPeerClosed(t, control.peer)
+			assertCurrentSnapshot(t, registry, 2)
+			for _, wantRevision := range []uint64{1, 2} {
+				snapshot := readOneCompleteSnapshot(t, observer)
+				if snapshot.Revision != wantRevision {
+					t.Fatalf("observer snapshot revision = %d, want %d", snapshot.Revision, wantRevision)
+				}
+				if wantRevision == 2 && len(snapshot.Addresses) != 0 {
+					t.Fatalf("observer did not converge after writer failure: %#v", snapshot)
+				}
+			}
+
+			replacement := testSharedRegistration(t, "replacement-session", "replacement-client")
+			replacement.preferredAddress = "198.18.0.2"
+			response, err = registry.Register(replacement)
+			if err != nil || response.VirtualAddress != "198.18.0.2" {
+				t.Fatalf("replacement Register = %#v, %v; lease was not released", response, err)
+			}
+		})
+	}
+}
+
 func TestRegistryCloseJoinsSubscriptionWriterErrors(t *testing.T) {
 	registry := newPeerRegistry(context.Background(), newTestPool(t))
 	firstErr := errors.New("first subscriber close")
@@ -358,6 +420,19 @@ func TestRegistryCloseJoinsSubscriptionWriterErrors(t *testing.T) {
 	if err := registry.Close(); !errors.Is(err, firstErr) || !errors.Is(err, secondErr) {
 		t.Fatalf("Close error = %v, want both subscriber close errors", err)
 	}
+}
+
+type registryWriteFailureControl struct {
+	*registryTestControl
+	writeErr   error
+	panicValue any
+}
+
+func (c *registryWriteFailureControl) Write([]byte) (int, error) {
+	if c.panicValue != nil {
+		panic(c.panicValue)
+	}
+	return 0, c.writeErr
 }
 
 type registryBlockingWriteControl struct {
@@ -457,8 +532,8 @@ func TestRegistryShareFalseDoesNotAllocateOrPublish(t *testing.T) {
 	if response.VirtualAddress != "198.18.0.2" {
 		t.Fatalf("first shared address = %q, want 198.18.0.2", response.VirtualAddress)
 	}
-	if watcherStarts != 1 {
-		t.Fatalf("watcher starts = %d, want only the shared registration", watcherStarts)
+	if watcherStarts != 2 {
+		t.Fatalf("watcher starts = %d, want control and snapshot-writer supervision for only the shared registration", watcherStarts)
 	}
 }
 
@@ -962,9 +1037,14 @@ func TestRegistryWatcherStartFailureRollsBackAdmissionAndAllowsRetry(t *testing.
 func TestRegistryCloseWinsWatcherPanic(t *testing.T) {
 	registry := newPeerRegistry(context.Background(), newTestPool(t))
 	firstWatcherDone := make(chan struct{})
+	var firstControlWatcher sync.Once
 	registry.startWatcher = func(run func()) bool {
+		controlWatcher := false
+		firstControlWatcher.Do(func() { controlWatcher = true })
 		go func() {
-			defer close(firstWatcherDone)
+			if controlWatcher {
+				defer close(firstWatcherDone)
+			}
 			run()
 		}()
 		return true
@@ -976,9 +1056,14 @@ func TestRegistryCloseWinsWatcherPanic(t *testing.T) {
 
 	secondStarted := make(chan struct{})
 	releaseSecond := make(chan struct{})
+	var secondControlWatcher sync.Once
 	registry.startWatcher = func(run func()) bool {
-		close(secondStarted)
-		<-releaseSecond
+		controlWatcher := false
+		secondControlWatcher.Do(func() { controlWatcher = true })
+		if controlWatcher {
+			close(secondStarted)
+			<-releaseSecond
+		}
 		go run()
 		return true
 	}

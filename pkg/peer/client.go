@@ -19,6 +19,11 @@ import (
 
 var registrationTimeout = 10 * time.Second
 
+// ErrPeerSubscription marks an unexpected EOF or malformed snapshot after a
+// successful registration. Engine terminates with this cause so the caller's
+// normal reconnect path establishes a fresh session and full subscription.
+var ErrPeerSubscription = errors.New("peer snapshot subscription interrupted")
+
 // openOutcomePublicationHook is nil in production. Tests use it to coordinate
 // the linearization point between Open returning and its outcome publication.
 var openOutcomePublicationHook func()
@@ -53,7 +58,7 @@ type Client struct {
 
 	registrationResult chan registrationResult
 	acceptDone         chan struct{}
-	snapshotDone       chan struct{}
+	snapshotDone       chan error
 
 	mu        sync.Mutex
 	closing   bool
@@ -72,7 +77,7 @@ func newClient(ctx context.Context, session *yamux.Session, options Options) *Cl
 	client := &Client{
 		session: session, options: options,
 		registrationResult: make(chan registrationResult, 1), acceptDone: make(chan struct{}),
-		snapshotDone: make(chan struct{}), streams: make(map[net.Conn]struct{}),
+		snapshotDone: make(chan error, 1), streams: make(map[net.Conn]struct{}),
 	}
 	if options.RouteDevice != "" {
 		client.routes = newPeerRouteManager(options.RouteDevice)
@@ -91,7 +96,7 @@ func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 		return net.ErrClosed
 	}
 	registrationResults := c.registrationResult
-	var snapshotDone <-chan struct{}
+	var snapshotDone <-chan error
 	for {
 		// Administrative cancellation wins over a concurrently ready result.
 		if ctx.Err() != nil {
@@ -108,8 +113,8 @@ func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 				// A failed registration must not expose localhost reverse flows.
 				return nil
 			}
-			if !actor.Go("peer-snapshot-reader", func(context.Context) {
-				c.readSnapshots(result.control)
+			if !actor.Go("peer-snapshot-reader", func(workerCtx context.Context) {
+				c.snapshotDone <- c.readSnapshots(workerCtx, result.control)
 			}) {
 				return net.ErrClosed
 			}
@@ -119,8 +124,11 @@ func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 					return net.ErrClosed
 				}
 			}
-		case <-snapshotDone:
-			return nil
+		case err := <-snapshotDone:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
 		case <-c.acceptDone:
 			return nil
 		}
@@ -284,22 +292,40 @@ func (c *Client) update(status Status) {
 	}
 }
 
-func (c *Client) readSnapshots(control net.Conn) {
-	defer close(c.snapshotDone)
+func (c *Client) readSnapshots(ctx context.Context, control net.Conn) (result error) {
 	defer func() {
 		// Any malformed chunk or interrupted subscription revokes all routes
-		// derived from the now-untrusted snapshot stream.
-		_ = c.routes.Reconcile(nil)
+		// derived from the now-untrusted snapshot stream. Ordinary route errors
+		// stay nonfatal; a route actor panic becomes the peer terminal cause.
+		if c.routes == nil {
+			return
+		}
+		if err := c.routes.Reconcile(nil); err != nil {
+			var panicErr *lifecycle.PanicError
+			if errors.As(err, &panicErr) {
+				if !errors.As(result, &panicErr) {
+					result = errors.Join(result, err)
+				}
+			} else if result != nil {
+				result = errors.Join(result, err)
+			}
+		}
 	}()
 
 	var previous *PeerSnapshot
 	for {
 		var chunk PeerSnapshot
 		if err := ReadControlMessage(control, &chunk); err != nil {
-			return
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("%w: %w", ErrPeerSubscription, err)
 		}
 		if err := ValidateSnapshotChunk(previous, chunk); err != nil {
-			return
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("%w: %w", ErrPeerSubscription, err)
 		}
 		if previous == nil {
 			copy := chunk
@@ -314,8 +340,14 @@ func (c *Client) readSnapshots(control net.Conn) {
 		}
 		if c.routes != nil {
 			// The route manager retains its own copy; do not expose the accumulator
-			// that the next snapshot will reuse.
-			_ = c.routes.Reconcile(append([]string(nil), previous.Addresses...))
+			// that the next snapshot will reuse. Ordinary add/delete errors are
+			// logged by the manager and retried without interrupting the VPN.
+			if err := c.routes.Reconcile(append([]string(nil), previous.Addresses...)); err != nil {
+				var panicErr *lifecycle.PanicError
+				if errors.As(err, &panicErr) {
+					return err
+				}
+			}
 		}
 		previous = nil
 	}

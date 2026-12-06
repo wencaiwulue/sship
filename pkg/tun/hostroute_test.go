@@ -39,7 +39,10 @@ func TestPeerHostRouteRejectsInvalidArguments(t *testing.T) {
 				name string
 				call func(string, net.IP) error
 			}{
-				{name: "add", call: AddPeerHostRoute},
+				{name: "add", call: func(device string, address net.IP) error {
+					_, err := AddPeerHostRoute(device, address)
+					return err
+				}},
 				{name: "delete", call: DeletePeerHostRoute},
 			} {
 				t.Run(operation.name, func(t *testing.T) {
@@ -72,8 +75,8 @@ func TestPeerHostRouteCommandBuilders(t *testing.T) {
 		{
 			name:      "Linux add",
 			build:     linuxPeerHostRouteCommand,
-			operation: "replace",
-			want:      []string{"ip", "route", "replace", "198.18.0.2/32", "dev", "tun0"},
+			operation: "add",
+			want:      []string{"ip", "route", "add", "198.18.0.2/32", "dev", "tun0"},
 		},
 		{
 			name:      "Linux delete",
@@ -111,8 +114,12 @@ func TestAddPeerHostRouteUsesExactHost(t *testing.T) {
 	}
 	want := currentPeerHostRouteCommand(t, "add")
 	got := capturePeerHostRouteCommand(t, nil)
-	if err := AddPeerHostRoute("tun0", net.ParseIP("198.18.0.2")); err != nil {
+	installed, err := AddPeerHostRoute("tun0", net.ParseIP("198.18.0.2"))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !installed {
+		t.Fatal("successful add did not report ownership")
 	}
 	if !slices.Equal(*got, want) {
 		t.Fatalf("command = %v, want %v", *got, want)
@@ -133,17 +140,25 @@ func TestDeletePeerHostRouteUsesExactHost(t *testing.T) {
 	}
 }
 
-func TestAddPeerHostRouteIgnoresExistingRoute(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "freebsd" && runtime.GOOS != "openbsd" {
-		t.Skip("Linux replace is idempotent without special error handling")
+func TestAddPeerHostRouteReportsExistingRouteNotInstalled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has a dedicated winipcfg regression")
+	}
+	existingText := "route: writing to routing socket: File exists"
+	if runtime.GOOS == "linux" {
+		existingText = "RTNETLINK answers: File exists"
 	}
 	for _, commandErr := range []error{
 		syscall.EEXIST,
-		peerHostRouteExitError(t, "route: writing to routing socket: File exists"),
+		peerHostRouteExitError(t, existingText),
 	} {
 		capturePeerHostRouteCommand(t, commandErr)
-		if err := AddPeerHostRoute("tun0", net.ParseIP("198.18.0.2")); err != nil {
-			t.Fatalf("existing route error %v was not ignored: %v", commandErr, err)
+		installed, err := AddPeerHostRoute("tun0", net.ParseIP("198.18.0.2"))
+		if err != nil {
+			t.Fatalf("existing route error %v was not classified: %v", commandErr, err)
+		}
+		if installed {
+			t.Fatalf("existing route error %v was adopted as installed", commandErr)
 		}
 	}
 }
@@ -173,8 +188,9 @@ func TestAddPeerHostRouteRejectsBareExistingRouteText(t *testing.T) {
 	}
 	commandErr := errors.New("route: writing to routing socket: File exists")
 	capturePeerHostRouteCommand(t, commandErr)
-	if err := AddPeerHostRoute("tun0", net.ParseIP("198.18.0.2")); !errors.Is(err, commandErr) {
-		t.Fatalf("bare existing-route text was not preserved: %v", err)
+	installed, err := AddPeerHostRoute("tun0", net.ParseIP("198.18.0.2"))
+	if installed || !errors.Is(err, commandErr) {
+		t.Fatalf("bare existing-route text: installed=%v err=%v, want false and preserved error", installed, err)
 	}
 }
 
@@ -214,7 +230,13 @@ func TestPeerHostRouteWrapsCommandErrors(t *testing.T) {
 		name string
 		call func(string, net.IP) error
 	}{
-		{name: "add", call: AddPeerHostRoute},
+		{name: "add", call: func(device string, address net.IP) error {
+			installed, err := AddPeerHostRoute(device, address)
+			if installed {
+				t.Error("failed add reported installed")
+			}
+			return err
+		}},
 		{name: "delete", call: DeletePeerHostRoute},
 	} {
 		t.Run(operation.name, func(t *testing.T) {
@@ -310,9 +332,7 @@ func currentPeerHostRouteCommand(t *testing.T, operation string) []string {
 	t.Helper()
 	switch runtime.GOOS {
 	case "linux":
-		if operation == "add" {
-			operation = "replace"
-		} else {
+		if operation == "delete" {
 			operation = "del"
 		}
 		return []string{"ip", "route", operation, "198.18.0.2/32", "dev", "tun0"}

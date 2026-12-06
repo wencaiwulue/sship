@@ -16,6 +16,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
+	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/netstack"
 )
 
@@ -174,7 +175,7 @@ func installPeerClientRouteRecorder(t *testing.T, device string) *routeRecorder 
 	t.Helper()
 	recorder := &routeRecorder{calls: make(chan string, 128)}
 	oldAdd, oldDelete := addPeerHostRoute, deletePeerHostRoute
-	addPeerHostRoute = func(gotDevice string, address net.IP) error {
+	addPeerHostRoute = func(gotDevice string, address net.IP) (bool, error) {
 		if gotDevice != device {
 			t.Errorf("add device = %q, want %q", gotDevice, device)
 		}
@@ -309,6 +310,73 @@ func TestPeerClientMalformedOrInterruptedSubscriptionClearsRoutes(t *testing.T) 
 			}
 			recorder.nextCall(t, "delete 198.18.0.2")
 			waitPeerClientDone(t, fixture.client)
+			if err := fixture.client.Wait(); !errors.Is(err, ErrPeerSubscription) {
+				t.Fatalf("Wait = %v, want ErrPeerSubscription", err)
+			}
+			if fixture.clientSession.IsClosed() {
+				t.Fatal("control-only interruption closed the underlying yamux session")
+			}
+
+			// The normal outer reconnect creates a fresh session and registration.
+			// Its first complete snapshot must rebuild routes without old revisions.
+			recovered := newPeerClientFixture(t, Options{
+				Enabled: true, ClientID: "client-1", RouteDevice: device,
+			}, successfulRegistration)
+			if status := waitPeerStatus(t, recovered); status.Err != nil {
+				t.Fatalf("fresh registration: %v", status.Err)
+			}
+			recoveredControl := waitPeerControl(t, recovered)
+			if err := WriteControlMessage(recoveredControl, PeerSnapshot{
+				Version: ControlProtocolVersion, Revision: 1,
+				Addresses: []string{"198.18.0.3"}, Complete: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			recorder.nextCall(t, "add 198.18.0.3")
+			if err := recovered.client.Close(); err != nil {
+				t.Fatalf("recovered client Close: %v", err)
+			}
+		})
+	}
+}
+
+func TestPeerClientRoutePanicIsTerminal(t *testing.T) {
+	for _, operation := range []string{"add", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			const device = "tun-panic"
+			recorder := installPeerClientRouteRecorder(t, device)
+			fixture := newPeerClientFixture(t, Options{
+				Enabled: true, ClientID: "client-1", RouteDevice: device,
+			}, successfulRegistration)
+			if status := waitPeerStatus(t, fixture); status.Err != nil {
+				t.Fatal(status.Err)
+			}
+			control := waitPeerControl(t, fixture)
+			want := "route " + operation + " boom"
+			if operation == "add" {
+				addPeerHostRoute = func(string, net.IP) (bool, error) { panic(want) }
+			}
+			if err := WriteControlMessage(control, PeerSnapshot{
+				Version: ControlProtocolVersion, Revision: 7,
+				Addresses: []string{"198.18.0.2"}, Complete: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if operation == "delete" {
+				recorder.nextCall(t, "add 198.18.0.2")
+				deletePeerHostRoute = func(string, net.IP) error { panic(want) }
+				if err := WriteControlMessage(control, PeerSnapshot{
+					Version: ControlProtocolVersion, Revision: 8,
+					Addresses: []string{}, Complete: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitPeerClientDone(t, fixture.client)
+			var panicErr *lifecycle.PanicError
+			if err := fixture.client.Wait(); !errors.As(err, &panicErr) || panicErr.Value != want || panicErr.Worker != "peer-route-manager" {
+				t.Fatalf("Wait = %v, want peer-route-manager %s panic", err, operation)
+			}
 		})
 	}
 }

@@ -4,12 +4,9 @@ package tun
 
 import "net/netip"
 
-func addPeerHostRoute(deviceName string, host netip.Prefix) error {
+func addPeerHostRoute(deviceName string, host netip.Prefix) (bool, error) {
 	name, args := unixPeerHostRouteCommand("add", deviceName, host)
-	if err := runHostRouteCommand(name, args...); err != nil && !existingPeerHostRouteError(err) {
-		return err
-	}
-	return nil
+	return runAddPeerHostRouteCommand(name, args...)
 }
 
 func deletePeerHostRoute(deviceName string, host netip.Prefix) error {

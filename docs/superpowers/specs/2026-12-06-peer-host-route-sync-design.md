@@ -138,7 +138,7 @@ Client
 - 队列最多保留“正在发送的一份 + 最新待发送的一份”，不允许无界增长。
 - 完成当前快照后再发送最新待发送快照；客户端可能先看到中间状态，但最终一定收敛到最新状态。
 - 慢客户端只阻塞自己的 writer，不阻塞 Registry、PeerSession 或其他订阅者。
-- Writer 的 panic 终止该订阅并触发注销/清理，不影响其他客户端。
+- Writer 的错误或 panic 由 Registry 的独立 watcher 监督，通过精确 entry 事件异步注销该订阅、关闭控制流、释放租约并向其他订阅者广播新快照，不在 writer 回调中重入 Registry。
 
 ### Writer 关闭
 
@@ -175,18 +175,18 @@ PeerRouteManager 保存 `owned` 集合，表示由自己实际安装并负责删
 新增平台无关接口：
 
 ```go
-AddPeerHostRoute(deviceName string, address net.IP) error
+AddPeerHostRoute(deviceName string, address net.IP) (installed bool, err error)
 DeletePeerHostRoute(deviceName string, address net.IP) error
 ```
 
-- 添加操作必须幂等：owned 中已有地址直接跳过；平台实现不得把正常重复配置当成新错误。
+- 添加操作必须显式报告所有权：owned 中已有地址直接跳过；平台发现既有路由时返回 `installed=false, err=nil`，RouteManager 将其标记为 degraded，但绝不接管、覆盖或删除该外部路由。
 - 删除不存在的 owned 地址返回 nil；只有实际删除失败才返回错误。
-- Linux 使用 `ip route replace`/`ip route del`；Darwin/BSD 使用幂等添加和 `route delete`；Windows 使用对应的 host-route 创建/删除 API。
+- Linux 使用非破坏性的 `ip route add`/`ip route del`；Darwin/BSD 使用 `route add`/`route delete`；Windows 使用对应的 host-route 创建/删除 API。所有平台的 existing-route 结果均返回 `installed=false` 且无平台错误。
 - 所有实现使用 `/32` 掩码，不生成池路由。
 
 ## 路由失败与恢复
 
-- 添加失败时记录错误，不把地址加入 owned。
+- 添加失败时记录错误，不把地址加入 owned；`installed=false` 同样记录 unsynced 地址及 existing-route 诊断，但不把地址加入 owned。
 - 删除失败时保留 owned，以便后续重试。
 - 任一操作失败将 peer 路由状态标记为 degraded，并记录具体地址和错误。
 - Actor 使用 1s、2s、4s、8s、16s、30s 的指数退避，30s 封顶，持续重试最近一份失败快照，直到成功、收到新快照或 Close。
@@ -198,9 +198,8 @@ DeletePeerHostRoute(deviceName string, address net.IP) error
 
 ### 中断
 
-- 订阅 stream 关闭、分片非法或校验失败时，清除该客户端所有 owned peer host route。
-- 当前未完成的快照立即作废。
-- 客户端按现有连接重连策略建立新 session；新订阅收到完整快照后重建路由。
+- 订阅 stream 意外 EOF、分片非法或校验失败时，清除该客户端所有 owned peer host route，并返回可通过 `errors.Is(err, ErrPeerSubscription)` 识别的终止错误。
+- 当前未完成的快照立即作废。Engine 以该错误关闭本次 session，由 CLI/Android 现有外层重连策略建立新 session；新订阅收到完整快照后重建路由。主动 Close 和首次注册拒绝不返回此错误。
 
 ### 重连
 
@@ -241,7 +240,7 @@ DeletePeerHostRoute(deviceName string, address net.IP) error
 - 保留 profile 的 peer-sharing 开关、preferred address、复制地址和 reset。
 - 保持 `0.0.0.0/0` 全隧道路由，不调用 host-route API。
 - 控制 stream 仍读取并丢弃合法快照，防止 server writer 因无人读取而阻塞。
-- 快照错误或 peer 注册失败只影响 peer 状态，不触发普通 VPN 重连。
+- 普通路由添加/删除失败只影响 peer 状态，不触发普通 VPN 重连；成功注册后的订阅 EOF/非法数据通过 Engine 终止并由外层重连恢复，首次注册拒绝仍不终止普通 VPN。
 
 ## 测试设计
 

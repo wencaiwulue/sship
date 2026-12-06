@@ -337,8 +337,7 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 				return state.shutdown(nil)
 			}
 			err := state.peer.Wait()
-			var panicErr *lifecycle.PanicError
-			if errors.As(err, &panicErr) {
+			if err != nil {
 				return state.shutdown(err)
 			}
 			// Ordinary registration rejection is a nonfatal, stable nil result.

@@ -1,14 +1,19 @@
 package peer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
 
+	log "github.com/sirupsen/logrus"
+
+	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/tun"
 )
 
@@ -19,6 +24,10 @@ var (
 		return &systemPeerRouteTimer{timer: time.NewTimer(delay)}
 	}
 )
+
+// ErrPeerHostRouteExists reports that a desired address is occupied by a
+// foreign route. The route remains unsynced and is never adopted or deleted.
+var ErrPeerHostRouteExists = errors.New("peer host route already exists")
 
 var peerRouteRetryDelays = [...]time.Duration{
 	time.Second,
@@ -71,17 +80,15 @@ type peerRouteCommand struct {
 type PeerRouteManager struct {
 	device   string
 	commands chan peerRouteCommand
-	done     chan struct{}
+	actor    *lifecycle.Actor
 
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func newPeerRouteManager(device string) *PeerRouteManager {
-	manager := &PeerRouteManager{
-		device: device, commands: make(chan peerRouteCommand), done: make(chan struct{}),
-	}
-	go manager.run()
+	manager := &PeerRouteManager{device: device, commands: make(chan peerRouteCommand)}
+	manager.actor = lifecycle.Start(context.Background(), "peer-route-manager", manager.run)
 	return manager
 }
 
@@ -93,7 +100,7 @@ func (m *PeerRouteManager) SetOwnAddress(address string) {
 	}
 	select {
 	case m.commands <- peerRouteCommand{kind: peerRouteSetOwnAddress, address: address}:
-	case <-m.done:
+	case <-m.actor.Done():
 	}
 }
 
@@ -108,9 +115,9 @@ func (m *PeerRouteManager) Reconcile(addresses []string) error {
 	}
 	select {
 	case m.commands <- command:
-		return <-command.result
-	case <-m.done:
-		return net.ErrClosed
+		return m.awaitCommand(command.result)
+	case <-m.actor.Done():
+		return m.terminalError()
 	}
 }
 
@@ -125,18 +132,48 @@ func (m *PeerRouteManager) Close() error {
 		command := peerRouteCommand{kind: peerRouteClose, result: make(chan error, 1)}
 		select {
 		case m.commands <- command:
-			m.closeErr = <-command.result
-		case <-m.done:
+			m.closeErr = m.awaitCommand(command.result)
+		case <-m.actor.Done():
+			m.closeErr = m.terminalError()
 		}
-		<-m.done
+		m.closeErr = errors.Join(m.closeErr, m.actor.Wait())
 	})
 	return m.closeErr
 }
 
-func (m *PeerRouteManager) run() {
-	defer close(m.done)
+func (m *PeerRouteManager) awaitCommand(result <-chan error) error {
+	select {
+	case err := <-result:
+		return err
+	case <-m.actor.Done():
+		// A normal close publishes its result immediately before actor exit. Prefer
+		// that result if both channels became ready in the same scheduling window.
+		select {
+		case err := <-result:
+			return err
+		default:
+			return m.terminalError()
+		}
+	}
+}
 
+func (m *PeerRouteManager) terminalError() error {
+	if err := m.actor.Wait(); err != nil {
+		return err
+	}
+	return net.ErrClosed
+}
+
+func (m *PeerRouteManager) run(ctx context.Context, _ *lifecycle.Actor) error {
 	owned := make(map[netip.Addr]struct{})
+	normalExit := false
+	defer func() {
+		if !normalExit {
+			if err := m.deleteOwnedPeerRoutesSafely(owned); err != nil {
+				log.Warnf("peer route cleanup after abnormal exit: %v", err)
+			}
+		}
+	}()
 	var desired map[netip.Addr]struct{}
 	var ownAddress netip.Addr
 	var ownAddressValid bool
@@ -161,6 +198,8 @@ func (m *PeerRouteManager) run() {
 
 	for {
 		select {
+		case <-ctx.Done():
+			return nil
 		case command := <-m.commands:
 			switch command.kind {
 			case peerRouteSetOwnAddress:
@@ -186,7 +225,8 @@ func (m *PeerRouteManager) run() {
 			case peerRouteClose:
 				stopRetry()
 				command.result <- m.deleteOwnedPeerRoutes(owned)
-				return
+				normalExit = true
+				return nil
 			}
 		case <-retryChannel:
 			retryTimer = nil
@@ -222,8 +262,13 @@ func (m *PeerRouteManager) applyPeerRoutes(owned, desired map[netip.Addr]struct{
 		if _, exists := owned[address]; exists {
 			continue
 		}
-		if err := addPeerHostRoute(m.device, net.IP(address.AsSlice())); err != nil {
+		installed, err := addPeerHostRoute(m.device, net.IP(address.AsSlice()))
+		if err != nil {
 			errs = append(errs, fmt.Errorf("add peer route %s: %w", address, err))
+			continue
+		}
+		if !installed {
+			errs = append(errs, fmt.Errorf("add peer route %s: %w", address, ErrPeerHostRouteExists))
 			continue
 		}
 		owned[address] = struct{}{}
@@ -238,7 +283,11 @@ func (m *PeerRouteManager) applyPeerRoutes(owned, desired map[netip.Addr]struct{
 		}
 		delete(owned, address)
 	}
-	return errors.Join(errs...)
+	err := errors.Join(errs...)
+	if err != nil {
+		log.Warnf("peer route reconciliation degraded: %v", err)
+	}
+	return err
 }
 
 func (m *PeerRouteManager) deleteOwnedPeerRoutes(owned map[netip.Addr]struct{}) error {
@@ -251,6 +300,17 @@ func (m *PeerRouteManager) deleteOwnedPeerRoutes(owned map[netip.Addr]struct{}) 
 		delete(owned, address)
 	}
 	return errors.Join(errs...)
+}
+
+func (m *PeerRouteManager) deleteOwnedPeerRoutesSafely(owned map[netip.Addr]struct{}) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			err = &lifecycle.PanicError{
+				Worker: "peer-route-manager-cleanup", Value: value, Stack: debug.Stack(),
+			}
+		}
+	}()
+	return m.deleteOwnedPeerRoutes(owned)
 }
 
 func sortedPeerRouteAddresses(set map[netip.Addr]struct{}) []netip.Addr {

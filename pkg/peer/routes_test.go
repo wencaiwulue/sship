@@ -4,9 +4,15 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
+
+	"github.com/wencaiwulue/sship/internal/lifecycle"
 )
 
 type routeRecorder struct {
@@ -15,6 +21,7 @@ type routeRecorder struct {
 	deleted    []string
 	operations []string
 	addErrors  map[string][]error
+	foreign    map[string]bool
 	delErrors  map[string][]error
 	calls      chan string
 
@@ -26,7 +33,7 @@ func newTestRouteManager(t *testing.T, device string) (*PeerRouteManager, *route
 	t.Helper()
 	recorder := &routeRecorder{calls: make(chan string, 128)}
 	oldAdd, oldDelete := addPeerHostRoute, deletePeerHostRoute
-	addPeerHostRoute = func(gotDevice string, address net.IP) error {
+	addPeerHostRoute = func(gotDevice string, address net.IP) (bool, error) {
 		if gotDevice != device {
 			t.Errorf("add device = %q, want %q", gotDevice, device)
 		}
@@ -46,7 +53,7 @@ func newTestRouteManager(t *testing.T, device string) (*PeerRouteManager, *route
 	return manager, recorder
 }
 
-func (r *routeRecorder) add(address net.IP) error {
+func (r *routeRecorder) add(address net.IP) (bool, error) {
 	value := address.String()
 	r.mu.Lock()
 	r.added = append(r.added, value)
@@ -56,9 +63,10 @@ func (r *routeRecorder) add(address net.IP) error {
 		err = remaining[0]
 		r.addErrors[value] = remaining[1:]
 	}
+	installed := !r.foreign[value]
 	r.mu.Unlock()
 	r.calls <- "add " + value
-	return err
+	return installed, err
 }
 
 func (r *routeRecorder) delete(address net.IP) error {
@@ -90,6 +98,15 @@ func (r *routeRecorder) failAdds(address string, errs ...error) {
 		r.addErrors = make(map[string][]error)
 	}
 	r.addErrors[address] = append(r.addErrors[address], errs...)
+}
+
+func (r *routeRecorder) preseedForeign(address string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.foreign == nil {
+		r.foreign = make(map[string]bool)
+	}
+	r.foreign[address] = true
 }
 
 func (r *routeRecorder) failDeletes(address string, errs ...error) {
@@ -286,6 +303,54 @@ func TestRouteManagerAddFailureDoesNotBecomeOwned(t *testing.T) {
 	}
 }
 
+func TestRouteManagerLogsUnsyncedAddressAndError(t *testing.T) {
+	logger := logrus.StandardLogger()
+	oldHooks := logger.Hooks
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { logger.ReplaceHooks(oldHooks) })
+	manager, recorder := newTestRouteManager(t, "tun0")
+	addErr := errors.New("injected route diagnostic")
+	recorder.failAdds("198.18.0.2", addErr)
+	if err := manager.Reconcile([]string{"198.18.0.2"}); !errors.Is(err, addErr) {
+		t.Fatalf("Reconcile error = %v, want %v", err, addErr)
+	}
+	for _, entry := range hook.AllEntries() {
+		if strings.Contains(entry.Message, "198.18.0.2") && strings.Contains(entry.Message, addErr.Error()) {
+			return
+		}
+	}
+	t.Fatalf("no reconciliation log contained unsynced address and error: %#v", hook.AllEntries())
+}
+
+func TestRouteManagerForeignRouteIsNeverOwnedOrDeleted(t *testing.T) {
+	for _, platform := range []string{"linux", "darwin", "freebsd", "openbsd", "windows"} {
+		t.Run(platform, func(t *testing.T) {
+			manager, recorder := newTestRouteManager(t, "tun0")
+			recorder.preseedForeign("198.18.0.2")
+			err := manager.Reconcile([]string{"198.18.0.2"})
+			if !errors.Is(err, ErrPeerHostRouteExists) {
+				t.Fatalf("Reconcile error = %v, want ErrPeerHostRouteExists", err)
+			}
+			if !strings.Contains(err.Error(), "198.18.0.2") {
+				t.Fatalf("Reconcile error = %q, want unsynced address", err)
+			}
+			if err := manager.Reconcile(nil); err != nil {
+				t.Fatalf("peer removal returned %v", err)
+			}
+			if err := manager.Close(); err != nil {
+				t.Fatalf("Close returned %v", err)
+			}
+			added, deleted, _ := recorder.snapshot()
+			if want := []string{"198.18.0.2"}; !reflect.DeepEqual(added, want) {
+				t.Fatalf("Add calls = %v, want one non-destructive probe %v", added, want)
+			}
+			if len(deleted) != 0 {
+				t.Fatalf("foreign route deleted after peer removal or Close: %v", deleted)
+			}
+		})
+	}
+}
+
 func TestRouteManagerDeleteFailureRetries(t *testing.T) {
 	timers := installFakePeerRouteTimers(t)
 	manager, recorder := newTestRouteManager(t, "tun0")
@@ -436,4 +501,74 @@ func TestRouteManagerCloseAggregatesErrorsAndJoinsActor(t *testing.T) {
 		t.Fatalf("Reconcile after Close error = %v, want net.ErrClosed", err)
 	}
 	manager.SetOwnAddress("198.18.0.2")
+}
+
+func TestRouteManagerAddPanicCompletesPendingCallers(t *testing.T) {
+	manager, _ := newTestRouteManager(t, "tun0")
+	addPeerHostRoute = func(string, net.IP) (bool, error) { panic("route add boom") }
+	assertRouteManagerPanicDoesNotHang(t, manager, []string{"198.18.0.2"}, "route add boom")
+}
+
+func TestRouteManagerPanicCleansPreviouslyOwnedRoutes(t *testing.T) {
+	manager, recorder := newTestRouteManager(t, "tun0")
+	if err := manager.Reconcile([]string{"198.18.0.2"}); err != nil {
+		t.Fatal(err)
+	}
+	addPeerHostRoute = func(_ string, address net.IP) (bool, error) {
+		if address.String() == "198.18.0.3" {
+			panic("later route add boom")
+		}
+		return recorder.add(address)
+	}
+	err := manager.Reconcile([]string{"198.18.0.2", "198.18.0.3"})
+	var panicErr *lifecycle.PanicError
+	if !errors.As(err, &panicErr) || panicErr.Value != "later route add boom" {
+		t.Fatalf("Reconcile error = %v, want injected panic", err)
+	}
+	_, deleted, _ := recorder.snapshot()
+	if want := []string{"198.18.0.2"}; !reflect.DeepEqual(deleted, want) {
+		t.Fatalf("post-panic cleanup deleted %v, want previously owned route %v", deleted, want)
+	}
+}
+
+func TestRouteManagerDeletePanicCompletesPendingCallers(t *testing.T) {
+	manager, _ := newTestRouteManager(t, "tun0")
+	if err := manager.Reconcile([]string{"198.18.0.2"}); err != nil {
+		t.Fatal(err)
+	}
+	deletePeerHostRoute = func(string, net.IP) error { panic("route delete boom") }
+	assertRouteManagerPanicDoesNotHang(t, manager, nil, "route delete boom")
+}
+
+func assertRouteManagerPanicDoesNotHang(t *testing.T, manager *PeerRouteManager, addresses []string, want any) {
+	t.Helper()
+	reconciled := make(chan error, 1)
+	go func() { reconciled <- manager.Reconcile(addresses) }()
+	var panicErr *lifecycle.PanicError
+	select {
+	case err := <-reconciled:
+		if !errors.As(err, &panicErr) || panicErr.Value != want || panicErr.Worker != "peer-route-manager" || len(panicErr.Stack) == 0 {
+			t.Fatalf("Reconcile error = %#v, want original peer-route-manager panic %v", err, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reconcile remained pending after route panic")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	select {
+	case err := <-closed:
+		if !errors.As(err, &panicErr) || panicErr.Value != want {
+			t.Fatalf("Close error = %v, want original route panic", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung after route panic")
+	}
+	select {
+	case err := <-reconciled:
+		t.Fatalf("unexpected second Reconcile result: %v", err)
+	default:
+	}
+	if err := manager.Reconcile(addresses); !errors.As(err, &panicErr) || panicErr.Value != want {
+		t.Fatalf("Reconcile after panic = %v, want stable terminal panic", err)
+	}
 }
