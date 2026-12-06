@@ -431,6 +431,8 @@ func newTestRouteManager(t *testing.T, device string) (*PeerRouteManager, *route
 
 
 Then add:
+
+```go
 func TestRouteManagerAddsAndDeletesOnlyOwnedPeers(t *testing.T) {
     manager, recorder := newTestRouteManager(t, "tun0")
     if err := manager.Reconcile([]string{"198.18.0.2", "198.18.0.3"}); err != nil {
