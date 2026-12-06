@@ -9,6 +9,7 @@ cd "$(dirname "$0")/.."
 
 compose="docker compose -f e2e/smoke-compose.yml"
 PEER_POOL=198.18.0.0/16
+PEER_POOL_HOST_PREFIX=$(printf '%s\n' "${PEER_POOL%/*}" | awk -F. '{print $1 "." $2 "."}')
 HTTP_PORT=18080
 UDP_PORT=18081
 CHURN_CYCLES=20
@@ -58,9 +59,16 @@ start_client() {
       if [ "$sharing" = false ] || [ -n "$(assigned_address "$service")" ]; then
         pid=$(client_pid "$service")
         [ -n "$pid" ] || { echo "ERROR: $service did not record its PID" >&2; return 1; }
+        device=$(tun_device "$service") || return 1
         case "$service" in
-          client) CLIENT_A_PID=$pid ;;
-          client-b) CLIENT_B_PID=$pid ;;
+          client)
+            CLIENT_A_PID=$pid
+            A_TUN_DEVICE=$device
+            ;;
+          client-b)
+            CLIENT_B_PID=$pid
+            B_TUN_DEVICE=$device
+            ;;
         esac
         return 0
       fi
@@ -85,51 +93,155 @@ assigned_address() {
     tr -d '\r'
 }
 
-# Normal routes in the peer pool must be exact host routes. Local-table entries
-# for a client's own TUN address start with "local" and are intentionally ignored.
-peer_host_routes() {
-  $compose exec -T "$1" ip -o -4 route show table all |
-    awk '$1 ~ /^198\.18\.[0-9]+\.[0-9]+(\/32)?$/ { sub(/\/32$/, "", $1); print $1 }' |
-    sort
-}
-
-assert_no_pool_route() {
-  for service in "$@"; do
-    routes=$($compose exec -T "$service" ip -4 route show exact "$PEER_POOL")
-    [ -z "$routes" ] || {
-      echo "ERROR: $service has forbidden pool route $PEER_POOL: $routes" >&2
-      return 1
-    }
-  done
-}
-
-wait_for_peer_routes() {
+# Discover the device from the actual TUN address in the client log rather than
+# assuming a device name. Cache the result while the client is running so the
+# same device can be checked after the TUN has been torn down.
+tun_device() {
   service=$1
-  expected=$2
+  if ! log=$($compose exec -T "$service" cat /tmp/sship.log); then
+    echo "ERROR: could not read $service TUN log" >&2
+    return 1
+  fi
+  address=$(printf '%s\n' "$log" |
+    sed -n 's/.*\[tun\] \([0-9][0-9.]*\): name:.*/\1/p') || return 1
+  [ -n "$address" ] || {
+    echo "ERROR: could not discover $service TUN address" >&2
+    return 1
+  }
+  if ! addresses=$($compose exec -T "$service" ip -o -4 addr show); then
+    echo "ERROR: could not query $service interface addresses" >&2
+    return 1
+  fi
+  devices=$(printf '%s\n' "$addresses" | awk -v address="$address" '
+    { split($4, cidr, "/"); if (cidr[1] == address) print $2 }
+  ') || return 1
+  set -- $devices
+  [ "$#" = 1 ] || {
+    echo "ERROR: $service TUN address $address matched $# devices, want exactly one" >&2
+    return 1
+  }
+  printf '%s\n' "$1"
+}
+
+# Return only unicast /32 routes in the main table on the actual TUN device.
+# Every pool destination in every table must have that exact shape; this rejects
+# pool/ subnet routes and wrong-table, wrong-device, or non-unicast host routes.
+# Command substitutions deliberately capture and check docker exec before awk or
+# sort: dash has no pipefail, and a failed query must never become an empty set.
+peer_host_routes() {
+  service=$1
+  device=$2
+  [ -n "$device" ] || {
+    echo "ERROR: $service TUN device was not captured" >&2
+    return 1
+  }
+  if ! main_routes=$($compose exec -T "$service" ip -o -4 route show table main); then
+    echo "ERROR: could not query $service main route table" >&2
+    return 1
+  fi
+  if ! all_routes=$($compose exec -T "$service" ip -o -4 route show table all); then
+    echo "ERROR: could not query $service all route tables" >&2
+    return 1
+  fi
+  if ! invalid_routes=$(printf '%s\n' "$all_routes" | awk \
+    -v pool_prefix="$PEER_POOL_HOST_PREFIX" -v device="$device" '
+    # 0 = outside this /16 pool, 1 = pool non-host route, 2 = pool host route.
+    function pool_kind(destination, parts, address, mask, rest, octets) {
+      if (split(destination, parts, "/") > 2) return 0
+      address = parts[1]
+      mask = (2 in parts) ? parts[2] : "32"
+      if (mask !~ /^[0-9]+$/ || mask > 32) return 1
+      if (substr(address, 1, length(pool_prefix)) != pool_prefix) return 0
+      rest = substr(address, length(pool_prefix) + 1)
+      if (split(rest, octets, ".") != 2) return 0
+      if (octets[1] !~ /^[0-9]+$/ || octets[2] !~ /^[0-9]+$/ ||
+          octets[1] > 255 || octets[2] > 255) return 0
+      return mask == 32 ? 2 : 1
+    }
+    {
+      type = "unicast"
+      destination = $1
+      dev_field = 2
+      if ($1 ~ /^(unicast|local|broadcast|multicast|throw|unreachable|blackhole|prohibit|nat)$/) {
+        type = $1
+        destination = $2
+        dev_field = 3
+      }
+      kind = pool_kind(destination)
+      if (kind == 0) next
+      table = "main"
+      for (i = 1; i <= NF; i++) {
+        if ($i == "table") table = $(i + 1)
+      }
+      if (kind != 2 || type != "unicast" || table != "main" ||
+          $dev_field != "dev" || $(dev_field + 1) != device) print
+    }
+  '); then
+    echo "ERROR: could not validate $service route tables" >&2
+    return 1
+  fi
+  [ -z "$invalid_routes" ] || {
+    echo "ERROR: $service has forbidden or misplaced routes in $PEER_POOL:" >&2
+    printf '%s\n' "$invalid_routes" >&2
+    return 1
+  }
+  if ! host_routes=$(printf '%s\n' "$main_routes" | awk \
+    -v pool_prefix="$PEER_POOL_HOST_PREFIX" -v device="$device" '
+    function is_pool_host(destination, parts, address, rest, octets) {
+      if (split(destination, parts, "/") > 1 && parts[2] != "32") return 0
+      address = parts[1]
+      if (substr(address, 1, length(pool_prefix)) != pool_prefix) return 0
+      rest = substr(address, length(pool_prefix) + 1)
+      return split(rest, octets, ".") == 2 &&
+        octets[1] ~ /^[0-9]+$/ && octets[2] ~ /^[0-9]+$/ &&
+        octets[1] <= 255 && octets[2] <= 255
+    }
+    $2 == "dev" && $3 == device && is_pool_host($1) {
+      sub(/\/32$/, "", $1)
+      print $1
+    }
+  '); then
+    echo "ERROR: could not parse $service main route table" >&2
+    return 1
+  fi
+  printf '%s\n' "$host_routes" | sort
+}
+
+# B's expected routes come first, then A's. Require two identical observations
+# one second apart so a transient match or delayed resurrection cannot pass.
+wait_for_route_state() {
+  expected_b=$1
+  expected_a=$2
+  previous_b=
+  previous_a=
+  stable=0
+  actual_b=
+  actual_a=
   for i in $(seq 1 30); do
-    assert_no_pool_route "$service"
-    actual=$(peer_host_routes "$service")
-    if [ "$actual" = "$expected" ]; then
-      return 0
+    actual_b=$(peer_host_routes client-b "$B_TUN_DEVICE") || return 1
+    actual_a=$(peer_host_routes client "$A_TUN_DEVICE") || return 1
+    if [ "$actual_b" = "$expected_b" ] && [ "$actual_a" = "$expected_a" ]; then
+      if [ "$stable" = 1 ] && [ "$actual_b" = "$previous_b" ] && [ "$actual_a" = "$previous_a" ]; then
+        return 0
+      fi
+      stable=1
+    else
+      stable=0
     fi
+    previous_b=$actual_b
+    previous_a=$actual_a
     [ "$i" = 30 ] && {
-      echo "ERROR: $service peer host routes did not converge" >&2
-      echo "expected: [$expected]" >&2
-      echo "actual:   [$actual]" >&2
-      $compose exec -T "$service" ip -o -4 route show table all >&2 || true
-      $compose exec -T "$service" tail -n 60 /tmp/sship.log >&2 || true
+      echo "ERROR: peer host routes did not remain converged for two observations" >&2
+      echo "B expected: [$expected_b], actual: [$actual_b]" >&2
+      echo "A expected: [$expected_a], actual: [$actual_a]" >&2
+      $compose exec -T client-b ip -o -4 route show table all >&2 || true
+      $compose exec -T client ip -o -4 route show table all >&2 || true
+      $compose exec -T client-b tail -n 60 /tmp/sship.log >&2 || true
+      $compose exec -T client tail -n 60 /tmp/sship.log >&2 || true
       return 1
     }
     sleep 1
   done
-}
-
-# B's expected routes come first, then A's. With only these two clients, exact
-# equality proves both route removal and the absence of accumulation.
-wait_for_route_state() {
-  wait_for_peer_routes client-b "$1"
-  wait_for_peer_routes client "$2"
-  assert_no_pool_route client client-b
 }
 
 wait_for_peer_http() {
@@ -176,6 +288,7 @@ cleanup() {
   stop_client client >/dev/null 2>&1 || true
   stop_client client-b >/dev/null 2>&1 || true
   stop_test_services client >/dev/null 2>&1 || true
+  stop_test_services client-b >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -309,18 +422,49 @@ stop_client client
 wait_for_route_state "" ""
 start_client client false
 wait_for_route_state "" "$B_ADDRESS"
+
+# Prove outbound-only reachability with a real loopback service on B, not just a
+# route assertion. B's dynamic service needs no additional registration either.
+$compose exec -T -d client-b sh -c '
+  mkdir -p /tmp/peer-http
+  printf "peer-b-http-ok\n" > /tmp/peer-http/index.html
+  busybox-extras httpd -f -p 127.0.0.1:'"$HTTP_PORT"' -h /tmp/peer-http > /tmp/httpd.log 2>&1 &
+  echo $! > /tmp/httpd.pid
+  wait'
+for i in $(seq 1 10); do
+  if $compose exec -T client-b nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
+    break
+  fi
+  [ "$i" = 10 ] && { echo "ERROR: B loopback HTTP service did not start" >&2; exit 1; }
+  sleep 1
+done
+B_HTTPD_PID=$($compose exec -T client-b sh -c 'cat /tmp/httpd.pid 2>/dev/null || true')
+[ -n "$B_HTTPD_PID" ] || { echo "ERROR: B HTTP service did not record its PID" >&2; exit 1; }
+if ! DISABLED_HTTP_CODE=$($compose exec -T client curl -sS -m 10 \
+  -o /tmp/peer-b-http-response -w '%{http_code}' "http://$B_ADDRESS:$HTTP_PORT/"); then
+  echo "ERROR: outbound-only A could not connect to B's HTTP service" >&2
+  $compose exec -T client tail -n 60 /tmp/sship.log >&2 || true
+  exit 1
+fi
+[ "$DISABLED_HTTP_CODE" = 200 ] || {
+  echo "ERROR: outbound-only A received HTTP $DISABLED_HTTP_CODE from B, want 200" >&2
+  exit 1
+}
+$compose exec -T client grep -q peer-b-http-ok /tmp/peer-b-http-response
+
 if $compose exec -T client-b curl -fsS -m 5 -o /dev/null "http://$A_ADDRESS:$HTTP_PORT/" \
   > /tmp/peer-disabled.out 2>&1; then
   echo "ERROR: B reached A after A disabled peer-sharing" >&2
   exit 1
 fi
-echo "sharing disabled: B lost A's /32 and could not open the previous address; A retained B's /32"
+echo "sharing disabled: outbound-only A reached B over TCP; B lost A's /32 and was rejected"
 
 # 9. Stop every client, then remove the test-owned services and assert that no
 # peer host/pool routes, established SSH sessions, or test service processes remain.
 stop_client client
 stop_client client-b
 stop_test_services client
+stop_test_services client-b
 wait_for_route_state "" ""
 for service in client client-b; do
   case "$service" in
@@ -345,8 +489,16 @@ for name in httpd udp-echo; do
     exit 1
   fi
 done
+if $compose exec -T client-b kill -0 "$B_HTTPD_PID" 2>/dev/null; then
+  echo "ERROR: B test HTTP service process $B_HTTPD_PID is still running" >&2
+  exit 1
+fi
 if $compose exec -T client nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
-  echo "ERROR: test HTTP service still accepts connections" >&2
+  echo "ERROR: A test HTTP service still accepts connections" >&2
+  exit 1
+fi
+if $compose exec -T client-b nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
+  echo "ERROR: B test HTTP service still accepts connections" >&2
   exit 1
 fi
 if $compose exec -T client ss -H -u -l | grep -F "127.0.0.1:$UDP_PORT" >/dev/null; then
@@ -354,5 +506,7 @@ if $compose exec -T client ss -H -u -l | grep -F "127.0.0.1:$UDP_PORT" >/dev/nul
   exit 1
 fi
 
-echo "cleanup: clients, peer routes, SSH sessions, and test services are gone"
+# Recheck after every other cleanup assertion to catch delayed route resurrection.
+wait_for_route_state "" ""
+echo "cleanup: clients, stable empty peer routes, SSH sessions, and test services are gone"
 echo "PEER SMOKE OK"
