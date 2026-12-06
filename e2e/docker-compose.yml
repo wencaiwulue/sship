@@ -6,7 +6,7 @@ services:
       # port-2222 forward that resets connections; 2223 is clean everywhere.
       - "2223:22"
     volumes:
-      - ../bin/sship:/usr/local/bin/sship:ro
+      - ../${SSHIP_BINARY:-bin/sship}:/usr/local/bin/sship:ro
       - ./server-config.yaml:/etc/sship/server.yaml:ro
     command: >
       sh -c "/usr/sbin/sshd -D -e &

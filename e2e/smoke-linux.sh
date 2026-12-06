@@ -31,8 +31,13 @@ TARGET_CIDR=172.28.2.0/24
 # engine's architecture (amd64 in CI, arm64 on Apple Silicon).
 GOARCH=$(docker version --format '{{.Server.Arch}}')
 [ -n "$GOARCH" ] || { echo "error: docker daemon not reachable" >&2; exit 1; }
-CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -o bin/sship ./cmd/sship
+SSHIP_BINARY=${SSHIP_BINARY:-bin/sship}
+if [ "${SSHIP_USE_PREBUILT:-0}" != 1 ]; then
+  CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -o "$SSHIP_BINARY" ./cmd/sship
+fi
+export SSHIP_BINARY
 
+export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-sship-smoke}"
 compose="docker compose -f e2e/smoke-compose.yml"
 cleanup() { $compose down -v >/dev/null 2>&1 || true; }
 trap cleanup EXIT

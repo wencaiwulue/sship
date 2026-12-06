@@ -112,6 +112,14 @@ android:
 # container must match it.
 DOCKER_GOARCH := $(shell docker version --format '{{.Server.Arch}}' 2>/dev/null)
 
+.PHONY: build-e2e
+build-e2e:
+	@if [ -z "$(DOCKER_GOARCH)" ]; then \
+		echo "error: docker daemon not reachable; needed for build-e2e" >&2; \
+		exit 1; \
+	fi
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(DOCKER_GOARCH) go build -tags=e2e -o $(OUTPUT_DIR)/sship-e2e ${FOLDER}
+
 .PHONY: test-e2e
 test-e2e:
 	@if [ -z "$(DOCKER_GOARCH)" ]; then \

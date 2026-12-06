@@ -4,7 +4,6 @@
 # attached to (docker isolates different bridge networks). The only path from
 # client to httpbin is through the tunnel, so an HTTP 200 proves the TUN path
 # carried the traffic. Driven by e2e/smoke-linux.sh (`make smoke-linux`).
-name: sship-smoke
 
 services:
   sshd:
@@ -13,7 +12,7 @@ services:
       - tunnelnet
       - targetnet
     volumes:
-      - ../bin/sship:/usr/local/bin/sship:ro
+      - ../${SSHIP_BINARY:-bin/sship}:/usr/local/bin/sship:ro
       - ./server-config.yaml:/etc/sship/server.yaml:ro
     command: >
       sh -c "/usr/sbin/sshd -D -e &
@@ -36,7 +35,7 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
-      - ../bin/sship:/usr/local/bin/sship:ro
+      - ../${SSHIP_BINARY:-bin/sship}:/usr/local/bin/sship:ro
     networks:
       - tunnelnet
 
@@ -48,7 +47,7 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
-      - ../bin/sship:/usr/local/bin/sship:ro
+      - ../${SSHIP_BINARY:-bin/sship}:/usr/local/bin/sship:ro
     networks:
       - tunnelnet
 

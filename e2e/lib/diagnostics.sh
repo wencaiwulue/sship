@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+
+diagnostic_capture() {
+    local output=$1 rc
+    shift
+    {
+        printf '\n$'
+        printf ' %q' "$@"
+        printf '\n'
+    } >>"$output"
+    "$@" >>"$output" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf '[command exited %d]\n' "$rc" >>"$output"
+    fi
+    return "$rc"
+}
+
+diagnostic_compose() {
+    docker compose -p "$COMPOSE_PROJECT_NAME" "$@"
+}
+
+collect_host_processes() {
+    local directory=$1 pid attempt
+    for pid in ${E2E_TEST_PIDS:-}; do
+        case "$pid" in
+            ''|*[!0-9]*)
+                printf 'ignoring invalid test PID %q\n' "$pid" >>"$directory/processes.txt"
+                continue
+                ;;
+        esac
+        if ! kill -0 "$pid" 2>/dev/null; then
+            continue
+        fi
+        diagnostic_capture "$directory/processes.txt" ps -p "$pid" -o pid,ppid,stat,command || true
+        if ! kill -QUIT "$pid" 2>>"$directory/processes.txt"; then
+            printf 'could not SIGQUIT host test PID %d\n' "$pid" >>"$directory/processes.txt"
+            continue
+        fi
+        for attempt in $(seq 1 20); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        printf 'host test PID %d received SIGQUIT; its stack is in scenario.log\n' "$pid" >>"$directory/stacks.txt"
+        if kill -0 "$pid" 2>/dev/null; then
+            diagnostic_capture "$directory/processes.txt" kill -TERM "$pid" || true
+        fi
+    done
+}
+
+collect_container_diagnostics() {
+    local directory=$1 containers container service rc pids pid attempt log_name
+    containers=$(diagnostic_compose ps -q 2>>"$directory/processes.txt")
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        for output in processes.txt routes.txt dns.txt sockets.txt stacks.txt; do
+            printf 'container query exited %d; container state is unknown\n' "$rc" >>"$directory/$output"
+        done
+        return 0
+    fi
+    if [ -z "$containers" ]; then
+        for output in processes.txt routes.txt dns.txt sockets.txt stacks.txt; do
+            printf 'no live Compose containers; no container state to collect\n' >>"$directory/$output"
+        done
+    fi
+
+    for container in $containers; do
+        service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container" 2>>"$directory/processes.txt")
+        if [ -z "$service" ]; then
+            service=$container
+        fi
+        printf '\n== container %s (%s) ==\n' "$service" "$container" >>"$directory/processes.txt"
+        diagnostic_capture "$directory/processes.txt" docker top "$container" || true
+        diagnostic_capture "$directory/processes.txt" docker exec "$container" ps -ef || true
+        diagnostic_capture "$directory/routes.txt" docker exec "$container" ip route show || true
+        diagnostic_capture "$directory/dns.txt" docker exec "$container" cat /etc/resolv.conf || true
+        diagnostic_capture "$directory/sockets.txt" docker exec "$container" ss -lntup || true
+
+        pids=$(docker exec "$container" sh -c '
+            for file in /tmp/sship.pid /tmp/sship-client.pid /tmp/sship-server.pid /tmp/e2e-client.pid; do
+                if [ -r "$file" ]; then cat "$file"; fi
+            done' 2>>"$directory/processes.txt")
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            printf 'PID query for container %s exited %d; process state is unknown\n' "$container" "$rc" >>"$directory/processes.txt"
+            continue
+        fi
+        for pid in $pids; do
+            case "$pid" in
+                ''|*[!0-9]*)
+                    printf 'ignoring invalid container PID %q\n' "$pid" >>"$directory/processes.txt"
+                    continue
+                    ;;
+            esac
+            if ! docker exec "$container" kill -0 "$pid" 2>/dev/null; then
+                continue
+            fi
+            printf '\n== stack for %s PID %d ==\n' "$service" "$pid" >>"$directory/stacks.txt"
+            if ! docker exec "$container" kill -QUIT "$pid" 2>>"$directory/stacks.txt"; then
+                printf 'could not SIGQUIT container PID %d\n' "$pid" >>"$directory/stacks.txt"
+                continue
+            fi
+            for attempt in $(seq 1 20); do
+                docker exec "$container" kill -0 "$pid" 2>/dev/null || break
+                sleep 0.1
+            done
+            if docker exec "$container" test -f /tmp/sship.log 2>/dev/null; then
+                docker exec "$container" cat /tmp/sship.log >>"$directory/stacks.txt" 2>&1 || true
+            else
+                printf 'no /tmp/sship.log; see docker.log for process stderr\n' >>"$directory/stacks.txt"
+            fi
+            if docker exec "$container" kill -0 "$pid" 2>/dev/null; then
+                diagnostic_capture "$directory/processes.txt" docker exec "$container" kill -TERM "$pid" || true
+            fi
+        done
+
+        case "$service" in
+            client) log_name=client-a.log ;;
+            client-b) log_name=client-b.log ;;
+            sshd) log_name=server.log ;;
+            *) log_name="${service}.log" ;;
+        esac
+        if docker exec "$container" test -f /tmp/sship.log 2>/dev/null; then
+            if ! docker exec "$container" cat /tmp/sship.log >"$directory/$log_name" 2>>"$directory/processes.txt"; then
+                printf 'could not read /tmp/sship.log from %s\n' "$container" >>"$directory/processes.txt"
+            fi
+        fi
+    done
+}
+
+collect_diagnostics() {
+    local directory=$E2E_CURRENT_RESULT_DIR networks rc output
+    for output in docker.log docker-ps.txt network.txt processes.txt routes.txt dns.txt sockets.txt stacks.txt; do
+        : >>"$directory/$output"
+    done
+    diagnostic_capture "$directory/docker-ps.txt" diagnostic_compose ps || true
+    diagnostic_capture "$directory/docker.log" diagnostic_compose logs --no-color || true
+
+    networks=$(docker network ls --quiet --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" 2>>"$directory/network.txt")
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf 'network query exited %d; network state is unknown\n' "$rc" >>"$directory/network.txt"
+    elif [ -z "$networks" ]; then
+        printf 'no Compose networks found for project %s\n' "$COMPOSE_PROJECT_NAME" >>"$directory/network.txt"
+    else
+        diagnostic_capture "$directory/network.txt" docker network inspect $networks || true
+    fi
+
+    collect_host_processes "$directory"
+    collect_container_diagnostics "$directory"
+    # SIGQUIT may stop a container's PID 1; capture its final stack via Docker.
+    diagnostic_capture "$directory/docker.log" diagnostic_compose logs --no-color || true
+    return 0
+}
+
+redact_artifacts() {
+    python3 - "$1" <<'PY'
+import os
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+known = ["runner-test-secret", "testpassword"]
+known.extend(value for value in os.environ.get("E2E_TEST_SECRETS", "").splitlines() if value)
+private_key = re.compile(
+    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?-----END [^-\r\n]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+assignment = re.compile(
+    r"(?i)(\b[\w.-]*(?:password|keyfile|private_key)[\w.-]*\b[\"']?\s*[:=]\s*)(?:([\"']).*?\2|[^\s,\"'}\]]+)"
+)
+argument = re.compile(
+    r"(?i)((?:--)?[\w.-]*(?:password|keyfile|private_key)[\w.-]*\s+)(?:([\"']).*?\2|[^\s\"']+)"
+)
+
+
+def redact_value(match):
+    quote = match.group(2) or ""
+    return match.group(1) + quote + "[REDACTED]" + quote
+for path in root.rglob("*"):
+    if not path.is_file() or path.is_symlink():
+        continue
+    data = path.read_bytes()
+    if b"\0" in data:
+        continue
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        continue
+    text = private_key.sub("[REDACTED PRIVATE KEY]", text)
+    text = assignment.sub(redact_value, text)
+    text = argument.sub(redact_value, text)
+    for secret in sorted(set(known), key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    path.write_text(text)
+PY
+}
