@@ -93,8 +93,11 @@ func (s *PeerSession) run(ctx context.Context, actor *lifecycle.Actor) (err erro
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-s.acceptEnd:
-			return nil
+		case acceptErr := <-s.acceptEnd:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return acceptErr
 		case stream := <-s.accepted:
 			if !actor.Go("peer-stream", func(ctx context.Context) { s.handleStream(ctx, stream) }) {
 				_ = stream.Close()
@@ -144,15 +147,17 @@ func (s *PeerSession) run(ctx context.Context, actor *lifecycle.Actor) (err erro
 }
 
 func (s *PeerSession) accept(ctx context.Context) {
+	var acceptErr error
 	defer func() {
 		select {
-		case s.acceptEnd <- nil:
+		case s.acceptEnd <- acceptErr:
 		default:
 		}
 	}()
 	for {
 		stream, err := s.session.AcceptStreamWithContext(ctx)
 		if err != nil {
+			acceptErr = err
 			return
 		}
 		select {

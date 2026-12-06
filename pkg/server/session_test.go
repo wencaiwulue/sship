@@ -367,6 +367,26 @@ func TestPeerSessionContextCancellationClosesAndUnregisters(t *testing.T) {
 	}
 }
 
+func TestPeerSessionAcceptErrorIsReturnedAfterCleanup(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	t.Cleanup(func() { _ = registry.Close() })
+	fixture := newPeerSessionFixture(t, context.Background(), registry, "session-1")
+	registerTestClient(t, fixture.client, "client-1", "198.18.0.2")
+
+	acceptErr := errors.New("accept sentinel")
+	fixture.peer.acceptEnd <- acceptErr
+	waitPeerSessionDone(t, fixture.peer)
+	if err := fixture.peer.Wait(); !errors.Is(err, acceptErr) {
+		t.Fatalf("Wait error = %v, want accept sentinel", err)
+	}
+	if _, ok := registry.Lookup("198.18.0.2"); ok {
+		t.Fatal("accept failure left the peer registered")
+	}
+	if !fixture.peer.session.IsClosed() {
+		t.Fatal("accept failure left the yamux session open")
+	}
+}
+
 func TestPeerRelayTCPRewritesTargetAndPreservesPayload(t *testing.T) {
 	_, port := startTCPEcho(t, "127.0.0.1:0")
 	targetClient, targetServer := newTestYamuxPair(t)
