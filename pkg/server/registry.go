@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"runtime/debug"
+	"sort"
 	"sync"
 	"time"
 
@@ -43,15 +44,18 @@ type peerRegistration struct {
 type registryEntry struct {
 	record  peerRecord
 	control net.Conn
+	writer  *snapshotWriter
 }
 
 type registryCommandKind uint8
 
 const (
 	registryRegister registryCommandKind = iota
+	registrySubscribe
 	registryUnregister
 	registryWatcherUnregister
 	registryLookup
+	registryCurrentSnapshot
 )
 
 type registryCommand struct {
@@ -66,6 +70,7 @@ type registryCommand struct {
 type registryReply struct {
 	response RegisterResponse
 	record   peerRecord
+	snapshot PeerSnapshot
 	ok       bool
 	err      error
 }
@@ -80,6 +85,7 @@ type registryState struct {
 	// them for the synchronous Close result instead of discarding them.
 	backgroundErr error
 	fatalErr      error
+	revision      uint64
 }
 
 // PeerRegistry serializes registration state in its event loop. Register takes
@@ -138,6 +144,33 @@ func (r *PeerRegistry) Register(registration peerRegistration) (RegisterResponse
 		reply.err = errors.Join(reply.err, closeRegistryControl(registration.control))
 	}
 	return reply.response, reply.err
+}
+
+// Subscribe takes ownership of control on every outcome, publishes no address,
+// and queues the current snapshot before returning.
+func (r *PeerRegistry) Subscribe(sessionID, clientID, displayName string, control net.Conn) error {
+	registration := peerRegistration{
+		version: peer.ControlProtocolVersion, sessionID: sessionID, clientID: clientID,
+		displayName: displayName, control: control,
+	}
+	command := registryCommand{
+		kind: registrySubscribe, registration: registration, reply: make(chan registryReply, 1),
+	}
+	reply, transferred := r.execute(command)
+	if !transferred && control != nil {
+		reply.err = errors.Join(reply.err, closeRegistryControl(control))
+	}
+	return reply.err
+}
+
+// CurrentSnapshot returns a sorted copy of the currently shared peer set.
+func (r *PeerRegistry) CurrentSnapshot() PeerSnapshot {
+	command := registryCommand{kind: registryCurrentSnapshot, reply: make(chan registryReply, 1)}
+	reply, _ := r.execute(command)
+	if reply.err != nil {
+		return Snapshot(nil, 0)
+	}
+	return reply.snapshot
 }
 
 // Unregister revokes the current record for sessionID. Unknown IDs are no-ops.
@@ -305,6 +338,12 @@ func (r *PeerRegistry) serve() (err error) {
 				if state.fatalErr != nil {
 					return registerErr
 				}
+			case registrySubscribe:
+				subscribeErr := r.subscribe(state, command.registration, watcherFatal)
+				command.reply <- registryReply{err: subscribeErr}
+				if state.fatalErr != nil {
+					return subscribeErr
+				}
 			case registryUnregister:
 				entry := state.bySession[command.sessionID]
 				command.reply <- registryReply{err: r.unregister(state, entry)}
@@ -317,6 +356,8 @@ func (r *PeerRegistry) serve() (err error) {
 					record = entry.record
 				}
 				command.reply <- registryReply{record: record, ok: ok}
+			case registryCurrentSnapshot:
+				command.reply <- registryReply{snapshot: currentRegistrySnapshot(state)}
 			}
 		}
 	}
@@ -354,7 +395,9 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 		if watcherAdmitted && !watcherStarted {
 			state.watchers.Done()
 		}
-		if registration.control != nil {
+		if entry != nil && entry.writer != nil {
+			err = errors.Join(err, entry.writer.Close())
+		} else if registration.control != nil {
 			err = errors.Join(err, closeRegistryControl(registration.control))
 		}
 		if recovered != nil {
@@ -424,8 +467,107 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 	if !watcherStarted {
 		return RegisterResponse{}, errors.New("registry control watcher startup failed")
 	}
+	entry.writer = newSnapshotWriter(r.ctx, registration.control)
+	state.revision++
+	snapshot := currentRegistrySnapshot(state)
+	entry.writer.Offer(snapshot)
+	broadcastRegistrySnapshot(state, snapshot, entry)
 	registrationDone = true
 	return response, nil
+}
+
+func (r *PeerRegistry) subscribe(state *registryState, registration peerRegistration, watcherFatal chan<- error) (err error) {
+	var (
+		entry            *registryEntry
+		watcherAdmitted  bool
+		watcherStarted   bool
+		registrationDone bool
+	)
+	defer func() {
+		recovered := recover()
+		if registrationDone && recovered == nil {
+			return
+		}
+		if entry != nil {
+			if state.bySession[registration.sessionID] == entry {
+				delete(state.bySession, registration.sessionID)
+			}
+			if state.byClient[registration.clientID] == entry {
+				delete(state.byClient, registration.clientID)
+			}
+		}
+		if watcherAdmitted && !watcherStarted {
+			state.watchers.Done()
+		}
+		if entry != nil && entry.writer != nil {
+			err = errors.Join(err, entry.writer.Close())
+		} else if registration.control != nil {
+			err = errors.Join(err, closeRegistryControl(registration.control))
+		}
+		if recovered != nil {
+			state.fatalErr = newRegistryPanic("peer-registry-subscribe", recovered)
+			err = errors.Join(err, state.fatalErr)
+		}
+	}()
+
+	request := peer.RegisterRequest{
+		Version: peer.ControlProtocolVersion, ClientID: registration.clientID,
+		DisplayName: registration.displayName,
+	}
+	if validateErr := request.Validate(); validateErr != nil {
+		return fmt.Errorf("invalid_request: %w", validateErr)
+	}
+	if registration.sessionID == "" {
+		return errors.New("invalid_request: session_id must not be empty")
+	}
+	if registration.control == nil {
+		return errors.New("invalid_request: subscription control stream is nil")
+	}
+	if _, exists := state.byClient[registration.clientID]; exists {
+		return fmt.Errorf("%w: client_id %q is already registered", errDuplicateClient, registration.clientID)
+	}
+	if _, exists := state.bySession[registration.sessionID]; exists {
+		return fmt.Errorf("invalid_request: session_id %q is already registered", registration.sessionID)
+	}
+
+	entry = &registryEntry{
+		record: peerRecord{
+			sessionID: registration.sessionID, clientID: registration.clientID,
+			displayName: registration.displayName,
+		},
+		control: registration.control,
+	}
+	state.bySession[registration.sessionID] = entry
+	state.byClient[registration.clientID] = entry
+	state.watchers.Add(1)
+	watcherAdmitted = true
+	watcherStarted = r.startWatcher(func() {
+		r.watchControl(entry, &state.watchers, watcherFatal)
+	})
+	if !watcherStarted {
+		return errors.New("registry control watcher startup failed")
+	}
+	entry.writer = newSnapshotWriter(r.ctx, registration.control)
+	entry.writer.Offer(currentRegistrySnapshot(state))
+	registrationDone = true
+	return nil
+}
+
+func currentRegistrySnapshot(state *registryState) PeerSnapshot {
+	addresses := make([]string, 0, len(state.byAddress))
+	for address := range state.byAddress {
+		addresses = append(addresses, address)
+	}
+	sort.Strings(addresses)
+	return Snapshot(addresses, state.revision)
+}
+
+func broadcastRegistrySnapshot(state *registryState, snapshot PeerSnapshot, exclude *registryEntry) {
+	for _, entry := range state.bySession {
+		if entry != exclude && entry.writer != nil {
+			entry.writer.Offer(snapshot)
+		}
+	}
 }
 
 func (r *PeerRegistry) watchControl(entry *registryEntry, watchers *sync.WaitGroup, fatal chan<- error) {
@@ -454,9 +596,20 @@ func (r *PeerRegistry) unregister(state *registryState, entry *registryEntry) er
 	}
 	delete(state.bySession, entry.record.sessionID)
 	delete(state.byClient, entry.record.clientID)
-	delete(state.byAddress, entry.record.address)
-	closeErr := closeRegistryControl(entry.control)
-	r.pool.Release(entry.record.address)
+	if entry.record.address != "" {
+		delete(state.byAddress, entry.record.address)
+		state.revision++
+		broadcastRegistrySnapshot(state, currentRegistrySnapshot(state), entry)
+	}
+	var closeErr error
+	if entry.writer != nil {
+		closeErr = entry.writer.Close()
+	} else {
+		closeErr = closeRegistryControl(entry.control)
+	}
+	if entry.record.address != "" {
+		r.pool.Release(entry.record.address)
+	}
 	r.queueRevocation(entry.record.sessionID)
 	return closeErr
 }

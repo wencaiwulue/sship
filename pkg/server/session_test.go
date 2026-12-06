@@ -88,6 +88,16 @@ func sendTestRegistration(t *testing.T, session *yamux.Session, clientID, prefer
 
 func sendTestRegistrationVersion(t *testing.T, session *yamux.Session, clientID, preferred string, version int) (net.Conn, RegisterResponse) {
 	t.Helper()
+	return sendTestRegistrationVersionShare(t, session, clientID, preferred, version, true)
+}
+
+func sendTestRegistrationShare(t *testing.T, session *yamux.Session, clientID, preferred string, share bool) (net.Conn, RegisterResponse) {
+	t.Helper()
+	return sendTestRegistrationVersionShare(t, session, clientID, preferred, peer.ControlProtocolVersion, share)
+}
+
+func sendTestRegistrationVersionShare(t *testing.T, session *yamux.Session, clientID, preferred string, version int, share bool) (net.Conn, RegisterResponse) {
+	t.Helper()
 	control, err := session.Open()
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +110,7 @@ func sendTestRegistrationVersion(t *testing.T, session *yamux.Session, clientID,
 		ClientID:         clientID,
 		DisplayName:      clientID + " display",
 		PreferredAddress: preferred,
-		Share:            true,
+		Share:            share,
 	}
 	if err := peer.WriteControlMessage(control, request); err != nil {
 		t.Fatal(err)
@@ -293,6 +303,113 @@ func TestPeerSessionRegistersControlAndRejectsSecondControl(t *testing.T) {
 	}
 	if err := fixture.peer.Close(); err != nil {
 		t.Fatalf("second Close = %v", err)
+	}
+}
+
+func TestPeerSessionShareFalseSubscribesWithoutAddressOrReverseHost(t *testing.T) {
+	pool := newTestPool(t)
+	registry := newPeerRegistry(context.Background(), pool)
+	t.Cleanup(func() { _ = registry.Close() })
+	shared := newPeerSessionFixture(t, context.Background(), registry, "session-1")
+	sharedControl, _ := registerTestClient(t, shared.client, "client-1", "198.18.0.20")
+	if snapshot := readCompleteSnapshot(t, sharedControl); snapshot.Revision != 1 || strings.Join(snapshot.Addresses, ",") != "198.18.0.20" {
+		t.Fatalf("shared initial snapshot = %#v", snapshot)
+	}
+
+	fixture := newPeerSessionFixture(t, context.Background(), registry, "session-2")
+	control, response := sendTestRegistrationShare(t, fixture.client, "client-2", "", false)
+	defer control.Close()
+	if response.Error != nil || response.VirtualAddress != "" || response.PeerAddressPool != "198.18.0.0/16" {
+		t.Fatalf("share=false response = %#v", response)
+	}
+	if snapshot := readCompleteSnapshot(t, control); snapshot.Revision != 1 || strings.Join(snapshot.Addresses, ",") != "198.18.0.20" {
+		t.Fatalf("share=false initial snapshot = %#v", snapshot)
+	}
+	address, err := pool.Allocate("198.18.0.2")
+	if err != nil || address != "198.18.0.2" {
+		t.Fatalf("share=false retained address lease: %q, %v", address, err)
+	}
+	pool.Release(address)
+	if _, ok := registry.Lookup("198.18.0.2"); ok {
+		t.Fatal("share=false client acquired a ReverseHost address record")
+	}
+
+	secondControl, secondResponse := sendTestRegistrationShare(t, fixture.client, "other-client", "", false)
+	defer secondControl.Close()
+	if secondResponse.Error == nil || secondResponse.Error.Code != "invalid_request" {
+		t.Fatalf("second share=false control response = %#v", secondResponse)
+	}
+
+	third := newPeerSessionFixture(t, context.Background(), registry, "session-3")
+	_, thirdResponse := registerTestClient(t, third.client, "client-3", "198.18.0.3")
+	if thirdResponse.Error != nil {
+		t.Fatalf("third registration = %+v", thirdResponse.Error)
+	}
+	if snapshot := readCompleteSnapshot(t, control); snapshot.Revision != 2 || strings.Join(snapshot.Addresses, ",") != "198.18.0.20,198.18.0.3" {
+		t.Fatalf("share=false update = %#v", snapshot)
+	}
+}
+
+func TestPeerSessionShareDuplicateClientAcrossModes(t *testing.T) {
+	for _, existingShared := range []bool{false, true} {
+		for _, duplicateShared := range []bool{false, true} {
+			name := "existing_subscription"
+			if existingShared {
+				name = "existing_shared"
+			}
+			if duplicateShared {
+				name += "_duplicate_shared"
+			} else {
+				name += "_duplicate_subscription"
+			}
+			t.Run(name, func(t *testing.T) {
+				registry := newPeerRegistry(context.Background(), newTestPool(t))
+				t.Cleanup(func() { _ = registry.Close() })
+				first := newPeerSessionFixture(t, context.Background(), registry, "session-1")
+				firstControl, firstResponse := sendTestRegistrationShare(t, first.client, "client-1", "", existingShared)
+				defer firstControl.Close()
+				if firstResponse.Error != nil {
+					t.Fatalf("first registration = %+v", firstResponse.Error)
+				}
+				initial := readCompleteSnapshot(t, firstControl)
+
+				second := newPeerSessionFixture(t, context.Background(), registry, "session-2")
+				duplicateControl, duplicateResponse := sendTestRegistrationShare(t, second.client, "client-1", "", duplicateShared)
+				defer duplicateControl.Close()
+				if duplicateResponse.Error == nil || duplicateResponse.Error.Code != "duplicate_client" {
+					t.Fatalf("duplicate response = %#v, want duplicate_client", duplicateResponse)
+				}
+				assertCurrentSnapshot(t, registry, initial.Revision, initial.Addresses...)
+			})
+		}
+	}
+}
+
+func TestPeerSessionShareFalseValidationLeavesNoPartialState(t *testing.T) {
+	pool := newTestPool(t)
+	registry := newPeerRegistry(context.Background(), pool)
+	t.Cleanup(func() { _ = registry.Close() })
+	invalid := newPeerSessionFixture(t, context.Background(), registry, "session-1")
+	control, response := sendTestRegistrationShare(t, invalid.client, "client-1", "198.18.0.2", false)
+	defer control.Close()
+	if response.Error == nil || response.Error.Code != "invalid_request" {
+		t.Fatalf("invalid share=false response = %#v", response)
+	}
+	assertCurrentSnapshot(t, registry, 0)
+	address, err := pool.Allocate("198.18.0.2")
+	if err != nil || address != "198.18.0.2" {
+		t.Fatalf("invalid share=false retained address lease: %q, %v", address, err)
+	}
+	pool.Release(address)
+
+	valid := newPeerSessionFixture(t, context.Background(), registry, "session-2")
+	validControl, validResponse := sendTestRegistrationShare(t, valid.client, "client-1", "", false)
+	defer validControl.Close()
+	if validResponse.Error != nil {
+		t.Fatalf("same client after rejected request = %+v", validResponse.Error)
+	}
+	if snapshot := readCompleteSnapshot(t, validControl); snapshot.Revision != 0 || len(snapshot.Addresses) != 0 {
+		t.Fatalf("valid subscription snapshot = %#v", snapshot)
 	}
 }
 

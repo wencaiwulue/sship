@@ -219,12 +219,38 @@ type registrationControl struct {
 	mu             sync.Mutex
 	registering    bool
 	closeRequested bool
+	ready          chan struct{}
+	abort          chan struct{}
+	abortOnce      sync.Once
+}
+
+// Write holds snapshot frames until the registration response has been written
+// directly to the underlying stream. Close aborts a pending snapshot without
+// closing the response stream before registrationDone.
+func (c *registrationControl) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	registering := c.registering
+	c.mu.Unlock()
+	if registering {
+		select {
+		case <-c.ready:
+		case <-c.abort:
+			return 0, net.ErrClosed
+		}
+	}
+	select {
+	case <-c.abort:
+		return 0, net.ErrClosed
+	default:
+	}
+	return c.Conn.Write(p)
 }
 
 func (c *registrationControl) Close() error {
 	c.mu.Lock()
 	if c.registering {
 		c.closeRequested = true
+		c.abortOnce.Do(func() { close(c.abort) })
 		c.mu.Unlock()
 		return nil
 	}
@@ -235,6 +261,7 @@ func (c *registrationControl) Close() error {
 func (c *registrationControl) registrationDone() error {
 	c.mu.Lock()
 	c.registering = false
+	close(c.ready)
 	closeRequested := c.closeRequested
 	c.mu.Unlock()
 	if closeRequested {
@@ -252,11 +279,21 @@ func (s *PeerSession) register(stream net.Conn) {
 	}
 	_ = stream.SetReadDeadline(time.Time{})
 
-	control := &registrationControl{Conn: stream, registering: true}
-	response, registerErr := s.registry.Register(peerRegistration{
+	control := &registrationControl{
+		Conn: stream, registering: true, ready: make(chan struct{}), abort: make(chan struct{}),
+	}
+	registration := peerRegistration{
 		version: request.Version, sessionID: s.id, clientID: request.ClientID, displayName: request.DisplayName,
 		preferredAddress: request.PreferredAddress, share: request.Share, session: s.session, control: control,
-	})
+	}
+	var response RegisterResponse
+	var registerErr error
+	if !request.Share && request.Validate() == nil {
+		registerErr = s.registry.Subscribe(s.id, request.ClientID, request.DisplayName, control)
+		response = RegisterResponse{Version: peer.ControlProtocolVersion, PeerAddressPool: s.registry.pool.CIDR()}
+	} else {
+		response, registerErr = s.registry.Register(registration)
+	}
 	if registerErr != nil {
 		response = registrationError(registerErr)
 	}

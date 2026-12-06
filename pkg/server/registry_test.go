@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"github.com/wencaiwulue/sship/pkg/peer"
 )
 
 func newTestPool(t *testing.T) *addressPool {
@@ -28,6 +30,364 @@ func testRegistration(sessionID, clientID, preferred string, control net.Conn) p
 		version: 1, sessionID: sessionID, clientID: clientID, displayName: clientID,
 		preferredAddress: preferred, share: true, control: control,
 	}
+}
+
+type registryTestControl struct {
+	net.Conn
+	peer net.Conn
+}
+
+func newRegistryTestControl(t *testing.T) *registryTestControl {
+	t.Helper()
+	serverSide, clientSide := net.Pipe()
+	t.Cleanup(func() { _ = serverSide.Close(); _ = clientSide.Close() })
+	return &registryTestControl{Conn: serverSide, peer: clientSide}
+}
+
+func testSharedRegistration(t *testing.T, sessionID, clientID string) peerRegistration {
+	t.Helper()
+	control := newRegistryTestControl(t)
+	return peerRegistration{
+		sessionID: sessionID, clientID: clientID, displayName: clientID,
+		control: control, version: peer.ControlProtocolVersion, share: true,
+	}
+}
+
+func readOneCompleteSnapshot(t *testing.T, control *registryTestControl) peer.PeerSnapshot {
+	t.Helper()
+	return readCompleteSnapshot(t, control.peer)
+}
+
+func readCompleteSnapshot(t *testing.T, control net.Conn) peer.PeerSnapshot {
+	t.Helper()
+	if err := control.SetReadDeadline(time.Now().Add(sessionTestTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	defer control.SetReadDeadline(time.Time{})
+	var result peer.PeerSnapshot
+	for {
+		var chunk peer.PeerSnapshot
+		if err := peer.ReadControlMessage(control, &chunk); err != nil {
+			t.Fatal(err)
+		}
+		result.Addresses = append(result.Addresses, chunk.Addresses...)
+		result.Revision = chunk.Revision
+		result.Version = chunk.Version
+		if chunk.Complete {
+			result.Complete = true
+			return result
+		}
+	}
+}
+
+func assertCurrentSnapshot(t *testing.T, registry *PeerRegistry, revision uint64, addresses ...string) {
+	t.Helper()
+	snapshot := registry.CurrentSnapshot()
+	if snapshot.Version != peer.ControlProtocolVersion || !snapshot.Complete || snapshot.Revision != revision || strings.Join(snapshot.Addresses, ",") != strings.Join(addresses, ",") {
+		t.Fatalf("CurrentSnapshot = %#v, want revision %d addresses %v", snapshot, revision, addresses)
+	}
+}
+
+func TestRegistrySubscribeStartsWithEmptySnapshot(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	t.Cleanup(func() { _ = registry.Close() })
+	control := newRegistryTestControl(t)
+	if err := registry.Subscribe("session-1", "client-1", "first", control); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := readOneCompleteSnapshot(t, control)
+	if snapshot.Version != peer.ControlProtocolVersion || snapshot.Revision != 0 || !snapshot.Complete || len(snapshot.Addresses) != 0 {
+		t.Fatalf("initial snapshot = %#v", snapshot)
+	}
+	assertCurrentSnapshot(t, registry, 0)
+	if err := registry.Unregister("session-1"); err != nil {
+		t.Fatal(err)
+	}
+	assertPeerClosed(t, control.peer)
+	assertCurrentSnapshot(t, registry, 0)
+
+	replacement := newRegistryTestControl(t)
+	if err := registry.Subscribe("session-1", "client-1", "replacement", replacement); err != nil {
+		t.Fatalf("subscription after unregister: %v", err)
+	}
+	if snapshot := readOneCompleteSnapshot(t, replacement); snapshot.Revision != 0 || len(snapshot.Addresses) != 0 {
+		t.Fatalf("replacement initial snapshot = %#v", snapshot)
+	}
+}
+
+func TestRegistryBroadcastsFullSnapshotOnPeerChanges(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	t.Cleanup(func() { _ = registry.Close() })
+	first := newRegistryTestControl(t)
+	second := newRegistryTestControl(t)
+	if err := registry.Subscribe("session-1", "client-1", "first", first); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot := readOneCompleteSnapshot(t, first); len(snapshot.Addresses) != 0 {
+		t.Fatalf("first initial snapshot = %#v", snapshot)
+	}
+	if err := registry.Subscribe("session-2", "client-2", "second", second); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot := readOneCompleteSnapshot(t, second); len(snapshot.Addresses) != 0 {
+		t.Fatalf("second initial snapshot = %#v", snapshot)
+	}
+
+	registration := testSharedRegistration(t, "session-3", "client-3")
+	response, err := registry.Register(registration)
+	if err != nil || response.VirtualAddress == "" {
+		t.Fatalf("Register = %#v, %v", response, err)
+	}
+	for _, control := range []*registryTestControl{first, second, registration.control.(*registryTestControl)} {
+		snapshot := readOneCompleteSnapshot(t, control)
+		if snapshot.Revision != 1 || len(snapshot.Addresses) != 1 || snapshot.Addresses[0] != response.VirtualAddress {
+			t.Fatalf("snapshot = %#v", snapshot)
+		}
+	}
+
+	if err := registry.Unregister("session-3"); err != nil {
+		t.Fatal(err)
+	}
+	for _, control := range []*registryTestControl{first, second} {
+		snapshot := readOneCompleteSnapshot(t, control)
+		if snapshot.Revision != 2 || !snapshot.Complete || len(snapshot.Addresses) != 0 {
+			t.Fatalf("unregister snapshot = %#v", snapshot)
+		}
+	}
+	if revoked := nextRegistryRevocation(t, registry); revoked != "session-3" {
+		t.Fatalf("revoked session = %q", revoked)
+	}
+	assertCurrentSnapshot(t, registry, 2)
+}
+
+func TestRegistryNewSubscriberReceivesCurrentSortedSnapshot(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	t.Cleanup(func() { _ = registry.Close() })
+	first := testSharedRegistration(t, "session-1", "client-1")
+	first.preferredAddress = "198.18.0.20"
+	second := testSharedRegistration(t, "session-2", "client-2")
+	second.preferredAddress = "198.18.0.3"
+	for _, registration := range []peerRegistration{first, second} {
+		if _, err := registry.Register(registration); err != nil {
+			t.Fatal(err)
+		}
+		if snapshot := readOneCompleteSnapshot(t, registration.control.(*registryTestControl)); !snapshot.Complete {
+			t.Fatalf("shared initial snapshot = %#v", snapshot)
+		}
+	}
+	// Drain the first subscriber's update for the second registration.
+	if snapshot := readOneCompleteSnapshot(t, first.control.(*registryTestControl)); snapshot.Revision != 2 {
+		t.Fatalf("first update = %#v", snapshot)
+	}
+
+	subscriber := newRegistryTestControl(t)
+	if err := registry.Subscribe("session-3", "client-3", "third", subscriber); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := readOneCompleteSnapshot(t, subscriber)
+	if snapshot.Revision != 2 || strings.Join(snapshot.Addresses, ",") != "198.18.0.20,198.18.0.3" {
+		t.Fatalf("catch-up snapshot = %#v", snapshot)
+	}
+	assertCurrentSnapshot(t, registry, 2, "198.18.0.20", "198.18.0.3")
+	if err := registry.Unregister("session-3"); err != nil {
+		t.Fatal(err)
+	}
+	assertCurrentSnapshot(t, registry, 2, "198.18.0.20", "198.18.0.3")
+}
+
+func TestRegistryRejectsDuplicateClientIDForSharedAndSubscriptionOnly(t *testing.T) {
+	for _, existingShared := range []bool{false, true} {
+		for _, duplicateShared := range []bool{false, true} {
+			name := "existing_subscription"
+			if existingShared {
+				name = "existing_shared"
+			}
+			if duplicateShared {
+				name += "_duplicate_shared"
+			} else {
+				name += "_duplicate_subscription"
+			}
+			t.Run(name, func(t *testing.T) {
+				registry := newPeerRegistry(context.Background(), newTestPool(t))
+				t.Cleanup(func() { _ = registry.Close() })
+				original := newRegistryTestControl(t)
+				if existingShared {
+					registration := testSharedRegistration(t, "session-1", "client-1")
+					original = registration.control.(*registryTestControl)
+					if _, err := registry.Register(registration); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := registry.Subscribe("session-1", "client-1", "first", original); err != nil {
+					t.Fatal(err)
+				}
+				initial := readOneCompleteSnapshot(t, original)
+
+				duplicate := newRegistryTestControl(t)
+				var err error
+				if duplicateShared {
+					registration := testSharedRegistration(t, "session-2", "client-1")
+					registration.control = duplicate
+					_, err = registry.Register(registration)
+				} else {
+					err = registry.Subscribe("session-2", "client-1", "duplicate", duplicate)
+				}
+				if !errors.Is(err, errDuplicateClient) {
+					t.Fatalf("duplicate error = %v, want duplicate_client", err)
+				}
+				assertPeerClosed(t, duplicate.peer)
+				assertCurrentSnapshot(t, registry, initial.Revision, initial.Addresses...)
+			})
+		}
+	}
+}
+
+func TestRegistrySharedRegisterAndSubscribeAreAtomic(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	t.Cleanup(func() { _ = registry.Close() })
+	existing := newRegistryTestControl(t)
+	if err := registry.Subscribe("session-1", "client-1", "existing", existing); err != nil {
+		t.Fatal(err)
+	}
+	_ = readOneCompleteSnapshot(t, existing)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	startWatcher := registry.startWatcher
+	var once sync.Once
+	registry.startWatcher = func(run func()) bool {
+		once.Do(func() {
+			close(started)
+			<-release
+		})
+		return startWatcher(run)
+	}
+	shared := testSharedRegistration(t, "session-2", "client-2")
+	registered := make(chan error, 1)
+	go func() {
+		_, err := registry.Register(shared)
+		registered <- err
+	}()
+	<-started
+
+	joining := newRegistryTestControl(t)
+	subscribed := make(chan error, 1)
+	go func() { subscribed <- registry.Subscribe("session-3", "client-3", "joining", joining) }()
+	select {
+	case err := <-subscribed:
+		t.Fatalf("Subscribe completed during partial registration: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	if err := <-registered; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-subscribed; err != nil {
+		t.Fatal(err)
+	}
+	for _, control := range []*registryTestControl{existing, joining, shared.control.(*registryTestControl)} {
+		snapshot := readOneCompleteSnapshot(t, control)
+		if snapshot.Revision != 1 || len(snapshot.Addresses) != 1 || snapshot.Addresses[0] != "198.18.0.2" {
+			t.Fatalf("atomic snapshot = %#v", snapshot)
+		}
+	}
+}
+
+func TestRegistrySlowSubscriberDoesNotBlockCommandsAndCloseJoinsWriter(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	slow := newRegistryBlockingWriteControl(t)
+	if err := registry.Subscribe("session-1", "client-1", "slow", slow); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-slow.writeStarted:
+	case <-time.After(sessionTestTimeout):
+		t.Fatal("slow subscriber did not enter its initial write")
+	}
+
+	registered := make(chan error, 1)
+	shared := testSharedRegistration(t, "session-2", "client-2")
+	go func() {
+		_, err := registry.Register(shared)
+		registered <- err
+	}()
+	select {
+	case err := <-registered:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(sessionTestTimeout):
+		t.Fatal("slow subscriber blocked Register")
+	}
+	assertCurrentSnapshot(t, registry, 1, "198.18.0.2")
+
+	closed := make(chan error, 1)
+	go func() { closed <- registry.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(sessionTestTimeout):
+		t.Fatal("Close did not interrupt and join the slow writer")
+	}
+	select {
+	case <-slow.writeExited:
+	default:
+		t.Fatal("Close returned before the slow writer exited Write")
+	}
+	if err := registry.Subscribe("session-3", "client-3", "late", newRegistryTestControl(t)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Subscribe after Close = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestRegistryCloseJoinsSubscriptionWriterErrors(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	firstErr := errors.New("first subscriber close")
+	secondErr := errors.New("second subscriber close")
+	for _, test := range []struct {
+		sessionID string
+		clientID  string
+		err       error
+	}{{"session-1", "client-1", firstErr}, {"session-2", "client-2", secondErr}} {
+		control := newRegistryTestControl(t)
+		wrapped := &closeErrorConn{Conn: control.Conn, err: test.err}
+		if err := registry.Subscribe(test.sessionID, test.clientID, test.clientID, wrapped); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := registry.Close(); !errors.Is(err, firstErr) || !errors.Is(err, secondErr) {
+		t.Fatalf("Close error = %v, want both subscriber close errors", err)
+	}
+}
+
+type registryBlockingWriteControl struct {
+	*registryTestControl
+	startOnce    sync.Once
+	closeOnce    sync.Once
+	writeOnce    sync.Once
+	closed       chan struct{}
+	writeStarted chan struct{}
+	writeExited  chan struct{}
+}
+
+func newRegistryBlockingWriteControl(t *testing.T) *registryBlockingWriteControl {
+	t.Helper()
+	return &registryBlockingWriteControl{
+		registryTestControl: newRegistryTestControl(t), closed: make(chan struct{}),
+		writeStarted: make(chan struct{}), writeExited: make(chan struct{}),
+	}
+}
+
+func (c *registryBlockingWriteControl) Write([]byte) (int, error) {
+	c.startOnce.Do(func() { close(c.writeStarted) })
+	defer c.writeOnce.Do(func() { close(c.writeExited) })
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *registryBlockingWriteControl) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 func TestRegistryRegisterAndLookup(t *testing.T) {
