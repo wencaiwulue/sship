@@ -35,6 +35,7 @@ type peerRegistration struct {
 	clientID         string
 	displayName      string
 	preferredAddress string
+	share            bool
 	session          *yamux.Session
 	control          net.Conn
 }
@@ -367,6 +368,7 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 		ClientID:         registration.clientID,
 		DisplayName:      registration.displayName,
 		PreferredAddress: registration.preferredAddress,
+		Share:            registration.share,
 	}
 	if validateErr := request.Validate(); validateErr != nil {
 		return RegisterResponse{}, fmt.Errorf("invalid_request: %w", validateErr)

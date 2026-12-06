@@ -155,7 +155,7 @@ func TestPeerClientRegistrationSuccess(t *testing.T) {
 		t.Fatalf("status = %+v, want successful assignment", status)
 	}
 	request := <-fixture.requests
-	if request.Version != ControlProtocolVersion || request.ClientID != "client-1" || request.DisplayName != "laptop" || request.PreferredAddress != "198.18.0.23" {
+	if request.Version != ControlProtocolVersion || request.ClientID != "client-1" || request.DisplayName != "laptop" || request.PreferredAddress != "198.18.0.23" || !request.Share {
 		t.Fatalf("registration request = %+v", request)
 	}
 	assertOnePeerStatus(t, fixture)

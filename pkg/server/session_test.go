@@ -100,6 +100,7 @@ func sendTestRegistrationVersion(t *testing.T, session *yamux.Session, clientID,
 		ClientID:         clientID,
 		DisplayName:      clientID + " display",
 		PreferredAddress: preferred,
+		Share:            true,
 	}
 	if err := peer.WriteControlMessage(control, request); err != nil {
 		t.Fatal(err)
