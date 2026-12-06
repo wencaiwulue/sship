@@ -11,7 +11,8 @@ cleanup_fixtures() {
         "${fixture_prefix}invalid.sh" "${fixture_prefix}binary.sh" \
         "${fixture_prefix}missing_pid.sh" "${fixture_prefix}writer.sh" \
         "${fixture_prefix}redaction.sh" "${fixture_prefix}prep.sh" \
-        "${fixture_prefix}docker.sh"
+        "${fixture_prefix}docker.sh" "${fixture_prefix}recovery.sh" \
+        "${fixture_prefix}pid_zero.sh"
     if [ -f "$root/host/host.pid" ]; then
         kill -KILL "$(cat "$root/host/host.pid")" 2>/dev/null || true
     fi
@@ -148,11 +149,55 @@ docker() {
 }
 EOF
 
+cat >"${fixture_prefix}recovery.sh" <<'EOF'
+SCENARIOS=("recovery_failure")
+scenario_recovery_failure() { printf 'password=runner-test-secret\n'; }
+cleanup_runner_recovery() { printf 'cleaned\n' >>"$E2E_CURRENT_RESULT_DIR/cleanup.txt"; }
+redact_artifacts() {
+    E2E_FORCE_RECOVERY_FAILURE=1
+    return 74
+}
+rm() {
+    if [ "${E2E_FORCE_RECOVERY_FAILURE:-0}" = 1 ]; then
+        case " $* " in
+            *"$E2E_ARTIFACTS_ROOT"*)
+                printf 'rm %s\n' "$*" >>"$E2E_FIXTURE_ROOT/failed-deletion.txt"
+                return 95
+                ;;
+        esac
+    fi
+    command rm "$@"
+}
+mv() {
+    if [ "${E2E_FORCE_RECOVERY_FAILURE:-0}" = 1 ]; then
+        printf 'mv %s\n' "$*" >>"$E2E_FIXTURE_ROOT/failed-quarantine.txt"
+        return 96
+    fi
+    command mv "$@"
+}
+EOF
+
+cat >"${fixture_prefix}pid_zero.sh" <<'EOF'
+SCENARIOS=("pid_zero")
+scenario_pid_zero() {
+    register_test_pid 0
+    printf '%d\n' "$?" >"$E2E_FIXTURE_ROOT/registration.rc"
+    # Bypass registration to cover the parent-readable file collection path.
+    printf '0\n' >>"$E2E_CURRENT_RESULT_DIR/host-pids.txt"
+    return 1
+}
+cleanup_runner_pid_zero() { printf 'cleaned\n' >>"$E2E_CURRENT_RESULT_DIR/cleanup.txt"; }
+kill() {
+    printf '%s\n' "$*" >>"$E2E_FIXTURE_ROOT/signal-attempts.txt"
+    return 0
+}
+EOF
+
 run_group() {
     local group=$1 directory=$2 artifacts=$3
     mkdir -p "$directory"
     if E2E_FIXTURE_ROOT="$directory" E2E_ARTIFACTS_ROOT="$artifacts" E2E_SCENARIO_TIMEOUT=5 \
-        ./e2e/run-scenarios.sh "$group" >"$directory/run.log" 2>&1; then
+        E2E_TEST_PIDS="${E2E_TEST_PIDS:-}" ./e2e/run-scenarios.sh "$group" >"$directory/run.log" 2>&1; then
         printf 'edge group unexpectedly succeeded: %s\n' "$group" >&2
         return 1
     fi
@@ -294,7 +339,30 @@ case_docker() {
     grep -q 'diagnostics exited 43' "$result/result.json"
 }
 
-for case_name in host cleanup invalid binary missing_pid writer redaction prep docker; do
+case_recovery() {
+    local directory=$root/recovery
+    local artifacts=$directory/artifacts
+    local result=$artifacts.recovered/runner_recovery/recovery_failure
+    run_group runner_recovery "$directory" "$artifacts"
+    assert_common "$result" recovery_failure FAIL
+    grep -q 'redaction exited 74' "$result/result.json"
+    [ -f "$directory/failed-deletion.txt" ]
+    [ -f "$directory/failed-quarantine.txt" ]
+    assert_no_secrets "$directory"
+}
+
+case_pid_zero() {
+    local directory=$root/pid-zero
+    local artifacts=$directory/artifacts
+    local result=$artifacts/runner_pid_zero/pid_zero
+    E2E_TEST_PIDS=0 run_group runner_pid_zero "$directory" "$artifacts"
+    assert_common "$result" pid_zero FAIL
+    [ "$(cat "$directory/registration.rc")" = 2 ]
+    grep -q 'PID must be greater than zero' "$result/processes.txt"
+    [ ! -s "$directory/signal-attempts.txt" ]
+}
+
+for case_name in host cleanup invalid binary missing_pid writer redaction prep docker recovery pid_zero; do
     if [ "$requested" = all ] || [ "$requested" = "$case_name" ]; then
         "case_$case_name"
         printf 'EDGE %s PASS\n' "$case_name"

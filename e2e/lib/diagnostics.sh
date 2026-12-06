@@ -15,6 +15,10 @@ register_test_pid() {
             return 2
             ;;
     esac
+    if [ "$pid" -le 0 ]; then
+        printf 'cannot register invalid test PID %s: PID must be greater than zero\n' "$pid" >&2
+        return 2
+    fi
     if [ -z "${E2E_CURRENT_RESULT_DIR:-}" ]; then
         printf 'cannot register test PID without E2E_CURRENT_RESULT_DIR\n' >&2
         return 2
@@ -64,6 +68,11 @@ collect_host_processes() {
                 continue
                 ;;
         esac
+        if [ "$pid" -le 0 ]; then
+            printf 'ignoring invalid test PID %s: PID must be greater than zero; no signal sent\n'                 "$pid" >>"$directory/processes.txt"
+            record_diagnostic_status 2
+            continue
+        fi
 
         query=$(kill -0 "$pid" 2>&1)
         rc=$?

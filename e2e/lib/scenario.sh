@@ -32,9 +32,13 @@ PY
 # Recover mandatory sanitized results after a writer/redaction failure.
 recover_result() {
     local directory=$1 name=$2 duration=$3 recovery_reason=$4 quarantine artifact
-    if ! rm -rf -- "$directory"; then
-        quarantine=$(mktemp -d "${TMPDIR:-/tmp}/sship-e2e-quarantine.XXXXXX") || return 1
-        mv "$directory" "$quarantine/unsafe-result" || return 1
+    # Recovery normally targets an empty publish directory. Never require
+    # deletion of a nonexistent fallback destination to succeed.
+    if [ -e "$directory" ] || [ -L "$directory" ]; then
+        if ! rm -rf -- "$directory"; then
+            quarantine=$(mktemp -d "${TMPDIR:-/tmp}/sship-e2e-quarantine.XXXXXX") || return 1
+            mv "$directory" "$quarantine/unsafe-result" || return 1
+        fi
     fi
     mkdir -p "$directory" || return 1
     printf 'unsafe original artifacts were removed; see result.json\n' >"$directory/scenario.log" || return 1

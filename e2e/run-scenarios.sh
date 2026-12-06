@@ -44,6 +44,10 @@ SSHIP_BINARY=${SSHIP_BINARY:-bin/sship-e2e}
 SSHIP_USE_PREBUILT=1
 export E2E_ARTIFACTS_ROOT E2E_SCENARIO_TIMEOUT SSHIP_BINARY SSHIP_USE_PREBUILT
 
+# Scenario output is raw until redacted. Keep it in a private temporary tree,
+# never under the artifact root that CI uploads.
+scratch_root=$(mktemp -d "${TMPDIR:-/tmp}/sship-e2e-raw.XXXXXX") || exit 1
+
 collect_failure_diagnostics() {
     diagnostics_collected=1
     if collect_diagnostics; then
@@ -69,23 +73,29 @@ for scenario in "${SCENARIOS[@]}"; do
             ;;
     esac
 
-    result_dir="$E2E_ARTIFACTS_ROOT/$group/$safe_name"
-    if ! rm -rf -- "$result_dir" || ! mkdir -p "$result_dir"; then
-        result_dir="${E2E_ARTIFACTS_ROOT}.recovered/$group/$safe_name"
-        if ! rm -rf -- "$result_dir" || ! mkdir -p "$result_dir"; then
+    publish_dir="$E2E_ARTIFACTS_ROOT/$group/$safe_name"
+    if ! rm -rf -- "$publish_dir" || ! mkdir -p "$publish_dir"; then
+        publish_dir="${E2E_ARTIFACTS_ROOT}.recovered/$group/$safe_name"
+        if ! rm -rf -- "$publish_dir" || ! mkdir -p "$publish_dir"; then
             recovery_root=$(mktemp -d "${TMPDIR:-/tmp}/sship-e2e-results.XXXXXX") || exit 1
-            result_dir="$recovery_root/$safe_name"
-            mkdir -p "$result_dir" || exit 1
+            publish_dir="$recovery_root/$safe_name"
+            mkdir -p "$publish_dir" || exit 1
         fi
-        skipped_reason="result directory preparation failed; sanitized results at $result_dir"
-        printf 'recovered results for %s: %s\n' "$scenario" "$result_dir" >&2
+        skipped_reason="result directory preparation failed; sanitized results at $publish_dir"
+        printf 'recovered results for %s: %s\n' "$scenario" "$publish_dir" >&2
     fi
-    E2E_CURRENT_RESULT_DIR=$result_dir
+    raw_dir="$scratch_root/$group/$safe_name"
+    if ! mkdir -p "$raw_dir"; then
+        printf 'could not prepare private scenario scratch directory\n' >&2
+        exit 1
+    fi
+    E2E_CURRENT_RESULT_DIR=$raw_dir
     export E2E_CURRENT_RESULT_DIR
     compose_init "$group" "$safe_name"
+    trap 'compose_teardown; rm -rf -- "$scratch_root" 2>/dev/null || true' EXIT
 
     if [ -n "$skipped_reason" ]; then
-        printf '%s\n' "$skipped_reason" >"$result_dir/scenario.log"
+        printf '%s\n' "$skipped_reason" >"$raw_dir/scenario.log"
         scenario_rc=125
     else
         E2E_GROUP_FILE=$group_file python3 e2e/lib/timeout.py "$E2E_SCENARIO_TIMEOUT" \
@@ -100,7 +110,7 @@ for scenario in "${SCENARIOS[@]}"; do
                     exit 127
                 fi
                 "$1"
-            ' bash "scenario_$scenario" >"$result_dir/scenario.log" 2>&1
+            ' bash "scenario_$scenario" >"$raw_dir/scenario.log" 2>&1
         scenario_rc=$?
     fi
 
@@ -123,7 +133,7 @@ for scenario in "${SCENARIOS[@]}"; do
 
     cleanup_name="cleanup_$group"
     if declare -F "$cleanup_name" >/dev/null; then
-        if "$cleanup_name" >>"$result_dir/scenario.log" 2>&1; then
+        if "$cleanup_name" >>"$raw_dir/scenario.log" 2>&1; then
             :
         else
             cleanup_rc=$?
@@ -137,7 +147,7 @@ for scenario in "${SCENARIOS[@]}"; do
         fi
     fi
 
-    if compose_teardown >>"$result_dir/scenario.log" 2>&1; then
+    if compose_teardown >>"$raw_dir/scenario.log" 2>&1; then
         :
     else
         compose_rc=$?
@@ -156,28 +166,31 @@ for scenario in "${SCENARIOS[@]}"; do
 
     finalized=0
     recovery_reason=''
-    if redact_artifacts "$result_dir"; then
-        if write_result "$result_dir" "$scenario" "$status" "$duration" "$reason"; then
-            if redact_artifacts "$result_dir"; then
+    if write_result "$raw_dir" "$scenario" "$status" "$duration" "$reason"; then
+        if redact_artifacts "$raw_dir"; then
+            # Copy only after the complete result, including result.json, was
+            # successfully sanitized in scratch. Publish contains no raw data.
+            if cp -R "$raw_dir"/. "$publish_dir"/; then
                 finalized=1
             else
-                recovery_reason="redaction exited $?"
+                recovery_reason="sanitized result publication exited $?"
             fi
         else
-            recovery_reason="result writer exited $?"
+            recovery_reason="redaction exited $?"
         fi
     else
-        recovery_reason="redaction exited $?"
+        recovery_reason="result writer exited $?"
     fi
 
     if [ "$finalized" -eq 0 ]; then
-        if ! recover_result "$result_dir" "$scenario" "$duration" "$recovery_reason"; then
-            result_dir="${E2E_ARTIFACTS_ROOT}.recovered/$group/$safe_name"
-            recover_result "$result_dir" "$scenario" "$duration" "$recovery_reason" || exit 1
+        if ! recover_result "$publish_dir" "$scenario" "$duration" "$recovery_reason"; then
+            publish_dir="${E2E_ARTIFACTS_ROOT}.recovered/$group/$safe_name"
+            recover_result "$publish_dir" "$scenario" "$duration" "$recovery_reason" || exit 1
         fi
         status=FAIL
-        printf 'recovered sanitized result for %s: %s\n' "$scenario" "$result_dir" >&2
+        printf 'recovered sanitized result for %s: %s\n' "$scenario" "$publish_dir" >&2
     fi
+    rm -rf -- "$raw_dir" 2>/dev/null || true
 
     results+=("$scenario $status $duration")
     if [ "$status" != PASS ]; then
@@ -188,4 +201,5 @@ done
 for result in "${results[@]}"; do
     printf '%s\n' "$result"
 done
+rm -rf -- "$scratch_root" 2>/dev/null || true
 exit "$overall"
