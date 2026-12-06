@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"sort"
 )
 
 const (
 	ControlProtocolVersion      = 1
 	MaxControlMessage           = 4096
+	SnapshotChunkSize           = 128
 	ProtoControl           byte = 0x03
 )
 
@@ -21,6 +24,7 @@ type RegisterRequest struct {
 	ClientID         string `json:"client_id"`
 	DisplayName      string `json:"display_name,omitempty"`
 	PreferredAddress string `json:"preferred_address,omitempty"`
+	Share            bool   `json:"share"`
 }
 
 // PeerError is a registration error returned by the server.
@@ -39,6 +43,9 @@ func (r RegisterRequest) Validate() error {
 	if len(r.ClientID) == 0 || len(r.ClientID) > 64 {
 		return fmt.Errorf("client_id length must be 1..64 bytes")
 	}
+	if !r.Share && r.PreferredAddress != "" {
+		return fmt.Errorf("invalid_request: preferred_address must be empty when share=false")
+	}
 	if r.PreferredAddress != "" && net.ParseIP(r.PreferredAddress) == nil {
 		return fmt.Errorf("invalid preferred_address %q", r.PreferredAddress)
 	}
@@ -51,6 +58,95 @@ type RegisterResponse struct {
 	VirtualAddress  string     `json:"virtual_address,omitempty"`
 	PeerAddressPool string     `json:"peer_address_pool,omitempty"`
 	Error           *PeerError `json:"error,omitempty"`
+}
+
+// PeerSnapshot is one ordered chunk of a complete peer address snapshot.
+type PeerSnapshot struct {
+	Version   int      `json:"version"`
+	Revision  uint64   `json:"revision"`
+	Addresses []string `json:"addresses"`
+	Complete  bool     `json:"complete"`
+}
+
+// SplitSnapshot validates and sorts a defensive copy of addresses, then splits
+// it into ordered chunks. An empty snapshot produces one complete empty chunk.
+func SplitSnapshot(revision uint64, addresses []string) ([]PeerSnapshot, error) {
+	sorted := append([]string(nil), addresses...)
+	sort.Strings(sorted)
+	for i, address := range sorted {
+		if !validSnapshotIPv4(address) {
+			return nil, fmt.Errorf("invalid snapshot address %q", address)
+		}
+		if i > 0 && sorted[i] == sorted[i-1] {
+			return nil, fmt.Errorf("duplicate snapshot address %q", address)
+		}
+	}
+	if len(sorted) == 0 {
+		return []PeerSnapshot{{
+			Version: ControlProtocolVersion, Revision: revision,
+			Addresses: []string{}, Complete: true,
+		}}, nil
+	}
+
+	chunks := make([]PeerSnapshot, 0, (len(sorted)+SnapshotChunkSize-1)/SnapshotChunkSize)
+	for start := 0; start < len(sorted); start += SnapshotChunkSize {
+		end := start + SnapshotChunkSize
+		if end > len(sorted) {
+			end = len(sorted)
+		}
+		chunks = append(chunks, PeerSnapshot{
+			Version: ControlProtocolVersion, Revision: revision,
+			Addresses: append([]string(nil), sorted[start:end]...), Complete: end == len(sorted),
+		})
+	}
+	return chunks, nil
+}
+
+// ValidateSnapshotChunk validates one chunk against the addresses accumulated
+// from earlier chunks. The caller appends Addresses only after acceptance.
+func ValidateSnapshotChunk(previous *PeerSnapshot, chunk PeerSnapshot) error {
+	if chunk.Version != ControlProtocolVersion {
+		return fmt.Errorf("unsupported snapshot version %d", chunk.Version)
+	}
+	if len(chunk.Addresses) > SnapshotChunkSize {
+		return fmt.Errorf("snapshot chunk contains %d addresses, maximum %d", len(chunk.Addresses), SnapshotChunkSize)
+	}
+	if len(chunk.Addresses) == 0 {
+		if !chunk.Complete {
+			return fmt.Errorf("non-final snapshot chunk must not be empty")
+		}
+		if previous != nil {
+			return fmt.Errorf("final snapshot chunk must not be empty")
+		}
+	}
+	if previous != nil {
+		if previous.Revision != chunk.Revision {
+			return fmt.Errorf("snapshot revision changed from %d to %d", previous.Revision, chunk.Revision)
+		}
+	}
+
+	seen := make(map[string]struct{}, len(chunk.Addresses))
+	if previous != nil {
+		seen = make(map[string]struct{}, len(previous.Addresses)+len(chunk.Addresses))
+		for _, address := range previous.Addresses {
+			seen[address] = struct{}{}
+		}
+	}
+	for _, address := range chunk.Addresses {
+		if !validSnapshotIPv4(address) {
+			return fmt.Errorf("invalid snapshot address %q", address)
+		}
+		if _, exists := seen[address]; exists {
+			return fmt.Errorf("duplicate snapshot address %q", address)
+		}
+		seen[address] = struct{}{}
+	}
+	return nil
+}
+
+func validSnapshotIPv4(address string) bool {
+	parsed, err := netip.ParseAddr(address)
+	return err == nil && parsed.Is4()
 }
 
 // WriteControlMessage writes one two-byte big-endian length-prefixed JSON value.
