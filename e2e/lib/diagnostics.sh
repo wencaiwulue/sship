@@ -1,5 +1,29 @@
 #!/usr/bin/env bash
 
+record_diagnostic_status() {
+    local rc=$1
+    if [ "$rc" -ne 0 ] && [ "${E2E_DIAGNOSTICS_STATUS:-0}" -eq 0 ]; then
+        E2E_DIAGNOSTICS_STATUS=$rc
+    fi
+}
+
+register_test_pid() {
+    local pid=${1:-}
+    case "$pid" in
+        ''|*[!0-9]*)
+            printf 'cannot register invalid test PID: %s\n' "$pid" >&2
+            return 2
+            ;;
+    esac
+    if [ -z "${E2E_CURRENT_RESULT_DIR:-}" ]; then
+        printf 'cannot register test PID without E2E_CURRENT_RESULT_DIR\n' >&2
+        return 2
+    fi
+    # A small append is atomic and remains readable by the parent after this
+    # scenario shell exits. Background jobs may register additional test PIDs.
+    printf '%s\n' "$pid" >>"$E2E_CURRENT_RESULT_DIR/host-pids.txt"
+}
+
 diagnostic_capture() {
     local output=$1 rc
     shift
@@ -12,6 +36,7 @@ diagnostic_capture() {
     rc=$?
     if [ "$rc" -ne 0 ]; then
         printf '[command exited %d]\n' "$rc" >>"$output"
+        record_diagnostic_status "$rc"
     fi
     return "$rc"
 }
@@ -21,42 +46,86 @@ diagnostic_compose() {
 }
 
 collect_host_processes() {
-    local directory=$1 pid attempt
-    for pid in ${E2E_TEST_PIDS:-}; do
+    local directory=$1 pid attempt rc query registered=''
+    if [ -f "$directory/host-pids.txt" ]; then
+        registered=$(cat "$directory/host-pids.txt" 2>&1)
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            printf 'host PID registration query exited %d: %s\n' "$rc" "$registered" >>"$directory/processes.txt"
+            record_diagnostic_status "$rc"
+            registered=''
+        fi
+    fi
+    for pid in ${E2E_TEST_PIDS:-} $registered; do
         case "$pid" in
             ''|*[!0-9]*)
                 printf 'ignoring invalid test PID %q\n' "$pid" >>"$directory/processes.txt"
+                record_diagnostic_status 2
                 continue
                 ;;
         esac
-        if ! kill -0 "$pid" 2>/dev/null; then
-            continue
+
+        query=$(kill -0 "$pid" 2>&1)
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            printf 'host PID %d liveness query exited %d; state unknown: %s\n' \
+                "$pid" "$rc" "$query" >>"$directory/processes.txt"
+            record_diagnostic_status "$rc"
+        else
+            diagnostic_capture "$directory/processes.txt" ps -p "$pid" -o pid,ppid,stat,command || true
         fi
-        diagnostic_capture "$directory/processes.txt" ps -p "$pid" -o pid,ppid,stat,command || true
-        if ! kill -QUIT "$pid" 2>>"$directory/processes.txt"; then
-            printf 'could not SIGQUIT host test PID %d\n' "$pid" >>"$directory/processes.txt"
-            continue
+
+        printf '\n== stack for host test PID %d ==\n' "$pid" >>"$directory/stacks.txt"
+        if kill -QUIT "$pid" 2>>"$directory/stacks.txt"; then
+            printf 'host test PID %d received SIGQUIT; its stack is in scenario.log\n' "$pid" >>"$directory/stacks.txt"
+        else
+            rc=$?
+            printf 'could not SIGQUIT host PID %d (exit %d)\n' "$pid" "$rc" >>"$directory/stacks.txt"
+            record_diagnostic_status "$rc"
         fi
+
         for attempt in $(seq 1 20); do
-            kill -0 "$pid" 2>/dev/null || break
+            query=$(kill -0 "$pid" 2>&1)
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                printf 'host PID %d post-SIGQUIT liveness query exited %d; state unknown: %s\n' \
+                    "$pid" "$rc" "$query" >>"$directory/processes.txt"
+                record_diagnostic_status "$rc"
+                break
+            fi
             sleep 0.1
         done
-        printf 'host test PID %d received SIGQUIT; its stack is in scenario.log\n' "$pid" >>"$directory/stacks.txt"
-        if kill -0 "$pid" 2>/dev/null; then
-            diagnostic_capture "$directory/processes.txt" kill -TERM "$pid" || true
+
+        # A failed liveness query is not proof of absence: still try to stop
+        # the registered test process and retain the command's real status.
+        diagnostic_capture "$directory/processes.txt" kill -TERM "$pid" || true
+        for attempt in $(seq 1 20); do
+            query=$(kill -0 "$pid" 2>&1)
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                printf 'host PID %d post-SIGTERM liveness query exited %d; state unknown: %s\n' \
+                    "$pid" "$rc" "$query" >>"$directory/processes.txt"
+                record_diagnostic_status "$rc"
+                break
+            fi
+            sleep 0.1
+        done
+        if [ "$rc" -eq 0 ]; then
+            diagnostic_capture "$directory/processes.txt" kill -KILL "$pid" || true
         fi
     done
 }
 
 collect_container_diagnostics() {
-    local directory=$1 containers container service rc pids pid attempt log_name
+    local directory=$1 containers container service rc pids pid attempt log_name query output
     containers=$(diagnostic_compose ps -q 2>>"$directory/processes.txt")
     rc=$?
     if [ "$rc" -ne 0 ]; then
         for output in processes.txt routes.txt dns.txt sockets.txt stacks.txt; do
             printf 'container query exited %d; container state is unknown\n' "$rc" >>"$directory/$output"
         done
-        return 0
+        record_diagnostic_status "$rc"
+        return "$rc"
     fi
     if [ -z "$containers" ]; then
         for output in processes.txt routes.txt dns.txt sockets.txt stacks.txt; do
@@ -66,9 +135,12 @@ collect_container_diagnostics() {
 
     for container in $containers; do
         service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container" 2>>"$directory/processes.txt")
-        if [ -z "$service" ]; then
-            service=$container
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            printf 'container identity query for %s exited %d\n' "$container" "$rc" >>"$directory/processes.txt"
+            record_diagnostic_status "$rc"
         fi
+        if [ -z "$service" ]; then service=$container; fi
         printf '\n== container %s (%s) ==\n' "$service" "$container" >>"$directory/processes.txt"
         diagnostic_capture "$directory/processes.txt" docker top "$container" || true
         diagnostic_capture "$directory/processes.txt" docker exec "$container" ps -ef || true
@@ -83,25 +155,43 @@ collect_container_diagnostics() {
         rc=$?
         if [ "$rc" -ne 0 ]; then
             printf 'PID query for container %s exited %d; process state is unknown\n' "$container" "$rc" >>"$directory/processes.txt"
+            record_diagnostic_status "$rc"
             continue
         fi
         for pid in $pids; do
             case "$pid" in
                 ''|*[!0-9]*)
                     printf 'ignoring invalid container PID %q\n' "$pid" >>"$directory/processes.txt"
+                    record_diagnostic_status 2
                     continue
                     ;;
             esac
-            if ! docker exec "$container" kill -0 "$pid" 2>/dev/null; then
-                continue
+
+            query=$(docker exec "$container" kill -0 "$pid" 2>&1)
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                printf 'container PID %d liveness query exited %d; state unknown: %s\n' \
+                    "$pid" "$rc" "$query" >>"$directory/processes.txt"
+                record_diagnostic_status "$rc"
             fi
             printf '\n== stack for %s PID %d ==\n' "$service" "$pid" >>"$directory/stacks.txt"
-            if ! docker exec "$container" kill -QUIT "$pid" 2>>"$directory/stacks.txt"; then
-                printf 'could not SIGQUIT container PID %d\n' "$pid" >>"$directory/stacks.txt"
-                continue
+            if docker exec "$container" kill -QUIT "$pid" 2>>"$directory/stacks.txt"; then
+                printf 'SIGQUIT sent to container PID %d\n' "$pid" >>"$directory/stacks.txt"
+            else
+                rc=$?
+                printf 'could not SIGQUIT container PID %d (exit %d)\n' "$pid" "$rc" >>"$directory/stacks.txt"
+                record_diagnostic_status "$rc"
             fi
+
             for attempt in $(seq 1 20); do
-                docker exec "$container" kill -0 "$pid" 2>/dev/null || break
+                query=$(docker exec "$container" kill -0 "$pid" 2>&1)
+                rc=$?
+                if [ "$rc" -ne 0 ]; then
+                    printf 'container PID %d post-SIGQUIT liveness query exited %d; state unknown: %s\n' \
+                        "$pid" "$rc" "$query" >>"$directory/processes.txt"
+                    record_diagnostic_status "$rc"
+                    break
+                fi
                 sleep 0.1
             done
             if docker exec "$container" test -f /tmp/sship.log 2>/dev/null; then
@@ -109,9 +199,9 @@ collect_container_diagnostics() {
             else
                 printf 'no /tmp/sship.log; see docker.log for process stderr\n' >>"$directory/stacks.txt"
             fi
-            if docker exec "$container" kill -0 "$pid" 2>/dev/null; then
-                diagnostic_capture "$directory/processes.txt" docker exec "$container" kill -TERM "$pid" || true
-            fi
+            # Unknown state is not absence. Always attempt termination after
+            # the SIGQUIT/stack interval and retain any Docker error.
+            diagnostic_capture "$directory/processes.txt" docker exec "$container" kill -TERM "$pid" || true
         done
 
         case "$service" in
@@ -121,15 +211,20 @@ collect_container_diagnostics() {
             *) log_name="${service}.log" ;;
         esac
         if docker exec "$container" test -f /tmp/sship.log 2>/dev/null; then
-            if ! docker exec "$container" cat /tmp/sship.log >"$directory/$log_name" 2>>"$directory/processes.txt"; then
-                printf 'could not read /tmp/sship.log from %s\n' "$container" >>"$directory/processes.txt"
+            docker exec "$container" cat /tmp/sship.log >"$directory/$log_name" 2>>"$directory/processes.txt"
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                printf 'could not read /tmp/sship.log from %s (exit %d)\n' "$container" "$rc" >>"$directory/processes.txt"
+                record_diagnostic_status "$rc"
             fi
         fi
     done
+    return 0
 }
 
 collect_diagnostics() {
     local directory=$E2E_CURRENT_RESULT_DIR networks rc output
+    E2E_DIAGNOSTICS_STATUS=0
     for output in docker.log docker-ps.txt network.txt processes.txt routes.txt dns.txt sockets.txt stacks.txt; do
         : >>"$directory/$output"
     done
@@ -140,6 +235,7 @@ collect_diagnostics() {
     rc=$?
     if [ "$rc" -ne 0 ]; then
         printf 'network query exited %d; network state is unknown\n' "$rc" >>"$directory/network.txt"
+        record_diagnostic_status "$rc"
     elif [ -z "$networks" ]; then
         printf 'no Compose networks found for project %s\n' "$COMPOSE_PROJECT_NAME" >>"$directory/network.txt"
     else
@@ -147,10 +243,10 @@ collect_diagnostics() {
     fi
 
     collect_host_processes "$directory"
-    collect_container_diagnostics "$directory"
+    collect_container_diagnostics "$directory" || true
     # SIGQUIT may stop a container's PID 1; capture its final stack via Docker.
     diagnostic_capture "$directory/docker.log" diagnostic_compose logs --no-color || true
-    return 0
+    return "$E2E_DIAGNOSTICS_STATUS"
 }
 
 redact_artifacts() {
@@ -178,21 +274,40 @@ argument = re.compile(
 def redact_value(match):
     quote = match.group(2) or ""
     return match.group(1) + quote + "[REDACTED]" + quote
+
+
+def replace_unsafe(path):
+    path.unlink()
+    path.write_text("unsafe artifact removed\n")
+
+
 for path in root.rglob("*"):
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink():
+        replace_unsafe(path)
         continue
-    data = path.read_bytes()
+    if not path.is_file():
+        continue
+    try:
+        data = path.read_bytes()
+    except OSError:
+        replace_unsafe(path)
+        continue
     if b"\0" in data:
+        replace_unsafe(path)
         continue
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
+        replace_unsafe(path)
         continue
     text = private_key.sub("[REDACTED PRIVATE KEY]", text)
     text = assignment.sub(redact_value, text)
     text = argument.sub(redact_value, text)
     for secret in sorted(set(known), key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
-    path.write_text(text)
+    try:
+        path.write_text(text)
+    except OSError:
+        replace_unsafe(path)
 PY
 }

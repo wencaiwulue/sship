@@ -23,3 +23,5 @@ for path in root.rglob("*"):
     if path.is_file():
         assert b"runner-test-secret" not in path.read_bytes(), path
 PY
+
+./e2e/runner_edge_test.sh "$root/edges" all

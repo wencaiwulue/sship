@@ -44,52 +44,81 @@ SSHIP_BINARY=${SSHIP_BINARY:-bin/sship-e2e}
 SSHIP_USE_PREBUILT=1
 export E2E_ARTIFACTS_ROOT E2E_SCENARIO_TIMEOUT SSHIP_BINARY SSHIP_USE_PREBUILT
 
+collect_failure_diagnostics() {
+    diagnostics_collected=1
+    if collect_diagnostics; then
+        :
+    else
+        diagnostic_rc=$?
+        reason="${reason:+$reason; }diagnostics exited $diagnostic_rc"
+    fi
+}
+
 overall=0
 results=()
+scenario_index=0
 for scenario in "${SCENARIOS[@]}"; do
+    scenario_index=$((scenario_index + 1))
+    started=$(scenario_now_ms)
+    safe_name=$scenario
+    skipped_reason=''
     case "$scenario" in
         ''|*[!a-z0-9_-]*)
-            printf 'invalid scenario name: %s\n' "$scenario" >&2
-            overall=1
-            continue
+            safe_name="invalid-$scenario_index"
+            skipped_reason="invalid scenario name: $scenario"
             ;;
     esac
-    result_dir="$E2E_ARTIFACTS_ROOT/$group/$scenario"
+
+    result_dir="$E2E_ARTIFACTS_ROOT/$group/$safe_name"
     if ! rm -rf -- "$result_dir" || ! mkdir -p "$result_dir"; then
-        printf 'could not prepare result directory: %s\n' "$result_dir" >&2
-        overall=1
-        results+=("$scenario FAIL 0")
-        continue
+        result_dir="${E2E_ARTIFACTS_ROOT}.recovered/$group/$safe_name"
+        if ! rm -rf -- "$result_dir" || ! mkdir -p "$result_dir"; then
+            recovery_root=$(mktemp -d "${TMPDIR:-/tmp}/sship-e2e-results.XXXXXX") || exit 1
+            result_dir="$recovery_root/$safe_name"
+            mkdir -p "$result_dir" || exit 1
+        fi
+        skipped_reason="result directory preparation failed; sanitized results at $result_dir"
+        printf 'recovered results for %s: %s\n' "$scenario" "$result_dir" >&2
     fi
     E2E_CURRENT_RESULT_DIR=$result_dir
     export E2E_CURRENT_RESULT_DIR
-    compose_init "$group" "$scenario"
+    compose_init "$group" "$safe_name"
 
-    started=$(scenario_now_ms)
-    E2E_GROUP_FILE=$group_file python3 e2e/lib/timeout.py "$E2E_SCENARIO_TIMEOUT" \
-        bash -c '
-            set -uo pipefail
-            source e2e/lib/scenario.sh || exit 1
-            source e2e/lib/compose.sh || exit 1
-            source e2e/lib/diagnostics.sh || exit 1
-            source "$E2E_GROUP_FILE" || exit 1
-            if ! declare -F "$1" >/dev/null; then
-                printf "scenario function not found: %s\n" "$1" >&2
-                exit 127
-            fi
-            "$1"
-        ' bash "scenario_$scenario" >"$result_dir/scenario.log" 2>&1
-    scenario_rc=$?
+    if [ -n "$skipped_reason" ]; then
+        printf '%s\n' "$skipped_reason" >"$result_dir/scenario.log"
+        scenario_rc=125
+    else
+        E2E_GROUP_FILE=$group_file python3 e2e/lib/timeout.py "$E2E_SCENARIO_TIMEOUT" \
+            bash -c '
+                set -uo pipefail
+                source e2e/lib/scenario.sh || exit 1
+                source e2e/lib/compose.sh || exit 1
+                source e2e/lib/diagnostics.sh || exit 1
+                source "$E2E_GROUP_FILE" || exit 1
+                if ! declare -F "$1" >/dev/null; then
+                    printf "scenario function not found: %s\n" "$1" >&2
+                    exit 127
+                fi
+                "$1"
+            ' bash "scenario_$scenario" >"$result_dir/scenario.log" 2>&1
+        scenario_rc=$?
+    fi
+
     status=$(classify_scenario "$scenario_rc")
     reason=''
-    case "$scenario_rc" in
-        0) ;;
-        124) reason="scenario timed out after ${E2E_SCENARIO_TIMEOUT}s" ;;
-        *) reason="scenario exited $scenario_rc" ;;
-    esac
+    if [ -n "$skipped_reason" ]; then
+        reason=$skipped_reason
+    else
+        case "$scenario_rc" in
+            0) ;;
+            124) reason="scenario timed out after ${E2E_SCENARIO_TIMEOUT}s" ;;
+            *) reason="scenario exited $scenario_rc" ;;
+        esac
+    fi
 
+    diagnostics_collected=0
     if [ "$scenario_rc" -ne 0 ]; then
-        collect_diagnostics || true
+        collect_failure_diagnostics
     fi
 
     cleanup_name="cleanup_$group"
@@ -102,8 +131,12 @@ for scenario in "${SCENARIOS[@]}"; do
             if [ "$scenario_rc" -eq 0 ]; then
                 status=FAIL
             fi
+            if [ "$diagnostics_collected" -eq 0 ]; then
+                collect_failure_diagnostics
+            fi
         fi
     fi
+
     if compose_teardown >>"$result_dir/scenario.log" 2>&1; then
         :
     else
@@ -112,22 +145,38 @@ for scenario in "${SCENARIOS[@]}"; do
         if [ "$scenario_rc" -eq 0 ]; then
             status=FAIL
         fi
+        if [ "$diagnostics_collected" -eq 0 ]; then
+            collect_failure_diagnostics
+        fi
     fi
 
     finished=$(scenario_now_ms)
     duration=$((finished - started))
-    if ! write_result "$result_dir" "$scenario" "$status" "$duration" "$reason"; then
-        printf 'could not write result for %s\n' "$scenario" >&2
-        overall=1
-        results+=("$scenario FAIL $duration")
-        continue
+    if [ "$duration" -lt 0 ]; then duration=0; fi
+
+    finalized=0
+    recovery_reason=''
+    if redact_artifacts "$result_dir"; then
+        if write_result "$result_dir" "$scenario" "$status" "$duration" "$reason"; then
+            if redact_artifacts "$result_dir"; then
+                finalized=1
+            else
+                recovery_reason="redaction exited $?"
+            fi
+        else
+            recovery_reason="result writer exited $?"
+        fi
+    else
+        recovery_reason="redaction exited $?"
     fi
-    if ! redact_artifacts "$result_dir"; then
-        printf 'could not redact artifacts for %s; removing unsafe result directory\n' "$scenario" >&2
-        rm -rf -- "$result_dir"
-        overall=1
-        results+=("$scenario FAIL $duration")
-        continue
+
+    if [ "$finalized" -eq 0 ]; then
+        if ! recover_result "$result_dir" "$scenario" "$duration" "$recovery_reason"; then
+            result_dir="${E2E_ARTIFACTS_ROOT}.recovered/$group/$safe_name"
+            recover_result "$result_dir" "$scenario" "$duration" "$recovery_reason" || exit 1
+        fi
+        status=FAIL
+        printf 'recovered sanitized result for %s: %s\n' "$scenario" "$result_dir" >&2
     fi
 
     results+=("$scenario $status $duration")
