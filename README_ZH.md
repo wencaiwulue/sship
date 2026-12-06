@@ -105,7 +105,6 @@ mode: global                # global | pac
 pac: /etc/sship/proxy.pac  # 本地路径或 https URL，mode=pac 时必填
 stack: dual                 # ipv4 | ipv6 | dual
 peer-sharing: true          # 注册本客户端，允许同 server 客户端反向访问
-peer-address-pool: 198.18.0.0/16 # CLI 初始对端路由提示
 extra-cidr:
   - 192.168.0.0/24
 port: 56788                 # server 环回监听端口，与 server 约定
@@ -127,7 +126,7 @@ log-level: info
   保持 root 所有、其他用户可读（`0644`）即可；systemd unit 以 `DynamicUser`
   运行 server，读不了 `0600` 的文件。
 - 绝大多数配置键同样可以以命令行参数传入
-  （`--ssh-addr`、`--mode`、`--pac`、`--stack`、`--extra-cidr`、`--peer-address-pool`、`--port` 等）。
+  （`--ssh-addr`、`--mode`、`--pac`、`--stack`、`--extra-cidr`、`--port` 等）。
   例外：`log-level` 与 `ssh.jump` 仅支持配置文件 —— 没有
   `--log-level` / `--ssh-jump` 这样的 flag。
 
@@ -215,11 +214,24 @@ Android 在 **Local peer address** 中显示地址并提供复制操作。
 **Allow clients on this server to access local services** 开关来禁止反向访问本机。关闭共享的
 客户端仍可访问其他已共享的客户端。
 
-CLI 会自动把对端地址池路由到 TUN，无需配置 `--extra-cidr`。客户端的
-`peer-address-pool`（YAML 或 `--peer-address-pool`）默认是
-`198.18.0.0/16`，作为初始路由提示；注册成功后，CLI 按 server 返回的地址池安装/替换路由。
-仅出站客户端（`peer-sharing: false`）没有注册响应，因此 server 使用自定义池时，必须给该客户端
-配置相同的地址池。Android 保持现有 `0.0.0.0/0` 全隧道路由，不使用此 CLI 专用设置。
+每个 CLI 客户端（包括 `peer-sharing: false` 的仅出站客户端）都会通过已有
+SSH/yamux session 建立一条**出站**控制订阅。server 在订阅建立时以及每次共享客户端
+注册或注销后，推送当前所有在线共享客户端的完整快照。无需轮询、入站监听或整池路由。
+关闭共享的客户端不申请地址、不启动反向流监听，但仍接收相同快照并可访问其他共享客户端。
+
+CLI 只应用完整且通过校验的快照：为每个在线对端安装一条精确的 `/32` host route，
+排除自己的地址，并在后续快照不再包含某对端时删除其路由。CLI 绝不安装
+`198.18.0.0/16` 或其他整池路由，也无需配置 `--extra-cidr`。客户端的
+`peer-address-pool` YAML 键和 `--peer-address-pool` 参数已删除；只有 server 保留该配置，
+用于分配地址。因此 server 使用自定义池时，客户端（包括仅出站客户端）无需重复配置地址池。
+
+订阅数据非法或中断时，客户端丢弃未完成的数据并清除由该订阅安装的路由；重连后通过新的
+完整快照恢复。如果 host route 添加或删除失败，对端路由保持 **degraded** 状态，直到最新
+快照可以完整应用。路由管理器按 1 至 30 秒的指数退避持续重试，直到收敛或收到更新的
+快照；此过程不会重连或中断普通 VPN。客户端关闭时取消重试并删除自己拥有的全部 host route。
+
+Android 保持现有 `0.0.0.0/0` 全隧道路由（启用 IPv6 时还包括 `::/0`），接收并处理相同的
+完整快照，但不增删单独的对端 host route。profile 的共享开关仍只控制是否暴露本机环回服务。
 
 客户端按 SSH server 保存稳定身份和首选地址，在重连或 server 重启后请求原地址。
 地址被占用或不在当前地址池时会拒绝注册，而不会静默换址。CLI 使用
@@ -227,9 +239,10 @@ CLI 会自动把对端地址池路由到 TUN，无需配置 `--extra-cidr`。客
 **Reset peer address** 清除该 profile 的首选地址并重新连接申请。server 自身不持久化租约。
 
 本版本的对端地址仅支持 IPv4。访问方客户端必须使用 `stack: ipv4` 或 `stack: dual`；
-IPv6-only 模式不能访问对端服务。内置 PAC 默认让默认地址池走隧道。自定义 PAC 必须让
-server 配置的对端地址池返回 `PROXY`（例如针对 `198.18.0.0/255.255.0.0` 使用
-`isInNet` 规则）；若该地址池命中 `DIRECT`，流量会绕过隧道，导致对端访问失败。
+IPv6-only 模式不能访问对端服务。内置 PAC 默认让默认地址池走隧道。CLI 和 Android 的自定义
+PAC 都必须让 server 配置的对端地址池返回 `PROXY`（例如针对
+`198.18.0.0/255.255.0.0` 使用 `isInNet` 规则）；若该地址池命中 `DIRECT`，即使 CLI 的精确
+`/32` 路由存在，流量仍会绕过隧道，导致对端访问失败。
 
 ### 打开本地浏览器，然后电脑上所有的流量都是通过 SSH server 访问的
 
@@ -406,9 +419,10 @@ SSHIP_SSH_ADDR=user@host:22 SSHIP_SSH_PASSWORD=xxx make smoke-test
 `make smoke-linux` 是自动化的 Linux 版本：在特权 docker 容器内（分配真实内核
 TUN 设备 `/dev/net/tun`）运行同样的真实 client 测试，因此 Linux 的
 TUN/路由/resolv.conf 代码路径可以在 CI 中验证，无需物理 Linux 机器。双客户端阶段还会验证
-自动对端注册、注册后动态启动的 TCP/UDP 环回服务、重启后的地址恢复、关闭共享后的拒绝，
-以及路由、会话和测试服务清理。上面的 `make smoke-test` 仍然是对接真实外部 SSH server
-的验证方式。
+自动对端注册、注册后动态启动的 TCP/UDP 环回服务、重启后的地址恢复，以及 20 次离线/上线循环。
+每次状态变化都检查对端 `/32` 的精确出现或消失、禁止整池路由，并验证路由不会累积。
+关闭共享后保留出站访问能力并拒绝入站访问；最后检查对端路由、SSH 会话以及测试服务进程和
+监听器均已清理。上面的 `make smoke-test` 仍然是对接真实外部 SSH server 的验证方式。
 
 ## 架构
 

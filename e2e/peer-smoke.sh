@@ -11,6 +11,7 @@ compose="docker compose -f e2e/smoke-compose.yml"
 PEER_POOL=198.18.0.0/16
 HTTP_PORT=18080
 UDP_PORT=18081
+CHURN_CYCLES=20
 
 client_pid() {
   $compose exec -T "$1" sh -c 'cat /tmp/sship.pid 2>/dev/null || true'
@@ -84,6 +85,70 @@ assigned_address() {
     tr -d '\r'
 }
 
+# Normal routes in the peer pool must be exact host routes. Local-table entries
+# for a client's own TUN address start with "local" and are intentionally ignored.
+peer_host_routes() {
+  $compose exec -T "$1" ip -o -4 route show table all |
+    awk '$1 ~ /^198\.18\.[0-9]+\.[0-9]+(\/32)?$/ { sub(/\/32$/, "", $1); print $1 }' |
+    sort
+}
+
+assert_no_pool_route() {
+  for service in "$@"; do
+    routes=$($compose exec -T "$service" ip -4 route show exact "$PEER_POOL")
+    [ -z "$routes" ] || {
+      echo "ERROR: $service has forbidden pool route $PEER_POOL: $routes" >&2
+      return 1
+    }
+  done
+}
+
+wait_for_peer_routes() {
+  service=$1
+  expected=$2
+  for i in $(seq 1 30); do
+    assert_no_pool_route "$service"
+    actual=$(peer_host_routes "$service")
+    if [ "$actual" = "$expected" ]; then
+      return 0
+    fi
+    [ "$i" = 30 ] && {
+      echo "ERROR: $service peer host routes did not converge" >&2
+      echo "expected: [$expected]" >&2
+      echo "actual:   [$actual]" >&2
+      $compose exec -T "$service" ip -o -4 route show table all >&2 || true
+      $compose exec -T "$service" tail -n 60 /tmp/sship.log >&2 || true
+      return 1
+    }
+    sleep 1
+  done
+}
+
+# B's expected routes come first, then A's. With only these two clients, exact
+# equality proves both route removal and the absence of accumulation.
+wait_for_route_state() {
+  wait_for_peer_routes client-b "$1"
+  wait_for_peer_routes client "$2"
+  assert_no_pool_route client client-b
+}
+
+wait_for_peer_http() {
+  address=$1
+  code=000
+  for i in $(seq 1 20); do
+    if code=$($compose exec -T client-b curl -sS -m 3 -o /dev/null -w '%{http_code}' \
+      "http://$address:$HTTP_PORT/") && [ "$code" = 200 ]; then
+      return 0
+    fi
+    [ "$i" = 20 ] && {
+      echo "ERROR: peer HTTP did not recover for $address:$HTTP_PORT (last status $code)" >&2
+      $compose exec -T client-b tail -n 60 /tmp/sship.log >&2 || true
+      return 1
+    }
+    sleep 1
+  done
+}
+
 stop_test_services() {
   service=$1
   for name in httpd udp-echo; do
@@ -133,6 +198,8 @@ B_ADDRESS=$(assigned_address client-b)
 [ -n "$A_ADDRESS" ] && [ -n "$B_ADDRESS" ] || { echo "ERROR: missing assigned peer address" >&2; exit 1; }
 [ "$A_ADDRESS" != "$B_ADDRESS" ] || { echo "ERROR: clients share address $A_ADDRESS" >&2; exit 1; }
 echo "registration: client A=$A_ADDRESS, client B=$B_ADDRESS"
+wait_for_route_state "$A_ADDRESS" "$B_ADDRESS"
+echo "routes: both clients have exactly one peer /32 and no $PEER_POOL route"
 
 # 3. Start a loopback-only HTTP service only after both registrations completed.
 $compose exec -T -d client sh -c '
@@ -211,26 +278,50 @@ RESTARTED_A_ADDRESS=$(assigned_address client)
   echo "ERROR: A address changed after restart: $A_ADDRESS -> $RESTARTED_A_ADDRESS" >&2
   exit 1
 }
+wait_for_route_state "$A_ADDRESS" "$B_ADDRESS"
 HTTP_CODE=$($compose exec -T client-b curl -sS -m 10 -o /dev/null -w '%{http_code}' \
   "http://$RESTARTED_A_ADDRESS:$HTTP_PORT/")
 [ "$HTTP_CODE" = 200 ] || { echo "ERROR: HTTP after A restart returned $HTTP_CODE" >&2; exit 1; }
 echo "restart: A reused $A_ADDRESS and served B without another service registration"
 
-# 7. An ordinary reconnect with sharing disabled must unregister the old address.
+# 7. Churn A while B stays connected. Every transition waits for the complete
+# route state, not merely for A's own route to appear or disappear.
+cycle=1
+while [ "$cycle" -le "$CHURN_CYCLES" ]; do
+  stop_client client
+  wait_for_route_state "" ""
+
+  start_client client true
+  CHURNED_A_ADDRESS=$(assigned_address client)
+  [ "$CHURNED_A_ADDRESS" = "$A_ADDRESS" ] || {
+    echo "ERROR: A address changed during churn cycle $cycle: $A_ADDRESS -> $CHURNED_A_ADDRESS" >&2
+    exit 1
+  }
+  wait_for_route_state "$A_ADDRESS" "$B_ADDRESS"
+  wait_for_peer_http "$A_ADDRESS"
+  echo "churn $cycle/$CHURN_CYCLES: offline routes removed; online /32 routes and HTTP recovered"
+  cycle=$((cycle + 1))
+done
+
+# 8. An ordinary reconnect with sharing disabled must unregister the old address
+# while retaining an outbound-only subscription to B.
 stop_client client
+wait_for_route_state "" ""
 start_client client false
+wait_for_route_state "" "$B_ADDRESS"
 if $compose exec -T client-b curl -fsS -m 5 -o /dev/null "http://$A_ADDRESS:$HTTP_PORT/" \
   > /tmp/peer-disabled.out 2>&1; then
   echo "ERROR: B reached A after A disabled peer-sharing" >&2
   exit 1
 fi
-echo "sharing disabled: B could not open the previous A address (expected refusal/reset)"
+echo "sharing disabled: B lost A's /32 and could not open the previous address; A retained B's /32"
 
-# 8. Stop every client, then remove the test-owned services and assert that no
-# TUN pool routes, established SSH sessions, or test service processes remain.
+# 9. Stop every client, then remove the test-owned services and assert that no
+# peer host/pool routes, established SSH sessions, or test service processes remain.
 stop_client client
 stop_client client-b
 stop_test_services client
+wait_for_route_state "" ""
 for service in client client-b; do
   case "$service" in
     client) pid=$CLIENT_A_PID ;;
@@ -241,8 +332,6 @@ for service in client client-b; do
     echo "ERROR: $service client process $pid is still running" >&2
     exit 1
   fi
-  ROUTES=$($compose exec -T "$service" ip route show "$PEER_POOL")
-  [ -z "$ROUTES" ] || { echo "ERROR: $service retained peer route: $ROUTES" >&2; exit 1; }
   SESSIONS=$($compose exec -T "$service" ss -H -tn state established '( dport = :22 )')
   [ -z "$SESSIONS" ] || { echo "ERROR: $service retained SSH session: $SESSIONS" >&2; exit 1; }
 done

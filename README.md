@@ -108,7 +108,6 @@ mode: global                # global | pac
 pac: /etc/sship/proxy.pac  # 本地路径或 https URL，mode=pac 时必填
 stack: dual                 # ipv4 | ipv6 | dual
 peer-sharing: true          # register this client for reverse peer connections
-peer-address-pool: 198.18.0.0/16 # initial CLI peer route hint
 extra-cidr:
   - 192.168.0.0/24
 port: 56788                 # server 环回监听端口，与 server 约定
@@ -131,7 +130,7 @@ Notes:
   readable (`0644`); the systemd unit runs the server under a `DynamicUser`,
   which cannot read a `0600` file.
 - Most config keys can equally be passed as CLI flags
-  (`--ssh-addr`, `--mode`, `--pac`, `--stack`, `--extra-cidr`, `--peer-address-pool`, `--port`, ...).
+  (`--ssh-addr`, `--mode`, `--pac`, `--stack`, `--extra-cidr`, `--port`, ...).
   Exceptions: `log-level` and `ssh.jump` are config-file only — there are no
   `--log-level` or `--ssh-jump` flags.
 
@@ -232,14 +231,35 @@ enabled; there is no user-level ACL or per-service authorization. Set
 inbound sharing. A client with sharing disabled can still access other clients
 that share.
 
-The CLI routes the peer pool through TUN automatically; `--extra-cidr` is not
-needed. Its client-side `peer-address-pool` (YAML or `--peer-address-pool`)
-defaults to `198.18.0.0/16` as an initial route hint. A registered client then
-installs/replaces the route with the pool returned by the server. An
-outbound-only client (`peer-sharing: false`) receives no registration response,
-so when the server uses a custom pool it must configure the same pool itself.
-Android keeps its existing `0.0.0.0/0` full-tunnel route and does not use this
-CLI-only setting.
+Every CLI client, including an outbound-only client with `peer-sharing: false`,
+opens one **outbound** control subscription over its existing SSH/yamux session.
+The server pushes a complete snapshot of all currently online sharing clients
+when the subscription starts and after every sharing-client registration or
+removal. No polling, inbound listener, or per-client pool route is involved. A
+disabled-sharing client requests no address and starts no reverse-flow listener,
+but still receives the same snapshots and can access sharing peers.
+
+The CLI applies only complete, validated snapshots. It installs one exact `/32`
+host route for each online peer, excludes its own address, and removes that
+peer's route when the next snapshot omits it. It never installs
+`198.18.0.0/16` (or another whole-pool route), and `--extra-cidr` is not needed.
+The client-side `peer-address-pool` YAML key and `--peer-address-pool` flag have
+been removed; only the server's setting remains, for address allocation. Custom
+server pools therefore need no duplicate client configuration, including on
+outbound-only clients.
+
+A malformed or interrupted subscription discards partial data and removes routes
+derived from that stream; reconnecting obtains a fresh full snapshot. If a host
+route cannot be added or removed, peer routing remains **degraded** until the
+latest snapshot can be applied. The route manager retries with exponential
+backoff from 1 to 30 seconds until convergence or a newer snapshot, without
+reconnecting or disrupting the ordinary VPN. Closing the client cancels
+retries and removes every host route it owns.
+
+Android keeps its existing `0.0.0.0/0` full-tunnel route (and `::/0` when IPv6 is
+enabled), consumes the same full snapshots, and does not add or remove individual
+peer host routes. The profile's sharing switch still controls only whether local
+loopback services are exposed.
 
 The client saves its stable identity and preferred address per SSH server and
 requests the same address after reconnecting or a server restart. An address
@@ -251,10 +271,11 @@ itself does not persist leases.
 
 Peer addresses are IPv4-only in this version. A client accessing a peer must use
 `stack: ipv4` or `stack: dual`; IPv6-only mode cannot access peer services. The
-built-in PAC proxies the default pool. A custom PAC must return `PROXY` for the
-server's configured peer pool (for example, an `isInNet` rule for
-`198.18.0.0/255.255.0.0`); a `DIRECT` rule for that pool bypasses the tunnel and
-breaks peer access.
+built-in PAC proxies the default pool. A custom PAC, on both CLI and Android,
+must return `PROXY` for the server's configured peer pool (for example, an
+`isInNet` rule for `198.18.0.0/255.255.0.0`); a `DIRECT` rule for that pool
+bypasses the tunnel and breaks peer access even though the CLI's exact `/32`
+route is present.
 
 ### Open local PC browser to visit web via SSH server network
 
@@ -457,9 +478,12 @@ real-client test inside a privileged docker container that gets a real kernel
 TUN device (`/dev/net/tun`), so the Linux TUN/route/resolv.conf code paths are
 exercised in CI without a physical Linux host. Its two-client phase also checks
 automatic peer registration, dynamically started TCP and UDP loopback services,
-address reuse after restart, rejection after sharing is disabled, and cleanup of
-routes, sessions, and test services. `make smoke-test` above remains the way to
-validate against a real external SSH server.
+address reuse after restart, and 20 offline/online cycles. At every churn step it
+requires exact peer `/32` presence or removal, forbids the pool route, and checks
+that routes do not accumulate. Disabled sharing retains outbound access while
+rejecting inbound access; the final phase checks that peer routes, SSH sessions,
+and test service processes/listeners are gone. `make smoke-test` above remains
+the way to validate against a real external SSH server.
 
 ## Architecture
 
