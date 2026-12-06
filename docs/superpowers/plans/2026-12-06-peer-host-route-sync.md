@@ -234,6 +234,7 @@ func testSharedRegistration(t *testing.T, sessionID, clientID string) peerRegist
 }
 ```
 
+```go
 func readOneCompleteSnapshot(t *testing.T, control *registryTestControl) peer.PeerSnapshot {
     t.Helper()
     var result peer.PeerSnapshot
