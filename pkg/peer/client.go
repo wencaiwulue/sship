@@ -127,6 +127,7 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 	request := RegisterRequest{
 		Version: ControlProtocolVersion, ClientID: c.options.ClientID,
 		DisplayName: c.options.DisplayName, PreferredAddress: c.options.PreferredAddress,
+		Share: c.options.Enabled,
 	}
 	if err := request.Validate(); err != nil {
 		status.Err = err

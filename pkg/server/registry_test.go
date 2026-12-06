@@ -26,7 +26,7 @@ func newTestPool(t *testing.T) *addressPool {
 func testRegistration(sessionID, clientID, preferred string, control net.Conn) peerRegistration {
 	return peerRegistration{
 		version: 1, sessionID: sessionID, clientID: clientID, displayName: clientID,
-		preferredAddress: preferred, control: control,
+		preferredAddress: preferred, share: true, control: control,
 	}
 }
 
