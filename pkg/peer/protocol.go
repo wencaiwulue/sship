@@ -120,6 +120,9 @@ func ValidateSnapshotChunk(previous *PeerSnapshot, chunk PeerSnapshot) error {
 		}
 	}
 	if previous != nil {
+		if previous.Complete {
+			return fmt.Errorf("snapshot chunk received after complete chunk")
+		}
 		if previous.Revision != chunk.Revision {
 			return fmt.Errorf("snapshot revision changed from %d to %d", previous.Revision, chunk.Revision)
 		}

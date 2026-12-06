@@ -369,6 +369,13 @@ func TestValidateSnapshotChunkRejectsInvalidSequences(t *testing.T) {
 			chunk: PeerSnapshot{Version: ControlProtocolVersion, Revision: 43, Addresses: []string{"198.18.0.2"}, Complete: true},
 		},
 		{
+			name: "continuation after complete",
+			previous: &PeerSnapshot{
+				Version: ControlProtocolVersion, Revision: 42, Addresses: []string{"198.18.0.1"}, Complete: true,
+			},
+			chunk: PeerSnapshot{Version: ControlProtocolVersion, Revision: 42, Addresses: []string{"198.18.0.2"}, Complete: true},
+		},
+		{
 			name:  "duplicate within chunk",
 			chunk: PeerSnapshot{Version: ControlProtocolVersion, Revision: 42, Addresses: []string{"198.18.0.2", "198.18.0.2"}, Complete: true},
 		},

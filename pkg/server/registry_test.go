@@ -55,6 +55,53 @@ func TestRegistryRegisterAndLookup(t *testing.T) {
 	}
 }
 
+func TestRegistryShareFalseDoesNotAllocateOrPublish(t *testing.T) {
+	registry := newPeerRegistry(context.Background(), newTestPool(t))
+	t.Cleanup(func() { _ = registry.Close() })
+	startWatcher := registry.startWatcher
+	watcherStarts := 0
+	registry.startWatcher = func(run func()) bool {
+		watcherStarts++
+		return startWatcher(run)
+	}
+
+	nonSharingControl, nonSharingPeer := net.Pipe()
+	t.Cleanup(func() {
+		_ = nonSharingControl.Close()
+		_ = nonSharingPeer.Close()
+	})
+	registration := testRegistration("session-1", "client-1", "", nonSharingControl)
+	registration.share = false
+	response, err := registry.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Version != 1 || response.VirtualAddress != "" || response.PeerAddressPool != "198.18.0.0/16" {
+		t.Fatalf("non-sharing response = %#v", response)
+	}
+	if watcherStarts != 0 {
+		t.Fatalf("non-sharing registration started %d watchers", watcherStarts)
+	}
+	if _, ok := registry.Lookup("198.18.0.2"); ok {
+		t.Fatal("non-sharing registration published an address record")
+	}
+
+	sharedControl, sharedPeer := net.Pipe()
+	t.Cleanup(func() { _ = sharedPeer.Close() })
+	shared := testRegistration("session-1", "client-1", "", sharedControl)
+	shared.share = true
+	response, err = registry.Register(shared)
+	if err != nil {
+		t.Fatalf("shared registration after non-sharing request: %v", err)
+	}
+	if response.VirtualAddress != "198.18.0.2" {
+		t.Fatalf("first shared address = %q, want 198.18.0.2", response.VirtualAddress)
+	}
+	if watcherStarts != 1 {
+		t.Fatalf("watcher starts = %d, want only the shared registration", watcherStarts)
+	}
+}
+
 func TestRegistryRejectsInvalidRegistrationAndClosesStream(t *testing.T) {
 	for _, test := range []struct {
 		name   string
