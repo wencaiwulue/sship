@@ -17,8 +17,6 @@ import (
 	"github.com/wencaiwulue/sship/pkg/util"
 )
 
-var addPeerPoolRoutes = tun.AddRoutes
-
 // Connect brings up the VPN: engine.Prepare (SSH, remote DNS, router,
 // tunnel) → TUN + local DNS (CLI bootstrap) → engine.Start (gVisor stack +
 // forwarders) → wait for ctx or tunnel death.
@@ -88,7 +86,7 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
 	}
 	runtime.Network = guard
 	runtime.OnDNSAnswer = newDNSAnswerRouter(device.Name)
-	withPeerPoolRoute(peerOptions, device.Name)
+	setPeerRouteDevice(peerOptions, device.Name)
 	runtime.Peer = peerOptions
 
 	startCalled = true
@@ -104,6 +102,12 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
 	}
 }
 
+// setPeerRouteDevice transfers the discovered TUN name into the options whose
+// route manager is constructed and owned by peer.NewClient during Engine.Start.
+func setPeerRouteDevice(options *peer.Options, device string) {
+	options.RouteDevice = device
+}
+
 func peerOptionsForConfig(cfg *config.ClientConfig) (*peer.Options, error) {
 	serverKey := cfg.SSH.Addr + "\x00" + cfg.SSH.User
 	if cfg.ResetPeerLease {
@@ -111,11 +115,6 @@ func peerOptionsForConfig(cfg *config.ClientConfig) (*peer.Options, error) {
 			return nil, err
 		}
 		cfg.ResetPeerLease = false
-	}
-	// Disabled sharing controls only inbound registration/reverse Accept. Ordinary
-	// outbound yamux flows remain available for reaching other registered peers.
-	if !cfg.PeerSharing {
-		return nil, nil
 	}
 	lease, err := loadPeerLeaseState(serverKey)
 	if err != nil {
@@ -125,62 +124,41 @@ func peerOptionsForConfig(cfg *config.ClientConfig) (*peer.Options, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get hostname for peer registration: %w", err)
 	}
+	options := &peer.Options{
+		Enabled: cfg.PeerSharing, ClientID: lease.ClientID, DisplayName: hostname,
+	}
+	if !cfg.PeerSharing {
+		// Outbound-only clients subscribe without requesting an address or
+		// exposing localhost reverse flows, and never persist an assignment.
+		return options, nil
+	}
+	options.PreferredAddress = lease.PreferredAddress
 	var callbackMu sync.Mutex
 	currentRevision := lease.Revision
-	return &peer.Options{
-		Enabled: true, ClientID: lease.ClientID, DisplayName: hostname, PreferredAddress: lease.PreferredAddress,
-		OnUpdate: func(status peer.Status) {
-			if status.Err != nil {
-				log.Errorf("peer registration failed: %v", status.Err)
-				return
-			}
-			callbackMu.Lock()
-			defer callbackMu.Unlock()
-			if err := savePeerLeaseRevision(serverKey, lease.ClientID, status.Address, currentRevision); err != nil {
-				if !errors.Is(err, errStalePeerLease) {
-					log.Errorf("save peer lease: %v", err)
-				}
-				return
-			}
-			currentRevision++
-			log.Infof("本机虚拟内网地址: %s", status.Address)
-		},
-	}, nil
-}
-
-// withPeerPoolRoute installs the authoritative server pool after registration.
-// Outbound-only clients have no registration callback and retain the initial
-// route installed from ClientConfig.PeerAddressPool by buildTunConf.
-func withPeerPoolRoute(options *peer.Options, tunName string) {
-	if options == nil {
-		return
-	}
-	onUpdate := options.OnUpdate
 	options.OnUpdate = func(status peer.Status) {
-		if status.Err == nil {
-			pool, err := config.ParsePeerAddressPool(status.Pool)
-			if err == nil {
-				err = addPeerPoolRoutes(tunName, tun.Route{Dst: *pool})
-			}
-			if err != nil {
-				log.Warnf("add peer pool route %s: %v", status.Pool, err)
-			}
+		if status.Err != nil {
+			log.Errorf("peer registration failed: %v", status.Err)
+			return
 		}
-		if onUpdate != nil {
-			onUpdate(status)
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		if err := savePeerLeaseRevision(serverKey, lease.ClientID, status.Address, currentRevision); err != nil {
+			if !errors.Is(err, errStalePeerLease) {
+				log.Errorf("save peer lease: %v", err)
+			}
+			return
 		}
+		currentRevision++
+		log.Infof("本机虚拟内网地址: %s", status.Address)
 	}
+	return options, nil
 }
 
 // buildTunConf builds the TUN device config: addresses per stack setting,
 // routes for the configured extra CIDRs and host routes for remote DNS servers.
+// Exact peer host routes are reconciled later from server snapshots.
 func buildTunConf(cfg *config.ClientConfig, servers []string) (tun.Config, error) {
 	var routes []tun.Route
-	pool, err := config.ParsePeerAddressPool(cfg.PeerAddressPool)
-	if err != nil {
-		return tun.Config{}, err
-	}
-	routes = append(routes, tun.Route{Dst: *pool})
 	for _, r := range cfg.ExtraCIDR {
 		_, c, err := net.ParseCIDR(r)
 		if err != nil {

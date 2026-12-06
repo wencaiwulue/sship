@@ -320,7 +320,7 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 				outcome.command.result <- result
 				return result
 			}
-			if options := state.runtime.Peer; options != nil && options.Enabled {
+			if options := state.runtime.Peer; options != nil {
 				state.peer = peer.NewClient(ctx, state.prepared.transport.session, *options)
 				peerDone = state.peer.Done()
 			}

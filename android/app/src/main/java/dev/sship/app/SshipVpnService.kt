@@ -386,6 +386,8 @@ class SshipVpnService : VpnService() {
                     if (effectiveStack != "ipv4") addAddress("efff:ffff:ffff:ffff:ffff:ffff:ffff:8888", 128)
                 }
                 .apply {
+                    // Keep Android's full-tunnel routes. Peer snapshots are read
+                    // without host-route installation (RouteDevice is empty).
                     if (effectiveStack != "ipv6") addRoute("0.0.0.0", 0)
                     if (effectiveStack != "ipv4") addRoute("::", 0)
                 }
@@ -591,7 +593,7 @@ class SshipVpnService : VpnService() {
         setPeerSharing(p.peerSharing)
         setClientID(p.id)
         setDisplayName(p.displayName)
-        setPreferredAddress(p.preferredPeerAddress)
+        setPreferredAddress(if (p.peerSharing) p.preferredPeerAddress else "")
         // dev builds use "latest" → the newest release tag is resolved.
         setVersion("latest")
         // Same value the Builder got: the gVisor link MTU must match the

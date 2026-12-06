@@ -23,12 +23,14 @@ var registrationTimeout = 10 * time.Second
 // the linearization point between Open returning and its outcome publication.
 var openOutcomePublicationHook func()
 
-// Options configures automatic peer registration and localhost reverse flows.
+// Options configures the peer snapshot subscription and optional localhost
+// reverse flows. A nonempty RouteDevice creates a Client-owned route manager.
 type Options struct {
 	Enabled          bool
 	ClientID         string
 	DisplayName      string
 	PreferredAddress string
+	RouteDevice      string
 	OnUpdate         func(Status)
 }
 
@@ -39,16 +41,19 @@ type Status struct {
 	Err     error
 }
 
-// Client supervises one registration, reverse Accept, and all reverse flows.
-// The Engine owns session. Client closes it only to interrupt an actually
-// pending Open when registration is canceled or reaches its deadline.
+// Client supervises one registration, its snapshot reader, optional reverse
+// Accept, and all reverse flows. The Engine owns session. Client closes it only
+// to interrupt an actually pending Open when registration is canceled or times
+// out. Client exclusively owns its PeerRouteManager, when configured.
 type Client struct {
 	session *yamux.Session
 	options Options
 	actor   *lifecycle.Actor
+	routes  *PeerRouteManager
 
-	registrationResult chan bool
+	registrationResult chan registrationResult
 	acceptDone         chan struct{}
+	snapshotDone       chan struct{}
 
 	mu        sync.Mutex
 	closing   bool
@@ -66,8 +71,11 @@ func NewClient(ctx context.Context, session *yamux.Session, options Options) *Cl
 func newClient(ctx context.Context, session *yamux.Session, options Options) *Client {
 	client := &Client{
 		session: session, options: options,
-		registrationResult: make(chan bool, 1), acceptDone: make(chan struct{}),
-		streams: make(map[net.Conn]struct{}),
+		registrationResult: make(chan registrationResult, 1), acceptDone: make(chan struct{}),
+		snapshotDone: make(chan struct{}), streams: make(map[net.Conn]struct{}),
+	}
+	if options.RouteDevice != "" {
+		client.routes = newPeerRouteManager(options.RouteDevice)
 	}
 	client.actor = lifecycle.Start(ctx, "peer-client", client.run)
 	return client
@@ -75,9 +83,6 @@ func newClient(ctx context.Context, session *yamux.Session, options Options) *Cl
 
 func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 	defer func() { _ = c.closeStreams() }()
-	if !c.options.Enabled {
-		return nil
-	}
 	if c.session == nil {
 		c.update(Status{Err: errors.New("nil peer yamux session")})
 		return nil
@@ -85,7 +90,8 @@ func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 	if !actor.Go("peer-registration", func(ctx context.Context) { c.register(ctx, actor) }) {
 		return net.ErrClosed
 	}
-	registrationResult := c.registrationResult
+	registrationResults := c.registrationResult
+	var snapshotDone <-chan struct{}
 	for {
 		// Administrative cancellation wins over a concurrently ready result.
 		if ctx.Err() != nil {
@@ -96,19 +102,34 @@ func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 			return nil
 		case <-c.session.CloseChan():
 			return nil
-		case registered := <-registrationResult:
-			registrationResult = nil
-			if !registered {
+		case result := <-registrationResults:
+			registrationResults = nil
+			if !result.registered {
 				// A failed registration must not expose localhost reverse flows.
 				return nil
 			}
-			if !actor.Go("peer-accept", func(ctx context.Context) { c.accept(ctx, actor) }) {
+			if !actor.Go("peer-snapshot-reader", func(context.Context) {
+				c.readSnapshots(result.control)
+			}) {
 				return net.ErrClosed
 			}
+			snapshotDone = c.snapshotDone
+			if c.options.Enabled {
+				if !actor.Go("peer-accept", func(ctx context.Context) { c.accept(ctx, actor) }) {
+					return net.ErrClosed
+				}
+			}
+		case <-snapshotDone:
+			return nil
 		case <-c.acceptDone:
 			return nil
 		}
 	}
+}
+
+type registrationResult struct {
+	registered bool
+	control    net.Conn
 }
 
 type registrationOpenResult struct {
@@ -119,9 +140,10 @@ type registrationOpenResult struct {
 func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 	status := Status{}
 	registered := false
+	var control net.Conn
 	defer func() {
 		c.update(status)
-		c.registrationResult <- registered
+		c.registrationResult <- registrationResult{registered: registered, control: control}
 	}()
 
 	request := RegisterRequest{
@@ -188,7 +210,7 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 		)
 		return
 	}
-	control := openResult.control
+	control = openResult.control
 	if control == nil {
 		status.Err = errors.New("registration Open returned a nil stream")
 		return
@@ -241,6 +263,9 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 	}
 	status.Address = response.VirtualAddress
 	status.Pool = response.PeerAddressPool
+	if c.options.Enabled {
+		c.routes.SetOwnAddress(response.VirtualAddress)
+	}
 	keepControl = true
 	registered = true
 }
@@ -256,6 +281,43 @@ func registrationStatusError(err error) error {
 func (c *Client) update(status Status) {
 	if c.options.OnUpdate != nil {
 		c.options.OnUpdate(status)
+	}
+}
+
+func (c *Client) readSnapshots(control net.Conn) {
+	defer close(c.snapshotDone)
+	defer func() {
+		// Any malformed chunk or interrupted subscription revokes all routes
+		// derived from the now-untrusted snapshot stream.
+		_ = c.routes.Reconcile(nil)
+	}()
+
+	var previous *PeerSnapshot
+	for {
+		var chunk PeerSnapshot
+		if err := ReadControlMessage(control, &chunk); err != nil {
+			return
+		}
+		if err := ValidateSnapshotChunk(previous, chunk); err != nil {
+			return
+		}
+		if previous == nil {
+			copy := chunk
+			copy.Addresses = append([]string(nil), chunk.Addresses...)
+			previous = &copy
+		} else {
+			previous.Addresses = append(previous.Addresses, chunk.Addresses...)
+			previous.Complete = chunk.Complete
+		}
+		if !chunk.Complete {
+			continue
+		}
+		if c.routes != nil {
+			// The route manager retains its own copy; do not expose the accumulator
+			// that the next snapshot will reuse.
+			_ = c.routes.Reconcile(append([]string(nil), previous.Addresses...))
+		}
+		previous = nil
 	}
 }
 
@@ -337,23 +399,26 @@ func closeClientStream(stream net.Conn) error {
 	return nil
 }
 
-// Done closes after registration, reverse Accept and all owned workers stop.
+// Done closes after registration, snapshot reading, reverse Accept and all
+// owned workers stop.
 func (c *Client) Done() <-chan struct{} { return c.actor.Done() }
 
 // Wait returns the stable terminal peer-client result after Done closes.
 func (c *Client) Wait() error { return c.actor.Wait() }
 
-// Close synchronously closes owned streams and joins registration, Accept and
-// reverse workers. It is idempotent and safe for concurrent callers. If Open is
-// still pending, Close also closes session to release that operation; otherwise
-// session remains open and usable by its owner.
+// Close synchronously closes owned streams, joins registration, snapshot,
+// Accept and reverse workers, then closes the route manager. It is idempotent
+// and safe for concurrent callers. If Open is still pending, Close also closes
+// session to release that operation; otherwise session remains open and usable
+// by its owner.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
 	c.actor.Cancel()
 	closeErr := c.closeStreams()
-	return errors.Join(c.actor.Wait(), closeErr)
+	actorErr := c.actor.Wait()
+	return errors.Join(actorErr, closeErr, c.routes.Close())
 }
 
 var _ io.Closer = (*Client)(nil)

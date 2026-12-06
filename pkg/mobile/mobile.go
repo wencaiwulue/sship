@@ -58,8 +58,9 @@ type MobileConfig struct {
 	// dropped silently by the kernel. The TUN device MTU itself is the
 	// mtu parameter of Start, passed through unchanged.
 	MTU int32
-	// PeerSharing registers this device for reverse connections from other
-	// clients on the same server. The remaining fields identify its lease.
+	// PeerSharing controls reverse connections from other clients on the same
+	// server. Every device subscribes to snapshots; false requests no address and
+	// starts no ReverseHost. The remaining fields identify the subscription.
 	PeerSharing      bool
 	ClientID         string
 	DisplayName      string
@@ -163,8 +164,10 @@ func (e *Engine) Prepare(cfg *MobileConfig, p SocketProtector) (string, error) {
 	}
 	e.peerConfigMu.Lock()
 	e.peerOptions = peer.Options{
-		Enabled: cfg.PeerSharing, ClientID: cfg.ClientID,
-		DisplayName: cfg.DisplayName, PreferredAddress: cfg.PreferredAddress,
+		Enabled: cfg.PeerSharing, ClientID: cfg.ClientID, DisplayName: cfg.DisplayName,
+	}
+	if cfg.PeerSharing {
+		e.peerOptions.PreferredAddress = cfg.PreferredAddress
 	}
 	e.peerConfigMu.Unlock()
 	e.peerAddress.Store("")
@@ -281,8 +284,10 @@ func (e *Engine) Start(fd int32, mtu int32, l EventListener) error {
 			// buffered handoff never holds up its supervised worker.
 			peerUpdates <- status
 		}
-		runtime.Peer = &options
 	}
+	// RouteDevice deliberately remains empty on Android: its full-tunnel VPN
+	// route already covers peers, so valid snapshots are read and discarded.
+	runtime.Peer = &options
 	if err := e.eng.Start(runtime); err != nil {
 		if errors.Is(err, engine.ErrAlreadyStarted) {
 			return errors.Join(err, conn.Close())
