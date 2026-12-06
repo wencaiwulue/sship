@@ -359,9 +359,9 @@ Expected: compile failure because the functions are undefined.
 
 - [ ] **Step 3: Implement validated platform operations**
 
-The shared wrapper validates IPv4 and device name and computes `address/32`. Linux uses replace for idempotent add and del for delete. Darwin/BSD add skips an existing-route error and delete ignores a missing-route error using both the platform exit error and its known text only when the OS provides no sentinel. Windows reuses `winipcfg.LUIDFromIndex`, `AddRoute`, and `DeleteRoute`; ignore `ERROR_OBJECT_ALREADY_EXISTS` on add and both `ERROR_NOT_FOUND` and `ERROR_FILE_NOT_FOUND` on delete.
+The shared wrapper validates IPv4 and device name and computes `address/32`. `AddPeerHostRoute` returns `(installed bool, err error)`. Linux uses non-destructive `ip route add` and `ip route del`. Darwin/BSD use `route add`/`route delete`; a genuine existing-route failure returns `installed=false, nil`, and a missing route delete returns nil. Windows uses `winipcfg.LUIDFromIndex`, `AddRoute` and `DeleteRoute`; `ERROR_OBJECT_ALREADY_EXISTS` returns `installed=false, nil`, while `ERROR_NOT_FOUND` and `ERROR_FILE_NOT_FOUND` make deletion a no-op. Existing foreign routes are never adopted, overwritten or deleted.
 
-Every error wraps the operation, device and host address. `runHostRouteCommand` is a shared injectable variable using `exec.Command(name, args...).Run()` so tests compile on every platform. No command starts a persistent process or goroutine.
+Every error wraps the operation, device and host address. `runHostRouteCommand` is a shared injectable variable whose default uses `exec.CommandContext` with a 10-second timeout, one-second WaitDelay and at most 4096 bytes of diagnostic stderr, so tests compile on every platform and child processes cannot block indefinitely. No command starts a persistent process or goroutine.
 
 - [ ] **Step 4: Verify GREEN, cross-build and commit**
 
