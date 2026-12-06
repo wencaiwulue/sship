@@ -104,6 +104,7 @@ ssh:
 mode: global                # global | pac
 pac: /etc/sship/proxy.pac  # 本地路径或 https URL，mode=pac 时必填
 stack: dual                 # ipv4 | ipv6 | dual
+peer-sharing: true          # 注册本客户端，允许同 server 客户端反向访问
 extra-cidr:
   - 192.168.0.0/24
 port: 56788                 # server 环回监听端口，与 server 约定
@@ -114,6 +115,7 @@ log-level: info
 
 ```yaml
 listen-addr: 127.0.0.1:56788  # 只监听环回，经由 sshd 认证的转发连接可达
+peer-address-pool: 198.18.0.0/16 # 客户端虚拟 IPv4 地址池
 log-level: info
 ```
 
@@ -192,6 +194,57 @@ INFO[0001] you can use VPN now~
 `shExpMatch`）仅在客户端本地完成解析时才会命中。PAC 启动时加载或解析失败
 会直接报错退出（不静默回退全局模式）；运行中单次判定失败时该连接走隧道
 并记 warning。
+
+### 客户端间自动共享 localhost 服务
+
+客户端间共享**默认开启**（`peer-sharing: true`）。正常 VPN 连接启动后，每个
+参与共享的客户端自动注册一次，并获得一个唯一的虚拟 IPv4 地址。server 默认地址池为
+`198.18.0.0/16`，可通过服务端 `peer-address-pool` 修改。CLI 会打印分配到的地址；
+Android 在 **Local peer address** 中显示地址并提供复制操作。
+
+连接到同一 sship server 的其他客户端可通过 `<对端虚拟IP>:<端口>` 访问该客户端
+环回接口上的任意 TCP/UDP 服务。端口不做映射或改写：监听 `127.0.0.1:8080` 的服务，
+通过对端地址的 `8080` 端口访问。注册完成后新启动的服务立即可用，不需要逐服务或
+逐端口再次注册。只暴露该客户端自己的 `127.0.0.1` 服务，**不能**借此访问其 LAN
+中的其他主机，也不会新增公网监听端口。
+
+**信任模型：** 连接到同一 server 的客户端彼此互信。任何此类客户端都能访问已开启
+共享客户端的所有 TCP/UDP 环回端口；不提供用户级 ACL 或逐服务授权。可设置
+`--peer-sharing=false`（YAML：`peer-sharing: false`），或关闭 Android profile 中的
+**Allow clients on this server to access local services** 开关来禁止反向访问本机。关闭共享的
+客户端仍可访问其他已共享的客户端。
+
+每个 CLI 客户端（包括 `peer-sharing: false` 的仅出站客户端）都会通过已有
+SSH/yamux session 建立一条**出站**控制订阅。server 在订阅建立时以及每次共享客户端
+注册或注销后，推送当前所有在线共享客户端的完整快照。无需轮询、入站监听或整池路由。
+关闭共享的客户端不申请地址、不启动反向流监听，但仍接收相同快照并可访问其他共享客户端。
+
+CLI 只应用完整且通过校验的快照：为每个在线对端安装一条精确的 `/32` host route，
+排除自己的地址，并在后续快照不再包含某对端时删除其路由。CLI 绝不安装
+`198.18.0.0/16` 或其他整池路由，也无需配置 `--extra-cidr`。客户端的
+`peer-address-pool` YAML 键和 `--peer-address-pool` 参数已删除；只有 server 保留该配置，
+用于分配地址。因此 server 使用自定义池时，客户端（包括仅出站客户端）无需重复配置地址池。
+
+订阅数据非法或中断时，客户端丢弃未完成的数据并清除由该订阅安装的路由；重连后通过新的
+完整快照恢复。如果 host route 添加或删除失败，对端路由保持 **degraded** 状态，直到最新
+快照可以完整应用。路由管理器按 1 至 30 秒的指数退避持续重试，直到收敛或收到更新的
+快照；此过程不会重连或中断普通 VPN。每次失败都会记录尚未同步的具体地址和错误。其他程序预先安装的
+路由会显示为 degraded，绝不会被覆盖或接管，对端下线及客户端 Close 时也不会删除它。客户端关闭时取消
+重试并删除自己拥有的全部 host route。
+
+Android 保持现有 `0.0.0.0/0` 全隧道路由（启用 IPv6 时还包括 `::/0`），接收并处理相同的
+完整快照，但不增删单独的对端 host route。profile 的共享开关仍只控制是否暴露本机环回服务。
+
+客户端按 SSH server 保存稳定身份和首选地址，在重连或 server 重启后请求原地址。
+地址被占用或不在当前地址池时会拒绝注册，而不会静默换址。CLI 使用
+`--reset-peer-lease` 重置当前 server 对应的客户端身份并申请新地址；Android 使用
+**Reset peer address** 清除该 profile 的首选地址并重新连接申请。server 自身不持久化租约。
+
+本版本的对端地址仅支持 IPv4。访问方客户端必须使用 `stack: ipv4` 或 `stack: dual`；
+IPv6-only 模式不能访问对端服务。内置 PAC 默认让默认地址池走隧道。CLI 和 Android 的自定义
+PAC 都必须让 server 配置的对端地址池返回 `PROXY`（例如针对
+`198.18.0.0/255.255.0.0` 使用 `isInNet` 规则）；若该地址池命中 `DIRECT`，即使 CLI 的精确
+`/32` 路由存在，流量仍会绕过隧道，导致对端访问失败。
 
 ### 打开本地浏览器，然后电脑上所有的流量都是通过 SSH server 访问的
 
@@ -367,8 +420,11 @@ SSHIP_SSH_ADDR=user@host:22 SSHIP_SSH_PASSWORD=xxx make smoke-test
 
 `make smoke-linux` 是自动化的 Linux 版本：在特权 docker 容器内（分配真实内核
 TUN 设备 `/dev/net/tun`）运行同样的真实 client 测试，因此 Linux 的
-TUN/路由/resolv.conf 代码路径可以在 CI 中验证，无需物理 Linux 机器。上面的
-`make smoke-test` 仍然是对接真实外部 SSH server 的验证方式。
+TUN/路由/resolv.conf 代码路径可以在 CI 中验证，无需物理 Linux 机器。双客户端阶段还会验证
+自动对端注册、注册后动态启动的 TCP/UDP 环回服务、重启后的地址恢复，以及 20 次离线/上线循环。
+每次状态变化都检查对端 `/32` 的精确出现或消失、禁止整池路由，并验证路由不会累积。
+关闭共享后保留出站访问能力并拒绝入站访问；最后检查对端路由、SSH 会话以及测试服务进程和
+监听器均已清理。上面的 `make smoke-test` 仍然是对接真实外部 SSH server 的验证方式。
 
 ## 架构
 

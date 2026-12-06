@@ -10,3 +10,4 @@ extra-cidr:
   - 192.168.0.0/24
 port: 56788                 # server 环回监听端口，与 server 约定
 log-level: info
+peer-sharing: true           # 允许同 server 客户端访问本机 localhost 服务；false 仍接收精确对端路由

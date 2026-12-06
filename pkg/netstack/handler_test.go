@@ -308,7 +308,7 @@ func TestPipeYamuxPreservesDelayedResponseAfterLocalEOF(t *testing.T) {
 	}()
 	pipeDone := make(chan struct{})
 	go func() {
-		pipe(appPeer, clientStream)
+		_ = Pipe(appPeer, clientStream)
 		close(pipeDone)
 	}()
 
@@ -734,6 +734,169 @@ func TestHandleStreamDispatches(t *testing.T) {
 	}
 	if string(buf[:n]) != "dispatched" {
 		t.Errorf("got %q", buf[:n])
+	}
+}
+
+func TestReverseNonLoopbackTargetRejectedWithoutDial(t *testing.T) {
+	// Dialing the unspecified IPv4 address reaches the local system. A listener
+	// therefore detects an accidental dial even though this is not loopback.
+	target, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	id := testID("0.0.0.0", uint16(target.Addr().(*net.TCPAddr).Port))
+
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	type policyCall struct {
+		proto byte
+		id    stack.TransportEndpointID
+	}
+	calls := make(chan policyCall, 1)
+	handlerDone := make(chan struct{})
+	go func() {
+		HandleStreamWithPolicy(server, func(proto byte, id stack.TransportEndpointID) error {
+			calls <- policyCall{proto: proto, id: id}
+			return allowLoopbackReverseForTest(proto, id)
+		})
+		close(handlerDone)
+	}()
+
+	_ = client.SetWriteDeadline(time.Now().Add(time.Second))
+	if err := WriteProxyInfo(client, ProtoTCP, id); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected policy rejection to close the stream")
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("policy rejection left the stream handler running")
+	}
+	select {
+	case call := <-calls:
+		if call.proto != ProtoTCP {
+			t.Errorf("policy proto = %#x, want %#x", call.proto, ProtoTCP)
+		}
+		if call.id.LocalAddress.String() != "0.0.0.0" || call.id.LocalPort != id.LocalPort {
+			t.Errorf("policy target = %s:%d, want %s", call.id.LocalAddress, call.id.LocalPort, Target(id))
+		}
+	default:
+		t.Fatal("stream policy was not called")
+	}
+
+	tcpTarget := target.(*net.TCPListener)
+	if err := tcpTarget.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	connection, err := tcpTarget.Accept()
+	if err == nil {
+		_ = connection.Close()
+		t.Fatal("rejected reverse target was dialed")
+	}
+	if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("target Accept error = %v, want timeout", err)
+	}
+}
+
+func allowLoopbackReverseForTest(proto byte, id stack.TransportEndpointID) error {
+	if proto != ProtoTCP && proto != ProtoUDP {
+		return fmt.Errorf("unsupported reverse protocol %d", proto)
+	}
+	if id.LocalPort == 0 || id.LocalAddress.Len() != 4 || !net.IP(id.LocalAddress.AsSlice()).Equal(net.IPv4(127, 0, 0, 1)) {
+		return fmt.Errorf("reverse target must be 127.0.0.1 with a valid port")
+	}
+	return nil
+}
+
+func TestReverseLoopbackTargetAllowed(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	const payload = "reverse loopback request"
+	const response = "reverse loopback response"
+	targetDone := make(chan error, 1)
+	go func() {
+		connection, err := target.Accept()
+		if err != nil {
+			targetDone <- err
+			return
+		}
+		defer connection.Close()
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(connection, got); err != nil {
+			targetDone <- err
+			return
+		}
+		if string(got) != payload {
+			targetDone <- fmt.Errorf("target payload = %q, want %q", got, payload)
+			return
+		}
+		_, err = connection.Write([]byte(response))
+		targetDone <- err
+	}()
+
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	handlerDone := make(chan struct{})
+	go func() {
+		HandleStreamWithPolicy(server, allowLoopbackReverseForTest)
+		close(handlerDone)
+	}()
+	id := testID("127.0.0.1", uint16(target.Addr().(*net.TCPAddr).Port))
+	_ = client.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if err := WriteProxyInfo(client, ProtoTCP, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Write([]byte(payload)); err != nil {
+		t.Fatalf("write loopback payload: %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got := make([]byte, len(response))
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatalf("read loopback response: %v", err)
+	}
+	if string(got) != response {
+		t.Fatalf("loopback response = %q, want %q", got, response)
+	}
+	if err := <-targetDone; err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	select {
+	case <-handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("accepted loopback flow did not finish")
+	}
+}
+
+func TestHandleFlowUnknownProtoClosesStream(t *testing.T) {
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		HandleFlow(server, 0x7f, testID("127.0.0.1", 80))
+		close(done)
+	}()
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Error("expected unknown protocol to close the stream")
+	}
+	_ = client.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("HandleFlow did not return after unknown protocol")
 	}
 }
 

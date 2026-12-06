@@ -21,11 +21,14 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	log "github.com/sirupsen/logrus"
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/engine"
+	"github.com/wencaiwulue/sship/pkg/peer"
 	"github.com/wencaiwulue/sship/pkg/ssh"
 	"github.com/wencaiwulue/sship/pkg/tun"
 )
@@ -55,6 +58,13 @@ type MobileConfig struct {
 	// dropped silently by the kernel. The TUN device MTU itself is the
 	// mtu parameter of Start, passed through unchanged.
 	MTU int32
+	// PeerSharing controls reverse connections from other clients on the same
+	// server. Every device subscribes to snapshots; false requests no address and
+	// starts no ReverseHost. The remaining fields identify the subscription.
+	PeerSharing      bool
+	ClientID         string
+	DisplayName      string
+	PreferredAddress string
 }
 
 // SocketProtector excludes sockets from the VPN. Implemented on the Kotlin
@@ -69,6 +79,9 @@ type SocketProtector interface {
 type EventListener interface {
 	OnConnected()
 	OnDisconnected(reason string)
+	// OnPeerUpdate reports registration status independently of the VPN
+	// lifecycle. Empty address/error strings are valid bindable values.
+	OnPeerUpdate(address string, errorMessage string)
 }
 
 // coreEngine is the mobile wrapper's test seam. Production always uses
@@ -94,6 +107,10 @@ type Engine struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	peerConfigMu sync.RWMutex
+	peerOptions  peer.Options
+	peerAddress  atomic.Value // string; published before OnPeerUpdate
 }
 
 // NewEngine is the gomobile constructor. The created context scopes the
@@ -145,6 +162,15 @@ func (e *Engine) Prepare(cfg *MobileConfig, p SocketProtector) (string, error) {
 		// 0 or negative → the engine's 1500 default (engine.Prepare).
 		MTU: int(cfg.MTU),
 	}
+	e.peerConfigMu.Lock()
+	e.peerOptions = peer.Options{
+		Enabled: cfg.PeerSharing, ClientID: cfg.ClientID, DisplayName: cfg.DisplayName,
+	}
+	if cfg.PeerSharing {
+		e.peerOptions.PreferredAddress = cfg.PreferredAddress
+	}
+	e.peerConfigMu.Unlock()
+	e.peerAddress.Store("")
 	var prot engine.SocketProtector
 	if p != nil {
 		prot = protectorAdapter{p: p}
@@ -190,6 +216,23 @@ func (e *Engine) RemoteIPv6() bool {
 	return e.remoteIPv6
 }
 
+// PeerAddress returns the latest successfully assigned peer address. It is
+// independent of the TUN address and remains empty while registration is
+// pending or after a registration error/reset.
+func (e *Engine) PeerAddress() string {
+	address, _ := e.peerAddress.Load().(string)
+	return address
+}
+
+// ResetPeerLease forgets the current address and preferred lease. Android also
+// clears the durable profile before creating the replacement Engine/session.
+func (e *Engine) ResetPeerLease() {
+	e.peerConfigMu.Lock()
+	e.peerOptions.PreferredAddress = ""
+	e.peerConfigMu.Unlock()
+	e.peerAddress.Store("")
+}
+
 // androidDNSServers filters addresses that would resolve on the phone itself
 // rather than on the SSH server.
 func androidDNSServers(servers []string) (string, error) {
@@ -223,20 +266,42 @@ func (e *Engine) Start(fd int32, mtu int32, l EventListener) error {
 	if err != nil {
 		return err
 	}
-	if err := e.eng.Start(engine.Runtime{TUN: conn}); err != nil {
+	runtime := engine.Runtime{TUN: conn}
+	peerUpdates := make(chan peer.Status, 1)
+	e.peerConfigMu.RLock()
+	options := e.peerOptions
+	e.peerConfigMu.RUnlock()
+	if options.Enabled {
+		options.OnUpdate = func(status peer.Status) {
+			if status.Err != nil {
+				e.peerAddress.Store("")
+				log.Errorf("peer registration failed: %v", status.Err)
+			} else {
+				e.peerAddress.Store(status.Address)
+				log.Infof("local peer address: %s", status.Address)
+			}
+			// peer.Client publishes exactly one terminal registration result. The
+			// buffered handoff never holds up its supervised worker.
+			peerUpdates <- status
+		}
+	}
+	// RouteDevice deliberately remains empty on Android: its full-tunnel VPN
+	// route already covers peers, so valid snapshots are read and discarded.
+	runtime.Peer = &options
+	if err := e.eng.Start(runtime); err != nil {
 		if errors.Is(err, engine.ErrAlreadyStarted) {
 			return errors.Join(err, conn.Close())
 		}
 		return err
 	}
-	e.startEvents(l)
+	e.startEvents(l, peerUpdates)
 	return nil
 }
 
 // startEvents serializes listener publication and publishes OnConnected before
 // Start returns. Stop deliberately does not join this actor: listener callbacks
 // are allowed to call Stop synchronously.
-func (e *Engine) startEvents(listener EventListener) {
+func (e *Engine) startEvents(listener EventListener, peerUpdates <-chan peer.Status) {
 	// Publish OnConnected before Start returns. The inner defer releases Start
 	// even if a listener panics; the event Actor retains panic recovery.
 	connected := make(chan struct{})
@@ -247,15 +312,27 @@ func (e *Engine) startEvents(listener EventListener) {
 				listener.OnConnected()
 			}
 		}()
-		<-e.eng.Done()
-		if listener != nil {
-			reason := "stopped"
-			if err := e.eng.Wait(); err != nil {
-				reason = err.Error()
+		for {
+			select {
+			case status := <-peerUpdates:
+				if listener != nil {
+					errorMessage := ""
+					if status.Err != nil {
+						errorMessage = status.Err.Error()
+					}
+					listener.OnPeerUpdate(status.Address, errorMessage)
+				}
+			case <-e.eng.Done():
+				if listener != nil {
+					reason := "stopped"
+					if err := e.eng.Wait(); err != nil {
+						reason = err.Error()
+					}
+					listener.OnDisconnected(reason)
+				}
+				return nil
 			}
-			listener.OnDisconnected(reason)
 		}
-		return nil
 	})
 	<-connected
 }

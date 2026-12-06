@@ -31,7 +31,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -298,6 +297,7 @@ fun ProfileEditor(
     var pac by rememberSaveable(initial.id) { mutableStateOf(initial.pac) }
     var stack by rememberSaveable(initial.id) { mutableStateOf(initial.stack) }
     var installServer by rememberSaveable(initial.id) { mutableStateOf(initial.installServer) }
+    var peerSharing by rememberSaveable(initial.id) { mutableStateOf(initial.peerSharing) }
     var excludedApps by rememberSaveable(initial.id) {
         mutableStateOf(initial.excludedApps.joinToString(","))
     }
@@ -316,6 +316,7 @@ fun ProfileEditor(
         pac = pac,
         stack = stack,
         installServer = installServer,
+        peerSharing = peerSharing,
         excludedApps = if (excludedApps.isBlank()) emptyList()
         else excludedApps.split(','),
         // An invalid port has its own field error below. Retaining the initial
@@ -494,6 +495,13 @@ fun ProfileEditor(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Auto-install server if absent", modifier = Modifier.weight(1f))
                     Switch(checked = installServer, onCheckedChange = { installServer = it })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Allow clients on this server to access local services",
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(checked = peerSharing, onCheckedChange = { peerSharing = it })
                 }
                 TextButton(onClick = { showAppPicker = !showAppPicker }) {
                     val n = if (excludedApps.isBlank()) 0 else excludedApps.split(',').size

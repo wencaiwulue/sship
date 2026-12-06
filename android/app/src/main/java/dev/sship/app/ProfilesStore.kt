@@ -110,6 +110,35 @@ object ProfilesStore {
         }
     }
 
+    /** Persist an assigned address without replacing unrelated latest edits. */
+    suspend fun mergePreferredPeerAddress(
+        ctx: Context,
+        id: String,
+        expectedGeneration: Long,
+        address: String,
+    ): Result<Profile> {
+        val appCtx = ctx.applicationContext
+        return try {
+            mergePreferredPeerAddressTransaction(appCtx, id, expectedGeneration, address)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /** Clear the lease on the latest profile revision before a fresh connect. */
+    suspend fun resetPeerLease(ctx: Context, id: String): Result<Profile> {
+        val appCtx = ctx.applicationContext
+        return try {
+            resetPeerLeaseTransaction(appCtx, id)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     fun delete(ctx: Context, id: String, onComplete: (Result<Unit>) -> Unit) {
         submit(ctx, onComplete) { appCtx -> deleteTransaction(appCtx, id) }
     }
@@ -175,10 +204,11 @@ object ProfilesStore {
         val previous = _profiles.value.firstOrNull { it.id == p.id }
             ?: return@withLock Result.failure(ProfileNotFoundException(p.id))
         // Compute from the latest list only after taking the transaction lock.
-        // An ordinary editor save cannot erase a pin stored by a background
-        // connection; only the editor's explicit clear action may do so.
+        // An ordinary editor save cannot erase state stored by a background
+        // connection; host-key clearing and peer reset use explicit actions.
         val committed = p.copy(
             hostKeyPin = if (clearHostKeyPin) "" else previous.hostKeyPin,
+            preferredPeerAddress = previous.preferredPeerAddress,
             generation = previous.generation + 1,
         )
         val updated = _profiles.value.map { if (it.id == p.id) committed else it }
@@ -213,6 +243,32 @@ object ProfilesStore {
         // file becomes replaced or eligible for cleanup during this merge.
         commitProfiles(ctx, updated).map { pinned }
     }
+
+    private suspend fun mergePreferredPeerAddressTransaction(
+        ctx: Context,
+        id: String,
+        expectedGeneration: Long,
+        address: String,
+    ): Result<Profile> = mutex.withLock {
+        val latest = _profiles.value.firstOrNull { it.id == id }
+            ?: return@withLock Result.failure(ProfileNotFoundException(id))
+        if (latest.generation != expectedGeneration) {
+            return@withLock Result.failure(ProfileGenerationMismatchException(id))
+        }
+        val assigned = latest.copy(preferredPeerAddress = address, generation = latest.generation + 1)
+        val updated = _profiles.value.map { if (it.id == id) assigned else it }
+        // Selection and current_profile are deliberately untouched.
+        commitProfiles(ctx, updated).map { assigned }
+    }
+
+    private suspend fun resetPeerLeaseTransaction(ctx: Context, id: String): Result<Profile> =
+        mutex.withLock {
+            val latest = _profiles.value.firstOrNull { it.id == id }
+                ?: return@withLock Result.failure(ProfileNotFoundException(id))
+            val cleared = latest.copy(preferredPeerAddress = "", generation = latest.generation + 1)
+            val updated = _profiles.value.map { if (it.id == id) cleared else it }
+            commitProfiles(ctx, updated).map { cleared }
+        }
 
     private suspend fun deleteTransaction(ctx: Context, id: String): Result<Unit> = mutex.withLock {
         val deleted = _profiles.value.firstOrNull { it.id == id }

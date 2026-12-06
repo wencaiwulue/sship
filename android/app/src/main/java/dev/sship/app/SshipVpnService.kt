@@ -32,11 +32,42 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
 
+/** Identity captured by each Go listener; owner comparison is referential. */
+internal class PeerCallbackIdentity(
+    val owner: Any,
+    val profileId: String,
+    val generation: Long,
+)
+
+internal fun isCurrentPeerCallback(
+    current: PeerCallbackIdentity?,
+    callback: PeerCallbackIdentity,
+): Boolean = current != null && current.owner === callback.owner &&
+    current.profileId == callback.profileId && current.generation == callback.generation
+
+internal fun applyPeerStatus(
+    state: VpnState,
+    current: PeerCallbackIdentity?,
+    callback: PeerCallbackIdentity,
+    address: String,
+    error: String,
+): VpnState {
+    if (!isCurrentPeerCallback(current, callback)) {
+        return state
+    }
+    val connected = state as? VpnState.Connected ?: return state
+    return connected.copy(
+        peerAddress = address.ifEmpty { null },
+        peerError = error.ifEmpty { null },
+    )
+}
+
 class SshipVpnService : VpnService() {
 
     companion object {
         const val ACTION_CONNECT = "dev.sship.app.CONNECT"
         const val ACTION_DISCONNECT = "dev.sship.app.DISCONNECT"
+        const val ACTION_RESET_PEER_LEASE = "dev.sship.app.RESET_PEER_LEASE"
         const val EXTRA_PROFILE = "profile"
         private const val CHANNEL_ID = "sship-vpn"
         private const val NOTIFICATION_ID = 1
@@ -76,6 +107,8 @@ class SshipVpnService : VpnService() {
     // Changes only when a Connect/Disconnect cycle is replaced. TOFU updates
     // the mutable profile fields without changing this supersession token.
     private var connectGeneration = 0L
+    private var peerAddress: String? = null
+    private var peerError: String? = null
 
     // Protects the app's own sockets (SSH, PAC-direct) from being routed
     // into the VPN — the classic Android VPN routing loop. gomobile turns
@@ -98,6 +131,10 @@ class SshipVpnService : VpnService() {
 
         override fun onDisconnected(reason: String) {
             scope.launch { handleDisconnect(owner, p, generation, reason) }
+        }
+
+        override fun onPeerUpdate(address: String, errorMessage: String) {
+            scope.launch { handlePeerUpdate(owner, p, generation, address, errorMessage) }
         }
     }
 
@@ -131,6 +168,9 @@ class SshipVpnService : VpnService() {
             ACTION_DISCONNECT -> {
                 scope.launch { disconnect() }
                 return START_NOT_STICKY
+            }
+            ACTION_RESET_PEER_LEASE -> {
+                scope.launch { resetPeerLease() }
             }
             else -> startPersistedConnect()
         }
@@ -206,8 +246,41 @@ class SshipVpnService : VpnService() {
         }
     }
 
+    /** Invalidate old callbacks, clear durable lease state, then reconnect. */
+    private suspend fun resetPeerLease() {
+        Mobile.addLog("app: peer lease reset requested")
+        transitionMutex.withLock {
+            val current = profile ?: return@withLock
+            connectJob?.cancel()
+            val generation = ++connectGeneration
+            engine?.resetPeerLease()
+            teardown()
+            if (generation != connectGeneration) return@withLock
+            val cleared = ProfilesStore.resetPeerLease(applicationContext, current.id).fold(
+                onSuccess = { it },
+                onFailure = {
+                    val reason = "Could not reset local peer address: ${it.message ?: it}"
+                    Mobile.addLog("app: $reason")
+                    VpnController.update(VpnState.Failed(reason))
+                    notify(reason)
+                    return@withLock
+                },
+            )
+            profile = cleared
+            peerAddress = null
+            peerError = null
+            connectJob = scope.launch { connectWithRetry(cleared, generation, resumed = false) }
+        }
+    }
+
     private fun isCurrentCycle(p: Profile, generation: Long): Boolean =
         profile?.id == p.id && connectGeneration == generation
+
+    private fun currentPeerIdentity(): PeerCallbackIdentity? {
+        val owner = engine ?: return null
+        val id = profile?.id ?: return null
+        return PeerCallbackIdentity(owner, id, connectGeneration)
+    }
 
     /**
      * The single reconnect loop. A fresh connect (`resumed = false`) tries
@@ -262,6 +335,8 @@ class SshipVpnService : VpnService() {
      */
     private suspend fun connectOnce(p: Profile, generation: Long): Exception? {
         VpnController.update(VpnState.Preparing(p.displayName))
+        peerAddress = null
+        peerError = null
         val eng = Engine()
         // Publish before the blocking bridge call: disconnect/revoke and a
         // replacement profile must be able to Stop this exact engine. The
@@ -311,6 +386,8 @@ class SshipVpnService : VpnService() {
                     if (effectiveStack != "ipv4") addAddress("efff:ffff:ffff:ffff:ffff:ffff:ffff:8888", 128)
                 }
                 .apply {
+                    // Keep Android's full-tunnel routes. Peer snapshots are read
+                    // without host-route installation (RouteDevice is empty).
                     if (effectiveStack != "ipv6") addRoute("0.0.0.0", 0)
                     if (effectiveStack != "ipv4") addRoute("::", 0)
                 }
@@ -345,7 +422,11 @@ class SshipVpnService : VpnService() {
             eng.start(rawFd, MTU, listenerFor(eng, activeProfile, generation))
             currentCoroutineContext().ensureActive()
             engine = eng
-            VpnController.update(VpnState.Connected(activeProfile.displayName, System.currentTimeMillis()))
+            VpnController.update(
+                VpnState.Connected(
+                    activeProfile.displayName, System.currentTimeMillis(), peerAddress, peerError,
+                ),
+            )
             Mobile.addLog("app: VPN connected")
             notify("Connected · ${activeProfile.displayName}")
             return null
@@ -377,6 +458,63 @@ class SshipVpnService : VpnService() {
             },
             onFailure = { throw it },
         )
+    }
+
+    /** Registration status is peer-only; it never starts VPN teardown/retry. */
+    private suspend fun handlePeerUpdate(
+        owner: Engine,
+        callbackProfile: Profile,
+        generation: Long,
+        address: String,
+        errorMessage: String,
+    ) {
+        val callback = PeerCallbackIdentity(owner, callbackProfile.id, generation)
+        transitionMutex.withLock {
+            if (!isCurrentPeerCallback(currentPeerIdentity(), callback)) return
+            if (errorMessage.isNotEmpty() || address.isEmpty()) {
+                val reason = errorMessage.ifEmpty { "Peer registration returned no address" }
+                peerAddress = null
+                peerError = reason
+                VpnController.update(
+                    applyPeerStatus(VpnController.state.value, currentPeerIdentity(), callback, "", reason),
+                )
+                Mobile.addLog("app: peer registration failed: $reason")
+                return
+            }
+        }
+
+        // Do not display an in-memory-only lease. The merge is atomic and the
+        // generation check prevents a slow callback from overwriting an edit.
+        val saved = ProfilesStore.mergePreferredPeerAddress(
+            applicationContext, callbackProfile.id, callbackProfile.generation, address,
+        )
+        transitionMutex.withLock {
+            if (!isCurrentPeerCallback(currentPeerIdentity(), callback)) return
+            saved.fold(
+                onSuccess = { assigned ->
+                    profile = assigned
+                    peerAddress = address
+                    peerError = null
+                    VpnController.update(
+                        applyPeerStatus(
+                            VpnController.state.value, currentPeerIdentity(), callback, address, "",
+                        ),
+                    )
+                    Mobile.addLog("app: local peer address: $address")
+                },
+                onFailure = { error ->
+                    val reason = "Could not save local peer address: ${error.message ?: error}"
+                    peerAddress = null
+                    peerError = reason
+                    VpnController.update(
+                        applyPeerStatus(
+                            VpnController.state.value, currentPeerIdentity(), callback, "", reason,
+                        ),
+                    )
+                    Mobile.addLog("app: $reason")
+                },
+            )
+        }
     }
 
     /**
@@ -452,6 +590,10 @@ class SshipVpnService : VpnService() {
         setPort(p.port)
         setStack(p.stack)
         setInstallServer(p.installServer)
+        setPeerSharing(p.peerSharing)
+        setClientID(p.id)
+        setDisplayName(p.displayName)
+        setPreferredAddress(if (p.peerSharing) p.preferredPeerAddress else "")
         // dev builds use "latest" → the newest release tag is resolved.
         setVersion("latest")
         // Same value the Builder got: the gVisor link MTU must match the

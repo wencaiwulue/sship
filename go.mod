@@ -3,7 +3,9 @@ module github.com/wencaiwulue/sship
 go 1.26.3
 
 require (
+	github.com/gofrs/flock v0.12.1
 	github.com/google/gopacket v1.1.19
+	github.com/google/uuid v1.6.0
 	github.com/hashicorp/yamux v0.1.2
 	github.com/jackwakefield/gopac v1.0.2
 	github.com/jcmturner/gofork v1.7.6

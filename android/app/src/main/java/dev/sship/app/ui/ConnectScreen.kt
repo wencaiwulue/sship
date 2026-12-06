@@ -6,7 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,7 +31,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -46,6 +49,7 @@ import org.json.JSONObject
 @Composable
 fun ConnectScreen() {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val state by VpnController.state.collectAsStateWithLifecycle()
     val profiles by ProfilesStore.profiles.collectAsStateWithLifecycle()
     val currentId by ProfilesStore.currentId.collectAsStateWithLifecycle()
@@ -113,6 +117,30 @@ fun ConnectScreen() {
         connected?.let {
             val minutes = (now - it.since).coerceAtLeast(0) / 60_000
             Text("$minutes min", fontSize = 14.sp)
+            it.peerAddress?.let { address ->
+                Spacer(Modifier.height(8.dp))
+                Text("Local peer address: $address", style = MaterialTheme.typography.bodyMedium)
+            }
+            it.peerError?.let { error ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Peer sharing error: $error",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            if (it.peerAddress != null || it.peerError != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    it.peerAddress?.let { address ->
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(address)) }) {
+                            Text("Copy")
+                        }
+                    }
+                    OutlinedButton(onClick = { VpnController.resetPeerLease(context) }) {
+                        Text("Reset peer address")
+                    }
+                }
+            }
         }
 
         current?.let {

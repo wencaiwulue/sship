@@ -22,6 +22,12 @@ const halfCloseGraceTimeout = 30 * time.Second
 // HandleStream reads the stream header and dispatches to the TCP/UDP handler.
 // Called by the server's yamux accept loop.
 func HandleStream(stream net.Conn) {
+	HandleStreamWithPolicy(stream, func(byte, stack.TransportEndpointID) error { return nil })
+}
+
+// HandleStreamWithPolicy takes ownership of stream, validates its header with
+// policy, and dispatches accepted flows. It closes stream before returning.
+func HandleStreamWithPolicy(stream net.Conn, policy func(byte, stack.TransportEndpointID) error) {
 	defer stream.Close()
 	proto, id, err := ReadProxyInfo(stream)
 	if err != nil {
@@ -30,13 +36,24 @@ func HandleStream(stream net.Conn) {
 	}
 	log.Debugf("[SRV] proto=%d local=%s:%d remote=%s:%d",
 		proto, id.LocalAddress, id.LocalPort, id.RemoteAddress, id.RemotePort)
+	if err := policy(proto, id); err != nil {
+		log.Debugf("[SRV] rejected stream: %v", err)
+		return
+	}
+	HandleFlow(stream, proto, id)
+}
+
+// HandleFlow dispatches a stream whose proxy header has already been consumed.
+// Unknown protocols are rejected and their streams closed.
+func HandleFlow(stream net.Conn, proto byte, id stack.TransportEndpointID) {
 	switch proto {
 	case ProtoTCP:
 		HandleTCPStream(stream, id)
 	case ProtoUDP:
 		HandleUDPStream(stream, id)
 	default:
-		log.Warnf("[SRV] unknown protocol byte %#x", proto)
+		log.Warnf("unknown protocol byte %#x", proto)
+		_ = stream.Close()
 	}
 }
 
@@ -112,6 +129,11 @@ func handleUDPStream(stream net.Conn, udpConn net.Conn) {
 			return
 		}
 	}
+}
+
+// Pipe copies both directions, preserving TCP half-close semantics.
+func Pipe(a, b net.Conn) error {
+	return pipe(a, b)
 }
 
 // pipe copies both directions, preserving half-close semantics. A clean EOF

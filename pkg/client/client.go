@@ -5,19 +5,55 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
 	"github.com/wencaiwulue/sship/pkg/config"
 	"github.com/wencaiwulue/sship/pkg/engine"
+	"github.com/wencaiwulue/sship/pkg/peer"
 	"github.com/wencaiwulue/sship/pkg/tun"
 	"github.com/wencaiwulue/sship/pkg/util"
 )
 
-// Connect brings up the VPN: engine.Prepare (SSH, remote DNS, router,
+var (
+	runClientSession               = connectSession
+	peerSubscriptionReconnectDelay = time.Second
+)
+
+// Connect runs CLI sessions until ordinary success/failure or cancellation. A
+// post-registration subscription failure gets a fresh Engine, registration and
+// full snapshot; all other failures retain the existing terminal behavior.
+func Connect(ctx context.Context, cfg *config.ClientConfig) error {
+	for {
+		err := runClientSession(ctx, cfg)
+		if !errors.Is(err, peer.ErrPeerSubscription) {
+			return err
+		}
+		log.Warnf("peer subscription interrupted; reconnecting: %v", err)
+		timer := time.NewTimer(peerSubscriptionReconnectDelay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// connectSession brings up the VPN: engine.Prepare (SSH, remote DNS, router,
 // tunnel) → TUN + local DNS (CLI bootstrap) → engine.Start (gVisor stack +
 // forwarders) → wait for ctx or tunnel death.
-func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
+func connectSession(ctx context.Context, cfg *config.ClientConfig) (result error) {
+	peerOptions, err := peerOptionsForConfig(cfg)
+	if err != nil {
+		return err
+	}
+
 	e := engine.New()
 	engineConfig := engine.Config{
 		SSH: cfg.SSH, Mode: cfg.Mode, PAC: cfg.PAC, Port: cfg.Port,
@@ -78,6 +114,8 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
 	}
 	runtime.Network = guard
 	runtime.OnDNSAnswer = newDNSAnswerRouter(device.Name)
+	setPeerRouteDevice(peerOptions, device.Name)
+	runtime.Peer = peerOptions
 
 	startCalled = true
 	if err := e.Start(runtime); err != nil {
@@ -92,8 +130,61 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
 	}
 }
 
+// setPeerRouteDevice transfers the discovered TUN name into the options whose
+// route manager is constructed and owned by peer.NewClient during Engine.Start.
+func setPeerRouteDevice(options *peer.Options, device string) {
+	options.RouteDevice = device
+}
+
+func peerOptionsForConfig(cfg *config.ClientConfig) (*peer.Options, error) {
+	serverKey := cfg.SSH.Addr + "\x00" + cfg.SSH.User
+	if cfg.ResetPeerLease {
+		if err := resetPeerLease(serverKey); err != nil {
+			return nil, err
+		}
+		cfg.ResetPeerLease = false
+	}
+	lease, err := loadPeerLeaseState(serverKey)
+	if err != nil {
+		return nil, err
+	}
+	hostname, err := os.Hostname()
+	if err != nil {
+		return nil, fmt.Errorf("get hostname for peer registration: %w", err)
+	}
+	options := &peer.Options{
+		Enabled: cfg.PeerSharing, ClientID: lease.ClientID, DisplayName: hostname,
+	}
+	if !cfg.PeerSharing {
+		// Outbound-only clients subscribe without requesting an address or
+		// exposing localhost reverse flows, and never persist an assignment.
+		return options, nil
+	}
+	options.PreferredAddress = lease.PreferredAddress
+	var callbackMu sync.Mutex
+	currentRevision := lease.Revision
+	options.OnUpdate = func(status peer.Status) {
+		if status.Err != nil {
+			log.Errorf("peer registration failed: %v", status.Err)
+			return
+		}
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		if err := savePeerLeaseRevision(serverKey, lease.ClientID, status.Address, currentRevision); err != nil {
+			if !errors.Is(err, errStalePeerLease) {
+				log.Errorf("save peer lease: %v", err)
+			}
+			return
+		}
+		currentRevision++
+		log.Infof("本机虚拟内网地址: %s", status.Address)
+	}
+	return options, nil
+}
+
 // buildTunConf builds the TUN device config: addresses per stack setting,
 // routes for the configured extra CIDRs and host routes for remote DNS servers.
+// Exact peer host routes are reconciled later from server snapshots.
 func buildTunConf(cfg *config.ClientConfig, servers []string) (tun.Config, error) {
 	var routes []tun.Route
 	for _, r := range cfg.ExtraCIDR {
