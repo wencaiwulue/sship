@@ -253,8 +253,11 @@ derived from that stream; reconnecting obtains a fresh full snapshot. If a host
 route cannot be added or removed, peer routing remains **degraded** until the
 latest snapshot can be applied. The route manager retries with exponential
 backoff from 1 to 30 seconds until convergence or a newer snapshot, without
-reconnecting or disrupting the ordinary VPN. Closing the client cancels
-retries and removes every host route it owns.
+reconnecting or disrupting the ordinary VPN. Every failed attempt logs the exact
+unsynced addresses and errors. A pre-existing route installed by another program
+is reported as degraded, is never adopted or overwritten, and is not deleted on
+peer removal or client Close. Closing the client cancels retries and removes
+every host route it owns.
 
 Android keeps its existing `0.0.0.0/0` full-tunnel route (and `::/0` when IPv6 is
 enabled), consumes the same full snapshots, and does not add or remove individual

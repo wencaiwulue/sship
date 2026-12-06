@@ -96,11 +96,14 @@ YAML/CLI 配置及所有整池路由均已删除；server 配置仅用于分配�
 `0.0.0.0/0` 全隧道路由（IPv6 另有 `::/0`），读取并校验相同快照，但明确不使用
 PeerRouteManager。
 
-路由添加或删除失败会使对端路由保持 degraded；Reconcile 向调用方返回受影响地址及错误。
-添加失败不进入 owned；删除失败仍保留 owned。manager 按 1 至 30 秒指数退避重试最新目标快照，
+路由添加或删除失败会使对端路由保持 degraded；Reconcile 向调用方返回受影响地址及错误，且每次尝试
+（包括退避重试）都会记录尚未同步的具体地址和错误。添加失败不进入 owned；删除失败仍保留 owned。
+其他程序预先安装的路由返回 installed=false，并产生 existing-route degraded 诊断；该路由绝不会被覆盖、接管，
+也不会在对端下线或 Close 时被删除。manager 按 1 至 30 秒指数退避重试最新目标快照，
 新快照替代旧重试状态，
 且重试不会重连或中断普通 VPN。分片非法、EOF 或订阅中断会丢弃部分数据并清除来自该订阅的
-路由；重连后的新订阅通过完整快照重建状态。peer.Client.Close 先等待其工作协程退出，再由
+路由，再以 `ErrPeerSubscription` 终止 Engine；CLI/Android 现有外层重连会建立新注册并通过初始完整快照
+重建状态。主动 Close 和首次注册拒绝保持非 fatal。peer.Client.Close 先等待其工作协程退出，再由
 PeerRouteManager.Close 取消重试、删除全部 owned 路由，并同步等待路由 actor 退出。
 
 PeerSession 区分控制流与普通流，并在 session 关闭时注销共享租约。对于地址池内目标，它向
@@ -111,7 +114,8 @@ Registry 查询目标 session；租约不存在时直接拒绝，绝不退化为
 新启动的服务无需再次注册，端口保持不变，LAN 或非环回目标均被拒绝。
 
 连接到同一 server 的所有客户端属于同一信任域，不提供用户级 ACL。注册流或 session 关闭会
-撤销租约并关闭相关 Relay。SnapshotWriter 会解除阻塞 I/O、关闭控制流并等待 writer 退出；
+撤销租约并关闭相关 Relay。Registry 还监督每个 SnapshotWriter：写入错误或 panic 会通过异步精确 entry
+事件撤销注册、关闭控制流、释放租约并广播新的完整快照，不会同步回调或自我等待。SnapshotWriter 会解除阻塞 I/O、关闭控制流并等待 writer 退出；
 Relay 与 ReverseHost 关闭时关闭其 stream 并等待复制协程退出。正常 TCP 半关闭及 UDP 分帧、
 空闲超时行为保持不变。
 

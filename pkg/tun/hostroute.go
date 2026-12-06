@@ -43,6 +43,17 @@ var runHostRouteCommand = func(name string, args ...string) error {
 	return runHostRouteCommandWithTimeouts(hostRouteCommandTimeout, hostRouteCommandWaitDelay, name, args...)
 }
 
+func runAddPeerHostRouteCommand(name string, args ...string) (bool, error) {
+	err := runHostRouteCommand(name, args...)
+	if existingPeerHostRouteError(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func runHostRouteCommandWithTimeouts(timeout, waitDelay time.Duration, name string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -60,16 +71,19 @@ func runHostRouteCommandWithTimeouts(timeout, waitDelay time.Duration, name stri
 	return nil
 }
 
-// AddPeerHostRoute installs an exact IPv4 host route on deviceName.
-func AddPeerHostRoute(deviceName string, address net.IP) error {
+// AddPeerHostRoute installs an exact IPv4 host route on deviceName. It returns
+// installed=false without error when a foreign route already exists; callers
+// must not adopt or later delete that route.
+func AddPeerHostRoute(deviceName string, address net.IP) (installed bool, err error) {
 	host, err := validatedPeerHostRoute(deviceName, address)
 	if err != nil {
-		return wrapPeerHostRouteError("add", deviceName, address, err)
+		return false, wrapPeerHostRouteError("add", deviceName, address, err)
 	}
-	if err := addPeerHostRoute(deviceName, host); err != nil {
-		return wrapPeerHostRouteError("add", deviceName, address, err)
+	installed, err = addPeerHostRoute(deviceName, host)
+	if err != nil {
+		return false, wrapPeerHostRouteError("add", deviceName, address, err)
 	}
-	return nil
+	return installed, nil
 }
 
 // DeletePeerHostRoute removes an exact IPv4 host route from deviceName.

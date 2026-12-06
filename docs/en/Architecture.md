@@ -117,18 +117,26 @@ its `0.0.0.0/0` full-tunnel route (plus `::/0` for IPv6), reads and validates th
 same snapshots, and intentionally has no PeerRouteManager.
 
 A route add/delete failure leaves peer routing degraded; Reconcile returns the
-affected addresses and errors to its caller. Failed additions do not become
-owned; failed deletions remain owned. The manager retries the latest desired
+affected addresses and errors to its caller, and every attempt (including
+backoff retries) logs those exact unsynced addresses and errors. Failed additions
+do not become owned; failed deletions remain owned. A pre-existing foreign route
+returns installed=false, is surfaced as an existing-route degradation, and is
+never overwritten, adopted, or deleted during peer removal or Close. The manager retries the latest desired
 snapshot with exponential backoff from 1
 to 30 seconds. A newer snapshot replaces stale retry state, and these retries do
 not reconnect or interrupt the ordinary VPN. Malformed chunks, EOF, or a broken
-subscription discard partial data and clear routes derived from that stream; a
-fresh subscription after reconnect rebuilds state from a complete snapshot.
+subscription discard partial data and clear routes derived from that stream, then
+terminate Engine with `ErrPeerSubscription`; the normal CLI/Android outer reconnect
+creates a fresh registration and rebuilds state from its initial complete snapshot.
+Intentional Close and initial registration rejection remain nonfatal.
 peer.Client.Close joins its workers before PeerRouteManager.Close cancels
 retries, deletes all owned routes, and synchronously joins the route actor.
 
 PeerSession separates control streams from ordinary flows and unregisters a
-sharing lease when the session closes. For a pool destination, it asks Registry
+sharing lease when the session closes. Registry also supervises every
+SnapshotWriter: a write error or panic asynchronously revokes that exact entry,
+closes its control stream, releases its lease, and broadcasts the resulting full
+snapshot without a synchronous callback or self-join. For a pool destination, it asks Registry
 for the target session; an absent lease is rejected and never falls back to
 ordinary server egress. For each peer flow, Relay opens a reverse stream on the
 target's existing outbound yamux session, rewrites the destination to the same

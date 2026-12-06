@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
@@ -17,10 +18,37 @@ import (
 	"github.com/wencaiwulue/sship/pkg/util"
 )
 
-// Connect brings up the VPN: engine.Prepare (SSH, remote DNS, router,
+var (
+	runClientSession               = connectSession
+	peerSubscriptionReconnectDelay = time.Second
+)
+
+// Connect runs CLI sessions until ordinary success/failure or cancellation. A
+// post-registration subscription failure gets a fresh Engine, registration and
+// full snapshot; all other failures retain the existing terminal behavior.
+func Connect(ctx context.Context, cfg *config.ClientConfig) error {
+	for {
+		err := runClientSession(ctx, cfg)
+		if !errors.Is(err, peer.ErrPeerSubscription) {
+			return err
+		}
+		log.Warnf("peer subscription interrupted; reconnecting: %v", err)
+		timer := time.NewTimer(peerSubscriptionReconnectDelay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// connectSession brings up the VPN: engine.Prepare (SSH, remote DNS, router,
 // tunnel) → TUN + local DNS (CLI bootstrap) → engine.Start (gVisor stack +
 // forwarders) → wait for ctx or tunnel death.
-func Connect(ctx context.Context, cfg *config.ClientConfig) (result error) {
+func connectSession(ctx context.Context, cfg *config.ClientConfig) (result error) {
 	peerOptions, err := peerOptionsForConfig(cfg)
 	if err != nil {
 		return err

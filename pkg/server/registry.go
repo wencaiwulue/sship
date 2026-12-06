@@ -54,6 +54,7 @@ const (
 	registrySubscribe
 	registryUnregister
 	registryWatcherUnregister
+	registryWriterUnregister
 	registryLookup
 	registryCurrentSnapshot
 )
@@ -64,6 +65,7 @@ type registryCommand struct {
 	sessionID    string
 	address      string
 	entry        *registryEntry
+	cause        error
 	reply        chan registryReply
 }
 
@@ -349,6 +351,11 @@ func (r *PeerRegistry) serve() (err error) {
 				command.reply <- registryReply{err: r.unregister(state, entry)}
 			case registryWatcherUnregister:
 				state.backgroundErr = errors.Join(state.backgroundErr, r.unregister(state, command.entry))
+			case registryWriterUnregister:
+				if state.bySession[command.entry.record.sessionID] == command.entry {
+					writerErr := fmt.Errorf("snapshot writer for session %q: %w", command.entry.record.sessionID, command.cause)
+					state.backgroundErr = errors.Join(state.backgroundErr, writerErr, r.unregister(state, command.entry))
+				}
 			case registryLookup:
 				entry, ok := state.byAddress[command.address]
 				var record peerRecord
@@ -468,6 +475,9 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 		return RegisterResponse{}, errors.New("registry control watcher startup failed")
 	}
 	entry.writer = newSnapshotWriter(r.ctx, registration.control)
+	if err := r.superviseSnapshotWriter(state, entry, watcherFatal); err != nil {
+		return RegisterResponse{}, err
+	}
 	state.revision++
 	snapshot := currentRegistrySnapshot(state)
 	entry.writer.Offer(snapshot)
@@ -548,6 +558,9 @@ func (r *PeerRegistry) subscribe(state *registryState, registration peerRegistra
 		return errors.New("registry control watcher startup failed")
 	}
 	entry.writer = newSnapshotWriter(r.ctx, registration.control)
+	if err := r.superviseSnapshotWriter(state, entry, watcherFatal); err != nil {
+		return err
+	}
 	entry.writer.Offer(currentRegistrySnapshot(state))
 	registrationDone = true
 	return nil
@@ -566,6 +579,46 @@ func broadcastRegistrySnapshot(state *registryState, snapshot PeerSnapshot, excl
 	for _, entry := range state.bySession {
 		if entry != exclude && entry.writer != nil {
 			entry.writer.Offer(snapshot)
+		}
+	}
+}
+
+func (r *PeerRegistry) superviseSnapshotWriter(state *registryState, entry *registryEntry, fatal chan<- error) (err error) {
+	state.watchers.Add(1)
+	started := false
+	defer func() {
+		if !started {
+			state.watchers.Done()
+		}
+	}()
+	started = r.startWatcher(func() {
+		r.watchSnapshotWriter(entry, &state.watchers, fatal)
+	})
+	if !started {
+		return errors.New("registry snapshot writer watcher startup failed")
+	}
+	return nil
+}
+
+func (r *PeerRegistry) watchSnapshotWriter(entry *registryEntry, watchers *sync.WaitGroup, fatal chan<- error) {
+	defer watchers.Done()
+	defer func() {
+		if value := recover(); value != nil {
+			select {
+			case fatal <- newRegistryPanic("registry-snapshot-writer-watcher", value):
+			case <-r.ctx.Done():
+			}
+		}
+	}()
+
+	<-entry.writer.actor.Done()
+	if r.ctx.Err() != nil {
+		return
+	}
+	if err := entry.writer.actor.Wait(); err != nil {
+		select {
+		case r.commands <- registryCommand{kind: registryWriterUnregister, entry: entry, cause: err}:
+		case <-r.ctx.Done():
 		}
 	}
 }

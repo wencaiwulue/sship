@@ -987,6 +987,7 @@ type enginePeerFixture struct {
 	serverConn      net.Conn
 	requests        chan peer.RegisterRequest
 	statuses        chan peer.Status
+	controls        chan net.Conn
 	ordinaryStreams chan net.Conn
 	serverErrors    chan error
 	serverDone      chan struct{}
@@ -1002,6 +1003,7 @@ func newEnginePeerFixture(t *testing.T, options peer.Options, response peer.Regi
 		guard:           &recordingGuard{},
 		requests:        make(chan peer.RegisterRequest, 1),
 		statuses:        make(chan peer.Status, 4),
+		controls:        make(chan net.Conn, 1),
 		ordinaryStreams: make(chan net.Conn, 1),
 		serverErrors:    make(chan error, 4),
 		serverDone:      make(chan struct{}),
@@ -1092,6 +1094,7 @@ func (f *enginePeerFixture) serveRegistration(response peer.RegisterResponse) {
 		return
 	}
 	if response.Error == nil {
+		f.controls <- control
 		_, _ = io.Copy(io.Discard, control)
 		_ = control.Close()
 		return
@@ -1174,6 +1177,47 @@ func TestEnginePeerRegistrationFailureKeepsOrdinaryVPNRunning(t *testing.T) {
 	}
 	if err := fixture.engine.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestEnginePeerControlOnlyInterruptionTerminatesForReconnect(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	fixture := newEnginePeerFixture(t, peer.Options{Enabled: false, ClientID: "control-only"}, peer.RegisterResponse{
+		Version: peer.ControlProtocolVersion, PeerAddressPool: "198.18.0.0/16",
+	})
+	select {
+	case status := <-fixture.statuses:
+		if status.Err != nil {
+			t.Fatalf("registration status = %+v", status)
+		}
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake server: %v", err)
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("registration did not complete")
+	}
+	var control net.Conn
+	select {
+	case control = <-fixture.controls:
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("server did not publish its accepted control stream")
+	}
+	if fixture.clientSession.IsClosed() {
+		t.Fatal("fixture session closed before control-only interruption")
+	}
+	if err := control.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-fixture.engine.Done():
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("control-only EOF did not terminate Engine for normal reconnect")
+	}
+	if err := fixture.engine.Wait(); !errors.Is(err, peer.ErrPeerSubscription) {
+		t.Fatalf("Wait = %v, want peer.ErrPeerSubscription", err)
+	}
+	if !fixture.tun.isClosed() || !fixture.clientSession.IsClosed() || fixture.guard.restores.Load() != 1 {
+		t.Fatalf("subscription failure cleanup incomplete: tun=%v session=%v restores=%d",
+			fixture.tun.isClosed(), fixture.clientSession.IsClosed(), fixture.guard.restores.Load())
 	}
 }
 

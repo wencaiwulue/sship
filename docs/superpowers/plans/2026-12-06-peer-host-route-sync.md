@@ -289,7 +289,7 @@ Add event-loop-owned maps for subscriptions and shared records. `Subscribe` vali
 
 On shared registration/unregister, increment the revision once, build a sorted address list and call `Offer` on every other active subscriber. Do not increment for subscription-only join/leave. Offering is nonblocking and slow clients cannot delay the event loop.
 
-Unregister removes the shared record and/or subscriber, closes its writer/control, releases any address, and preserves the existing `NextRevocation` relay cleanup. Stale watcher events use exact entry identity. Close rejects new work, closes all writers, joins them and retains cleanup errors.
+Unregister removes the shared record and/or subscriber, closes its writer/control, releases any address, and preserves the existing `NextRevocation` relay cleanup. A separate tracked watcher observes each writer's actor completion and asynchronously sends exact-entry revocation on write error/panic, then broadcasts the new full snapshot. Stale watcher events use exact entry identity. Close rejects new work, closes all writers, joins them and retains cleanup errors.
 
 - [ ] **Step 4: Wire share-aware PeerSession control**
 
@@ -318,14 +318,14 @@ git commit -m "feat: broadcast online peer snapshots" -m "Co-Authored-By: Kimi <
 - Create: `pkg/tun/hostroute_test.go`
 
 **Interfaces:**
-- Produces: `AddPeerHostRoute(deviceName string, address net.IP) error` and `DeletePeerHostRoute(deviceName string, address net.IP) error`.
+- Produces: `AddPeerHostRoute(deviceName string, address net.IP) (installed bool, err error)` and `DeletePeerHostRoute(deviceName string, address net.IP) error`. Existing foreign routes return `installed=false, err=nil` and are never adopted.
 - Produces: test seams `runHostRouteCommand` on command-based platforms and `deleteWindowsPeerRoute` on Windows.
 
 - [ ] **Step 1: Write failing validation and command tests**
 
 Reject nil/non-IPv4 addresses and empty device names. Verify exact commands and that deleting a missing route is a no-op when the command reports absence:
 
-- Linux add: `ip route replace 198.18.0.2/32 dev tun0`
+- Linux add: `ip route add 198.18.0.2/32 dev tun0` (never `replace`; an existing route returns installed=false)
 - Linux delete: `ip route del 198.18.0.2/32 dev tun0`
 - Darwin add: `route -n add -host 198.18.0.2 -interface tun0`
 - Darwin delete: `route -n delete -host 198.18.0.2 -interface tun0`
@@ -467,7 +467,7 @@ Expected: compile failure for PeerRouteManager.
 
 Keep `owned`, latest desired set and retry state in the actor event loop. `SetOwnAddress` stores the currently registered address and Reconcile always excludes it. Reconcile validates the full set, computes differences, adds new routes before deleting removed routes, and updates owned only after each successful operation. `Close` cancels pending retry, deletes every owned route, joins all errors and waits for the actor.
 
-Use an actor-owned timer with delays 1, 2, 4, 8, 16 and 30 seconds, then 30 seconds repeatedly. New snapshots cancel and replace the timer. On subscription interruption, Reconcile with an empty set so all owned routes are deleted. Only managed host routes are ever deleted.
+Use a `lifecycle.Actor`-owned event loop and timer with delays 1, 2, 4, 8, 16 and 30 seconds, then 30 seconds repeatedly. Add/delete panics become terminal `lifecycle.PanicError` results and release pending Reconcile/Close callers. New snapshots cancel and replace the timer. On subscription interruption, Reconcile with an empty set so all owned routes are deleted. Only routes for which Add returned installed=true are ever owned or deleted; installed=false produces a degraded existing-route error.
 
 - [ ] **Step 4: Verify GREEN and commit**
 
@@ -516,7 +516,7 @@ Expected: compile failure for the new subscription/options behavior.
 
 Send `Share: options.Enabled` in the registration request. A successful share=false response is valid with an empty address. Start ReverseHost only when enabled; start the snapshot reader for every successful control stream.
 
-The reader uses `ValidateSnapshotChunk`, accumulates until complete and calls RouteManager.Reconcile with a defensive copy. After a successful shared registration, call `SetOwnAddress(response.VirtualAddress)` before starting the reader; share=false leaves it empty. Nil RouteDevice discards valid snapshots. Reader error/EOF reconciles an empty set before returning. Close closes the control stream, joins the reader and then closes RouteManager. Registration errors still leave the ordinary Engine Running state untouched.
+The reader uses `ValidateSnapshotChunk`, accumulates until complete and calls RouteManager.Reconcile with a defensive copy. After a successful shared registration, call `SetOwnAddress(response.VirtualAddress)` before starting the reader; share=false leaves it empty. Nil RouteDevice discards valid snapshots. Reader error/EOF reconciles an empty set before returning a distinguished `ErrPeerSubscription`; Engine shuts down with that cause and the CLI/Android outer reconnect creates a fresh session. Intentional Close remains nil. Close closes the control stream, joins the reader and then closes RouteManager. Initial registration errors still leave the ordinary Engine Running state untouched.
 
 - [ ] **Step 4: Remove client pool configuration and migrate callers**
 

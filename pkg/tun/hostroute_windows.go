@@ -11,19 +11,27 @@ import (
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
+var addWindowsPeerRoute = func(luid winipcfg.LUID, destination netip.Prefix, nextHop netip.Addr, metric uint32) error {
+	return luid.AddRoute(destination, nextHop, metric)
+}
+
 var deleteWindowsPeerRoute = func(luid winipcfg.LUID, destination netip.Prefix, nextHop netip.Addr) error {
 	return luid.DeleteRoute(destination, nextHop)
 }
 
-func addPeerHostRoute(deviceName string, host netip.Prefix) error {
+func addPeerHostRoute(deviceName string, host netip.Prefix) (bool, error) {
 	luid, err := windowsPeerRouteLUID(deviceName)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := luid.AddRoute(host, netip.IPv4Unspecified(), 0); err != nil && !errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
-		return err
+	err = addWindowsPeerRoute(luid, host, netip.IPv4Unspecified(), 0)
+	if errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
+		return false, nil
 	}
-	return nil
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func deletePeerHostRoute(deviceName string, host netip.Prefix) error {
@@ -38,7 +46,7 @@ func deletePeerHostRoute(deviceName string, host netip.Prefix) error {
 	return nil
 }
 
-func windowsPeerRouteLUID(deviceName string) (winipcfg.LUID, error) {
+var windowsPeerRouteLUID = func(deviceName string) (winipcfg.LUID, error) {
 	iface, err := net.InterfaceByName(deviceName)
 	if err != nil {
 		return 0, err
