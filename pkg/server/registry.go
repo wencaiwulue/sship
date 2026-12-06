@@ -385,6 +385,13 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 	if _, exists := state.bySession[registration.sessionID]; exists {
 		return RegisterResponse{}, fmt.Errorf("invalid_request: session_id %q is already registered", registration.sessionID)
 	}
+	if !registration.share {
+		registrationDone = true
+		return RegisterResponse{
+			Version:         peer.ControlProtocolVersion,
+			PeerAddressPool: r.pool.CIDR(),
+		}, nil
+	}
 
 	address, err = r.pool.Allocate(registration.preferredAddress)
 	if err != nil {
