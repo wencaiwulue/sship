@@ -1105,6 +1105,27 @@ func (f *enginePeerFixture) serveRegistration(response peer.RegisterResponse) {
 	f.ordinaryStreams <- ordinary
 }
 
+func TestEnginePeerSharingDisabledStartsSubscription(t *testing.T) {
+	fixture := newEnginePeerFixture(t, peer.Options{
+		Enabled: false, ClientID: "outbound-only", DisplayName: "laptop",
+	}, peer.RegisterResponse{Version: peer.ControlProtocolVersion})
+
+	select {
+	case status := <-fixture.statuses:
+		if status.Err != nil || status.Address != "" {
+			t.Fatalf("subscription-only status = %+v, want success without allocation", status)
+		}
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake server: %v", err)
+	case <-time.After(peerClientTestTimeoutForEngine):
+		t.Fatal("Engine did not start the subscription-only peer client")
+	}
+	request := <-fixture.requests
+	if request.Share || request.ClientID != "outbound-only" || request.PreferredAddress != "" {
+		t.Fatalf("subscription-only request = %+v", request)
+	}
+}
+
 func TestEnginePeerRegistrationFailureKeepsOrdinaryVPNRunning(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	fixture := newEnginePeerFixture(t, peer.Options{
@@ -1257,8 +1278,8 @@ func TestEngineWithoutPeerOptionsKeepsOutboundYamuxStreams(t *testing.T) {
 	if _, err := engine.Prepare(context.Background(), Config{}, nil); err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
-	// Runtime.Peer=nil is the production peer-sharing=false path: Engine must
-	// start neither registration nor ReverseHost, while retaining outbound Open.
+	// Runtime.Peer=nil disables peer subscription entirely. Engine must retain
+	// ordinary outbound Open without starting registration or ReverseHost.
 	if err := engine.Start(Runtime{TUN: newDeadConn(), Peer: nil}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

@@ -17,7 +17,7 @@ import (
 
 func CmdClient() *cobra.Command {
 	var configPath string
-	var mode, stack, pacPath, peerAddressPool string
+	var mode, stack, pacPath string
 	var extraCIDR []string
 	var port int
 	var installServer, peerSharing, resetPeerLease bool
@@ -94,7 +94,7 @@ func CmdClient() *cobra.Command {
 			if cmd.Flags().Changed("install-server") {
 				cfg.InstallServer = installServer
 			}
-			applyPeerFlags(cmd, cfg, peerSharing, resetPeerLease, peerAddressPool)
+			applyPeerFlags(cmd, cfg, peerSharing, resetPeerLease)
 			cfg.Version = Version // for --install-server release asset selection
 			if err := cfg.Apply(); err != nil {
 				return err
@@ -126,18 +126,14 @@ func CmdClient() *cobra.Command {
 	cmd.Flags().IntVar(&port, "port", config.DefaultPort, "sship server port on the remote host")
 	cmd.Flags().BoolVar(&installServer, "install-server", true, "auto-install and start the sship server on the remote host if it is not running (disable with --install-server=false)")
 	cmd.Flags().BoolVar(&peerSharing, "peer-sharing", config.DefaultClientConfig().PeerSharing, "allow other clients on the same server to access this client's localhost services")
-	cmd.Flags().StringVar(&peerAddressPool, "peer-address-pool", config.DefaultClientConfig().PeerAddressPool, "peer IPv4 pool to route via VPN (outbound-only clients must match the server pool)")
 	cmd.Flags().BoolVar(&resetPeerLease, "reset-peer-lease", false, "reset this server's client identity and request a fresh peer address")
 	addSshFlags(cmd, &sshConf)
 	return cmd
 }
 
-func applyPeerFlags(cmd *cobra.Command, cfg *config.ClientConfig, peerSharing, resetPeerLease bool, peerAddressPool string) {
+func applyPeerFlags(cmd *cobra.Command, cfg *config.ClientConfig, peerSharing, resetPeerLease bool) {
 	if cmd.Flags().Changed("peer-sharing") {
 		cfg.PeerSharing = peerSharing
-	}
-	if cmd.Flags().Changed("peer-address-pool") {
-		cfg.PeerAddressPool = peerAddressPool
 	}
 	cfg.ResetPeerLease = resetPeerLease
 }

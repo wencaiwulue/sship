@@ -2,8 +2,6 @@ package client
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 
 	log "github.com/sirupsen/logrus"
@@ -11,66 +9,29 @@ import (
 
 	"github.com/wencaiwulue/sship/pkg/config"
 	"github.com/wencaiwulue/sship/pkg/peer"
-	"github.com/wencaiwulue/sship/pkg/tun"
 )
 
-func TestBuildTunConfAddsConfiguredPeerPoolRoute(t *testing.T) {
+func TestBuildTunConfHasNoPoolRoute(t *testing.T) {
 	cfg := config.DefaultClientConfig()
 	cfg.Stack = string(config.SingleStackIPv4)
-	cfg.PeerAddressPool = "100.64.0.0/16"
-	conf, err := buildTunConf(cfg, nil)
+	cfg.ExtraCIDR = []string{"192.168.0.0/24"}
+	conf, err := buildTunConf(cfg, []string{"8.8.8.8"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, route := range conf.Routes {
-		if route.Dst.String() == "100.64.0.0/16" {
-			return
-		}
+	if len(conf.Routes) != 2 || conf.Routes[0].Dst.String() != "192.168.0.0/24" || conf.Routes[1].Dst.String() != "8.8.8.8/32" {
+		t.Fatalf("TUN routes = %+v, want only configured CIDR and DNS host route", conf.Routes)
 	}
-	t.Fatalf("TUN routes do not contain peer pool: %+v", conf.Routes)
 }
 
-func TestRegisteredPeerStatusReplacesPoolRoute(t *testing.T) {
-	originalAddRoutes := addPeerPoolRoutes
-	t.Cleanup(func() { addPeerPoolRoutes = originalAddRoutes })
-	var gotName string
-	var gotRoutes []tun.Route
-	addPeerPoolRoutes = func(name string, routes ...tun.Route) error {
-		gotName = name
-		gotRoutes = append(gotRoutes, routes...)
-		return nil
-	}
-	updated := false
-	options := &peer.Options{OnUpdate: func(peer.Status) { updated = true }}
-	withPeerPoolRoute(options, "tun-test")
-	options.OnUpdate(peer.Status{Address: "100.65.0.2", Pool: "100.65.0.0/16"})
-	if gotName != "tun-test" || len(gotRoutes) != 1 || gotRoutes[0].Dst.String() != "100.65.0.0/16" {
-		t.Fatalf("installed route = %q %+v, want tun-test 100.65.0.0/16", gotName, gotRoutes)
-	}
-	if !updated {
-		t.Fatal("pool route wrapper suppressed registration persistence callback")
-	}
-
-	addPeerPoolRoutes = func(string, ...tun.Route) error {
-		t.Fatal("registration rejection attempted to install a peer route")
-		return nil
-	}
-	options.OnUpdate(peer.Status{Err: errors.New("duplicate_client")})
-}
-
-func TestBuildTunConfDefaultPeerPoolRoute(t *testing.T) {
-	cfg := config.DefaultClientConfig()
-	cfg.Stack = string(config.SingleStackIPv4)
-	conf, err := buildTunConf(cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, route := range conf.Routes {
-		if route.Dst.String() == "198.18.0.0/16" {
-			return
+func TestPeerRouteDeviceSetAfterTUNDiscovery(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		options := &peer.Options{Enabled: enabled}
+		setPeerRouteDevice(options, "tun-test")
+		if options.RouteDevice != "tun-test" {
+			t.Fatalf("Enabled=%v RouteDevice = %q, want tun-test", enabled, options.RouteDevice)
 		}
 	}
-	t.Fatalf("default TUN routes do not contain peer pool: %+v", conf.Routes)
 }
 
 func TestPeerOptionsResetBeforeLoadIsOneShot(t *testing.T) {
@@ -103,19 +64,30 @@ func TestPeerOptionsResetBeforeLoadIsOneShot(t *testing.T) {
 	}
 }
 
-func TestPeerOptionsDisabledDoesNotLoadLease(t *testing.T) {
-	home := setPeerLeaseHome(t)
+func TestPeerOptionsDisabledSubscribesWithoutAddressPersistence(t *testing.T) {
+	setPeerLeaseHome(t)
 	cfg := config.DefaultClientConfig()
+	serverKey := cfg.SSH.Addr + "\x00" + cfg.SSH.User
+	clientID, _, err := loadPeerLease(serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := savePeerLease(serverKey, clientID, "198.18.0.90"); err != nil {
+		t.Fatal(err)
+	}
 	cfg.PeerSharing = false
 	options, err := peerOptionsForConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if options != nil {
-		t.Fatalf("disabled peer sharing options = %+v, want nil", options)
+	if options == nil || options.Enabled || options.ClientID == "" || options.PreferredAddress != "" {
+		t.Fatalf("disabled peer sharing options = %+v, want subscription with empty preferred address", options)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".local", "state", "sship", "peer-lease.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("disabled peer sharing touched lease file: %v", err)
+	if options.RouteDevice != "" {
+		t.Fatalf("RouteDevice before TUN setup = %q, want empty", options.RouteDevice)
+	}
+	if options.OnUpdate != nil {
+		t.Fatal("disabled sharing installed an address persistence callback")
 	}
 }
 

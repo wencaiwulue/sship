@@ -508,13 +508,23 @@ func TestPeerConfigForwardingAndAddressUpdate(t *testing.T) {
 	}
 }
 
-func TestPeerSharingDisabledDoesNotRegister(t *testing.T) {
+func TestPeerSharingDisabledStillSubscribesWithoutReverseHost(t *testing.T) {
 	_, coreEngine, _ := startPeerMobileEngine(t, &MobileConfig{
 		Addr: "test.invalid:22", User: "alice", PeerSharing: false,
 		ClientID: "profile-id", PreferredAddress: "198.18.0.41",
 	})
-	if coreEngine.runtime.Peer != nil {
-		t.Fatalf("disabled peer sharing produced options: %+v", coreEngine.runtime.Peer)
+	options := coreEngine.runtime.Peer
+	if options == nil || options.Enabled {
+		t.Fatalf("disabled peer sharing options = %+v, want nonnil subscription-only options", options)
+	}
+	if options.PreferredAddress != "" {
+		t.Fatalf("disabled sharing preferred address = %q, want empty", options.PreferredAddress)
+	}
+	if options.OnUpdate != nil {
+		t.Fatal("disabled sharing installed an assigned-address callback")
+	}
+	if options.RouteDevice != "" {
+		t.Fatalf("Android RouteDevice = %q, want empty to discard valid snapshots", options.RouteDevice)
 	}
 }
 

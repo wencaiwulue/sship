@@ -27,6 +27,7 @@ type peerClientFixture struct {
 	serverSession *yamux.Session
 	requests      chan RegisterRequest
 	statuses      chan Status
+	controls      chan net.Conn
 	serverErrors  chan error
 	serverDone    chan struct{}
 }
@@ -56,6 +57,7 @@ func newPeerClientFixture(t *testing.T, options Options, respond func(RegisterRe
 		serverSession: newSession(serverConn, true),
 		requests:      make(chan RegisterRequest, 1),
 		statuses:      make(chan Status, 4),
+		controls:      make(chan net.Conn, 1),
 		serverErrors:  make(chan error, 1),
 		serverDone:    make(chan struct{}),
 	}
@@ -96,7 +98,8 @@ func newPeerClientFixture(t *testing.T, options Options, respond func(RegisterRe
 			return
 		}
 		if response.Error == nil {
-			// A successful registration control stream remains open for the lease.
+			// A successful registration control stream remains open for snapshots.
+			fixture.controls <- stream
 			_, _ = io.Copy(io.Discard, stream)
 		}
 	}()
@@ -142,6 +145,221 @@ func assertOnePeerStatus(t *testing.T, fixture *peerClientFixture) {
 	case err := <-fixture.serverErrors:
 		t.Fatalf("fake registration server: %v", err)
 	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func waitPeerControl(t *testing.T, fixture *peerClientFixture) net.Conn {
+	t.Helper()
+	select {
+	case control := <-fixture.controls:
+		return control
+	case err := <-fixture.serverErrors:
+		t.Fatalf("fake registration server: %v", err)
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("timed out waiting for registration control stream")
+	}
+	return nil
+}
+
+func waitPeerClientDone(t *testing.T, client *Client) {
+	t.Helper()
+	select {
+	case <-client.Done():
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("timed out waiting for peer client shutdown")
+	}
+}
+
+func installPeerClientRouteRecorder(t *testing.T, device string) *routeRecorder {
+	t.Helper()
+	recorder := &routeRecorder{calls: make(chan string, 128)}
+	oldAdd, oldDelete := addPeerHostRoute, deletePeerHostRoute
+	addPeerHostRoute = func(gotDevice string, address net.IP) error {
+		if gotDevice != device {
+			t.Errorf("add device = %q, want %q", gotDevice, device)
+		}
+		return recorder.add(address)
+	}
+	deletePeerHostRoute = func(gotDevice string, address net.IP) error {
+		if gotDevice != device {
+			t.Errorf("delete device = %q, want %q", gotDevice, device)
+		}
+		return recorder.delete(address)
+	}
+	t.Cleanup(func() { addPeerHostRoute, deletePeerHostRoute = oldAdd, oldDelete })
+	return recorder
+}
+
+func assertNoPeerRouteCall(t *testing.T, recorder *routeRecorder) {
+	t.Helper()
+	select {
+	case call := <-recorder.calls:
+		t.Fatalf("unexpected route operation %q", call)
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestPeerClientShareFalseSubscribesWithoutReverseHost(t *testing.T) {
+	recorder := installPeerClientRouteRecorder(t, "no-route-device")
+	fixture := newPeerClientFixture(t, Options{
+		Enabled: false, ClientID: "client-1", RouteDevice: "",
+	}, func(RegisterRequest) *RegisterResponse {
+		return &RegisterResponse{Version: ControlProtocolVersion}
+	})
+
+	status := waitPeerStatus(t, fixture)
+	if status.Err != nil || status.Address != "" {
+		t.Fatalf("outbound-only registration status = %+v, want success without allocation", status)
+	}
+	request := <-fixture.requests
+	if request.Share || request.PreferredAddress != "" {
+		t.Fatalf("outbound-only request = %+v, want share=false and no preferred address", request)
+	}
+	control := waitPeerControl(t, fixture)
+	if err := WriteControlMessage(control, PeerSnapshot{
+		Version: ControlProtocolVersion, Revision: 1, Addresses: []string{"198.18.0.2"}, Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertNoPeerRouteCall(t, recorder)
+
+	reverse, err := fixture.serverSession.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reverse.Close()
+	if err := reverse.SetDeadline(time.Now().Add(75 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := netstack.WriteProxyInfo(reverse, netstack.ProtoTCP, reverseTestID("127.0.0.1", 80)); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err := reverse.Read(one[:]); err == nil {
+		t.Fatal("outbound-only client accepted a reverse flow")
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("outbound-only reverse read = %v, want timeout with no ReverseHost", err)
+	}
+
+	_ = control.Close()
+	waitPeerClientDone(t, fixture.client)
+}
+
+func TestPeerClientSubscriptionAppliesOnlyCompleteSnapshots(t *testing.T) {
+	const device = "tun-subscription"
+	recorder := installPeerClientRouteRecorder(t, device)
+	fixture := newPeerClientFixture(t, Options{
+		Enabled: true, ClientID: "client-1", RouteDevice: device,
+	}, successfulRegistration)
+	if status := waitPeerStatus(t, fixture); status.Err != nil {
+		t.Fatal(status.Err)
+	}
+	control := waitPeerControl(t, fixture)
+	if err := WriteControlMessage(control, PeerSnapshot{
+		Version: ControlProtocolVersion, Revision: 7, Addresses: []string{"198.18.0.2"}, Complete: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertNoPeerRouteCall(t, recorder)
+
+	if err := WriteControlMessage(control, PeerSnapshot{
+		Version: ControlProtocolVersion, Revision: 7,
+		Addresses: []string{"198.18.0.23", "198.18.0.3"}, Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recorder.nextCall(t, "add 198.18.0.2")
+	recorder.nextCall(t, "add 198.18.0.3")
+	assertNoPeerRouteCall(t, recorder) // The registered own address is excluded.
+}
+
+func TestPeerClientMalformedOrInterruptedSubscriptionClearsRoutes(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		interrupt func(net.Conn) error
+	}{
+		{name: "malformed", interrupt: func(control net.Conn) error {
+			return WriteControlMessage(control, PeerSnapshot{
+				Version: ControlProtocolVersion, Revision: 8,
+				Addresses: []string{"not-an-ip"}, Complete: true,
+			})
+		}},
+		{name: "interrupted", interrupt: func(control net.Conn) error { return control.Close() }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const device = "tun-clear"
+			recorder := installPeerClientRouteRecorder(t, device)
+			fixture := newPeerClientFixture(t, Options{
+				Enabled: true, ClientID: "client-1", RouteDevice: device,
+			}, successfulRegistration)
+			if status := waitPeerStatus(t, fixture); status.Err != nil {
+				t.Fatal(status.Err)
+			}
+			control := waitPeerControl(t, fixture)
+			if err := WriteControlMessage(control, PeerSnapshot{
+				Version: ControlProtocolVersion, Revision: 7,
+				Addresses: []string{"198.18.0.2"}, Complete: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			recorder.nextCall(t, "add 198.18.0.2")
+
+			if err := test.interrupt(control); err != nil {
+				t.Fatal(err)
+			}
+			recorder.nextCall(t, "delete 198.18.0.2")
+			waitPeerClientDone(t, fixture.client)
+		})
+	}
+}
+
+func TestPeerClientCloseJoinsSnapshotReaderBeforeRouteCleanup(t *testing.T) {
+	const device = "tun-close"
+	recorder := installPeerClientRouteRecorder(t, device)
+	fixture := newPeerClientFixture(t, Options{
+		Enabled: true, ClientID: "client-1", RouteDevice: device,
+	}, successfulRegistration)
+	if status := waitPeerStatus(t, fixture); status.Err != nil {
+		t.Fatal(status.Err)
+	}
+	control := waitPeerControl(t, fixture)
+	if err := WriteControlMessage(control, PeerSnapshot{
+		Version: ControlProtocolVersion, Revision: 7,
+		Addresses: []string{"198.18.0.2"}, Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recorder.nextCall(t, "add 198.18.0.2")
+
+	recorder.deleteStarted = make(chan string, 1)
+	recorder.deleteGate = make(chan struct{})
+	closed := make(chan error, 1)
+	go func() { closed <- fixture.client.Close() }()
+	select {
+	case address := <-recorder.deleteStarted:
+		if address != "198.18.0.2" {
+			t.Fatalf("cleanup address = %q, want 198.18.0.2", address)
+		}
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("Close did not unblock the snapshot reader")
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned before route cleanup finished: %v", err)
+	default:
+	}
+	close(recorder.deleteGate)
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(peerClientTestTimeout):
+		t.Fatal("Close did not join the reader and route manager")
+	}
+	_, deleted, _ := recorder.snapshot()
+	if len(deleted) != 1 || deleted[0] != "198.18.0.2" {
+		t.Fatalf("Close route deletions = %v, want exactly one owned route", deleted)
 	}
 }
 
