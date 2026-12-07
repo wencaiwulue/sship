@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"runtime/debug"
 	"time"
@@ -51,6 +52,13 @@ func fullClientVersion() string {
 	return Version
 }
 
+// versionUnknown prints a check that could not classify the server and
+// returns the error main maps to exit 2.
+func versionUnknown(out io.Writer, clientVersion string, err error) error {
+	fmt.Fprintf(out, "Client: %s\nServer: \nUnknown: %v\n", clientVersion, err)
+	return fmt.Errorf("%w: %w", ErrUnknown, err)
+}
+
 func reformatDate(buildTime string) string {
 	t, errTime := time.Parse(time.RFC3339Nano, buildTime)
 	if errTime == nil {
@@ -77,6 +85,11 @@ func CmdVersion() *cobra.Command {
 			}
 			// The check only queries the server over SSH: no TUN, no VPN and
 			// no server installation, so engine and client are never involved.
+			// A client without a formal version cannot be compared whatever
+			// the server reports, so that is decided before any connection.
+			if _, err := update.ParseVersion(fullVersion); err != nil {
+				return versionUnknown(out, fullVersion, err)
+			}
 			cfg := config.DefaultClientConfig()
 			cfg.SSH = sshConf
 			// Exit 1 is reserved for a known incompatibility; anything that

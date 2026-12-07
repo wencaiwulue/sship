@@ -187,3 +187,29 @@ func TestFullClientVersionFallsBackToReleaseTag(t *testing.T) {
 		t.Fatalf("fallback fullClientVersion() = %q", got)
 	}
 }
+
+// A client without a formal version cannot be compared, so --check must say
+// so before it opens a connection: no dial, no remote command.
+func TestVersionCheckRejectsInvalidClientVersionWithoutDialing(t *testing.T) {
+	cases := []struct{ name, full, release string }{
+		{"empty", "", ""},
+		{"dev build latest", "latest", "latest"},
+		{"malformed", "not-a-version", "v1.3.0"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			spy := stubVersionCheckRoute(t, nil, update.ServerStatus{Compatibility: update.Compatible}, nil)
+			FullVersion, Version = c.full, c.release
+			out, err := runVersion(t, "--check", "--ssh-addr", "10.0.0.1:22", "--ssh-username", "u")
+			if !errors.Is(err, ErrUnknown) || errors.Is(err, ErrIncompatible) {
+				t.Fatalf("invalid client version must exit as unknown, got %v", err)
+			}
+			if spy.dialed || spy.checked {
+				t.Fatalf("dialed=%v probed=%v; an invalid client version must not contact the server", spy.dialed, spy.checked)
+			}
+			if !strings.Contains(out, "Client: "+c.full+"\n") || !strings.Contains(out, "Unknown:") {
+				t.Fatalf("output = %q, want the client version %q and an unknown status", out, c.full)
+			}
+		})
+	}
+}
