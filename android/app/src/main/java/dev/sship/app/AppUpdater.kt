@@ -22,8 +22,9 @@ class AppUpdater(
     private val context: Context,
     // Injectable so tests can model the unknown-sources consent state.
     private val canInstall: () -> Boolean = { canRequestInstalls(context) },
-    // Starts the installer intent. The Compose UI passes an activity-result
-    // launcher so a cancelled install is reported back; tests capture it.
+    // Starts the installer intent and the unknown-sources settings intent.
+    // The Compose UI passes an activity-result launcher so a cancelled
+    // install and the return from Settings are reported back; tests capture it.
     private val launch: (Intent) -> Unit = { context.startActivity(it) },
 ) {
     sealed interface InstallResult {
@@ -84,10 +85,15 @@ class AppUpdater(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             Uri.parse("package:${context.packageName}"),
         )
+        // Through the same callback as the installer intent, so the caller
+        // observes the user's return from Android Settings. No installer
+        // intent is sent: the permission is still missing.
         try {
-            context.startActivity(intent)
+            launch(intent)
         } catch (e: ActivityNotFoundException) {
             Log.w(TAG, "no unknown-sources settings screen", e)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "the settings screen rejected the request", e)
         }
     }
 

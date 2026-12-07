@@ -47,6 +47,7 @@ import dev.sship.app.AppUpdater
 import dev.sship.app.ApkVerifier
 import dev.sship.app.BuildConfig
 import dev.sship.app.VpnState
+import dev.sship.app.canRequestInstalls
 import dev.sship.mobile.AppUpdate
 import dev.sship.mobile.Mobile
 import kotlinx.coroutines.CancellationException
@@ -252,6 +253,9 @@ private fun AppUpdateSection() {
     // The installer is a separate activity and its result can outlive this
     // composition, so the path of the APK being installed is saved as well.
     var pendingInstallPath by rememberSaveable { mutableStateOf<String?>(null) }
+    // True while the unknown-sources settings screen opened for this APK is
+    // in front: its result is a return from Settings, not an install attempt.
+    var awaitingInstallConsent by rememberSaveable { mutableStateOf(false) }
     var release by remember { mutableStateOf<AppUpdate?>(null) }
 
     val installLauncher = rememberLauncherForActivityResult(
@@ -259,15 +263,28 @@ private fun AppUpdateSection() {
     ) { result ->
         val path = pendingInstallPath
         pendingInstallPath = null
-        readyPath = null
-        if (result.resultCode == Activity.RESULT_OK) {
-            Mobile.addLog("app: update installed")
-            message = "Update installed"
+        if (awaitingInstallConsent) {
+            // Back from Android Settings. Nothing was installed, so the
+            // verified download is kept for the "Install update" button.
+            awaitingInstallConsent = false
+            Mobile.addLog("app: returned from the install permission settings")
+            message =
+                if (canRequestInstalls(context)) {
+                    "Install permission granted. Tap Install update."
+                } else {
+                    "Allow sship to install unknown apps in Android Settings, then tap Install update."
+                }
         } else {
-            Mobile.addLog("app: update cancelled or failed in the system installer")
-            message = "The update was not installed. The current app is unchanged."
+            readyPath = null
+            if (result.resultCode == Activity.RESULT_OK) {
+                Mobile.addLog("app: update installed")
+                message = "Update installed"
+            } else {
+                Mobile.addLog("app: update cancelled or failed in the system installer")
+                message = "The update was not installed. The current app is unchanged."
+            }
+            path?.let { AppUpdater(context).discard(it) }
         }
-        path?.let { AppUpdater(context).discard(it) }
     }
     val updater = remember(context) { AppUpdater(context, launch = { installLauncher.launch(it) }) }
     // Null only if the installed app's own signature cannot be read; every
@@ -278,11 +295,14 @@ private fun AppUpdateSection() {
 
     fun install(path: String) {
         pendingInstallPath = path
+        // Only a settings screen opened by this call may report a consent return.
+        awaitingInstallConsent = false
         when (updater.install(path)) {
             AppUpdater.InstallResult.PermissionRequired -> {
                 // Nothing was installed: Android asked the user to allow this
                 // app as an install source. The download is kept for the next tap.
                 pendingInstallPath = null
+                awaitingInstallConsent = true
                 Mobile.addLog("app: install permission required")
                 message = "Allow sship to install unknown apps in Android Settings, then tap Install update."
             }
