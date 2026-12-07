@@ -138,4 +138,16 @@ class SshipVpnServiceTest {
         assertEquals("", compatibilityWarning("", "unknown"))
     }
 
+    @Test
+    fun `release builds pass their release tag to auto-install`() {
+        assertEquals("v1.3.0", autoInstallReleaseTag("v1.3.0+202612071530"))
+        assertEquals("v1.3.0", autoInstallReleaseTag("v1.3.0"))
+    }
+
+    @Test
+    fun `unreleased version names fall back to latest for auto-install`() {
+        assertEquals("latest", autoInstallReleaseTag("0.0.0-dev"))
+        assertEquals("latest", autoInstallReleaseTag(""))
+    }
+
 }

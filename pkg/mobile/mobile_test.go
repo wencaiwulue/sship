@@ -716,11 +716,12 @@ func (f *fakeCoreEngine) Close() error {
 }
 
 func TestPrepareExposesServerCompatibility(t *testing.T) {
-	coreEngine := &fakeCoreEngine{info: &core.Info{
+	coreEngine := &fakeCoreEngine{done: make(chan struct{}), info: &core.Info{
 		DNSServers: []string{"1.1.1.1"}, ServerVersion: "v1.2.3", ServerCompatibility: update.Incompatible,
 	}}
 	engine := NewEngine()
 	engine.eng = coreEngine
+	t.Cleanup(func() { _ = engine.Stop() })
 	if _, err := engine.Prepare(&MobileConfig{Addr: "test.invalid:22", User: "u", Password: "p", AppVersion: "v1.3.0"}, nil); err != nil {
 		t.Fatal(err)
 	}

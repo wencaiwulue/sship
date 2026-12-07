@@ -98,6 +98,19 @@ internal fun compatibilityWarning(serverVersion: String, compatibility: String):
         "Upgrade the server (`sship upgrade` on the server host) or install a matching app release."
 }
 
+private val releaseTagPattern = Regex("^v[0-9]+\\.[0-9]+\\.[0-9]+")
+
+/**
+ * Version server auto-install should fetch. A release build names its release
+ * tag; any other versionName (debug and CI builds use "0.0.0-dev") is not a
+ * tag the release assets are published under, so auto-install resolves the
+ * newest release instead, as it did before the tag came from the version.
+ */
+internal fun autoInstallReleaseTag(appVersion: String): String {
+    val tag = appVersion.substringBefore('+')
+    return if (releaseTagPattern.containsMatchIn(tag)) tag else "latest"
+}
+
 class SshipVpnService : VpnService() {
 
     companion object {
@@ -641,9 +654,10 @@ class SshipVpnService : VpnService() {
         setDisplayName(p.displayName)
         setPreferredAddress(if (p.peerSharing) p.preferredPeerAddress else "")
         // Compatibility reporting needs the full versionName (including any
-        // "+build" suffix); auto-install selects the release tag before it.
+        // "+build" suffix); auto-install takes its release tag, or "latest"
+        // when the versionName is not a release tag.
         setAppVersion(BuildConfig.VERSION_NAME)
-        setVersion(BuildConfig.VERSION_NAME.substringBefore('+'))
+        setVersion(autoInstallReleaseTag(BuildConfig.VERSION_NAME))
         // Same value the Builder got: the gVisor link MTU must match the
         // system interface MTU.
         setMTU(MTU)
