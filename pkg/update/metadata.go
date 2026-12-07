@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -19,9 +20,13 @@ const DefaultBaseURL = "https://api.github.com"
 const DefaultDownloadBaseURL = "https://github.com/wencaiwulue/sship/releases/download"
 
 // maxMetadataBytes and maxArchiveBytes bound how much an updater reads from
-// the network.
+// the network. Reads exceeding a limit fail instead of being truncated.
 const maxMetadataBytes = 1 << 20
 const maxArchiveBytes = 128 << 20
+
+// maxRedirects bounds how many hops a download may follow, matching the
+// default client policy that DownloadFile replaces.
+const maxRedirects = 10
 
 var tagPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
@@ -117,10 +122,14 @@ func AssetName(tag, goos, goarch string) string {
 // Hash returns the hex SHA-256 recorded for an asset.
 func (m Metadata) Hash(asset string) (string, error) {
 	value, ok := m.Assets[asset]
-	if !ok || len(value) != 71 || value[:7] != "sha256:" {
+	if !ok || !strings.HasPrefix(value, "sha256:") {
 		return "", fmt.Errorf("missing sha256 for %s", asset)
 	}
-	return value[7:], nil
+	digest, err := hex.DecodeString(value[len("sha256:"):])
+	if err != nil || len(digest) != sha256.Size {
+		return "", fmt.Errorf("invalid sha256 for %s", asset)
+	}
+	return hex.EncodeToString(digest), nil
 }
 
 // validateDownloadURL is a test seam: only _test.go files may replace it so
@@ -136,7 +145,8 @@ func ValidateDownloadURL(rawURL string) error {
 		return err
 	}
 	if parsed.Scheme != "https" || parsed.User != nil {
-		return fmt.Errorf("unsafe download URL %q", rawURL)
+		// Redacted keeps embedded credentials out of the error text.
+		return fmt.Errorf("unsafe download URL %q", parsed.Redacted())
 	}
 	if parsed.Hostname() != "github.com" && parsed.Hostname() != "objects.githubusercontent.com" {
 		return fmt.Errorf("unexpected download host %q", parsed.Hostname())
@@ -156,7 +166,23 @@ func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination 
 	if err != nil {
 		return "", err
 	}
-	resp, err := client.Do(req)
+	// The client's default redirect policy would follow a redirect to any
+	// host, so every hop must pass the same validation as the initial URL.
+	// The copy keeps the caller's client and its redirect policy intact.
+	downloader := *client
+	downloader.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := validateDownloadURL(req.URL.String()); err != nil {
+			return fmt.Errorf("redirect rejected: %w", err)
+		}
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		}
+		if client.CheckRedirect == nil {
+			return nil
+		}
+		return client.CheckRedirect(req, via)
+	}
+	resp, err := downloader.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -170,7 +196,9 @@ func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination 
 		return "", err
 	}
 	hash := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(resp.Body, maxArchiveBytes))
+	// Read one byte past the limit so an oversized archive is an error rather
+	// than a silent truncation.
+	written, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(resp.Body, maxArchiveBytes+1))
 	closeErr := file.Close()
 	if copyErr != nil {
 		_ = os.Remove(temporary)
@@ -179,6 +207,10 @@ func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination 
 	if closeErr != nil {
 		_ = os.Remove(temporary)
 		return "", closeErr
+	}
+	if written > maxArchiveBytes {
+		_ = os.Remove(temporary)
+		return "", fmt.Errorf("download exceeds %d bytes", maxArchiveBytes)
 	}
 	if err := os.Rename(temporary, destination); err != nil {
 		_ = os.Remove(temporary)
@@ -195,8 +227,12 @@ func VerifySHA256(path, expected string) error {
 	}
 	defer file.Close()
 	hash := sha256.New()
-	if _, err := io.Copy(hash, io.LimitReader(file, maxArchiveBytes)); err != nil {
+	written, err := io.Copy(hash, io.LimitReader(file, maxArchiveBytes+1))
+	if err != nil {
 		return err
+	}
+	if written > maxArchiveBytes {
+		return fmt.Errorf("%s exceeds %d bytes", filepath.Base(path), maxArchiveBytes)
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != expected {
 		return fmt.Errorf("sha256 mismatch for %s", filepath.Base(path))
