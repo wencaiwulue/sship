@@ -3,6 +3,8 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"net"
 	"os"
 	"os/signal"
@@ -92,7 +94,25 @@ func (t *e2eDataTracker) interruptOne() {
 	}
 }
 
+// installE2EStartFailure wraps the existing stack constructor and deliberately
+// returns its acquired runtime with an error. Engine.shutdown therefore owns
+// and rolls back the real stack, TUN, DNS guard, SSH client and yamux session.
+func installE2EStartFailure() {
+	original := newStackRuntime
+	newStackRuntime = func(ctx context.Context, tun net.Conn, mtu uint32) (*stackRuntime, error) {
+		runtime, err := original(ctx, tun, mtu)
+		if err == nil {
+			log.Warn("e2e: injected start failure after stack/TUN acquisition")
+			err = errors.New("e2e: injected start failure")
+		}
+		return runtime, err
+	}
+}
+
 func init() {
+	if os.Getenv("SSHIP_E2E_START_FAILURE") == "1" {
+		installE2EStartFailure()
+	}
 	if os.Getenv("SSHIP_E2E_CLOSE_DATA") != "1" {
 		return
 	}

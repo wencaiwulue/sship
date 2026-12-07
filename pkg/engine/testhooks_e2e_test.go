@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync"
@@ -64,6 +65,25 @@ func newE2ECloseFixture(t *testing.T, conn *e2eCloseConn) (*e2eDataTracker, net.
 	})
 	tracker := &e2eDataTracker{streams: make(map[*e2eDataStream]struct{})}
 	return tracker, tracker.wrap(conn), hook
+}
+
+func TestE2EStartFailureReturnsAcquiredRuntimeForCleanup(t *testing.T) {
+	oldNewStackRuntime := newStackRuntime
+	t.Cleanup(func() { newStackRuntime = oldNewStackRuntime })
+	acquired := &stackRuntime{}
+	calls := 0
+	newStackRuntime = func(context.Context, net.Conn, uint32) (*stackRuntime, error) {
+		calls++
+		return acquired, nil
+	}
+	installE2EStartFailure()
+	runtime, err := newStackRuntime(context.Background(), nil, 1500)
+	if calls != 1 || runtime != acquired {
+		t.Fatalf("wrapped newStackRuntime calls/runtime = %d/%p, want 1/%p", calls, runtime, acquired)
+	}
+	if err == nil || err.Error() != "e2e: injected start failure" {
+		t.Fatalf("start fault error = %v", err)
+	}
 }
 
 func TestE2EDataFaultDoesNotReportFailedClose(t *testing.T) {

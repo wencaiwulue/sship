@@ -12,28 +12,40 @@ import (
 )
 
 type dnsGuard struct {
-	config dns.ClientConfig
-	device *net.Interface
-	once   sync.Once
-	err    error
+	original *pkgdns.ResolvConf
+	once     sync.Once
+	err      error
 }
 
 var (
 	appendDNS = pkgdns.Append
-	removeDNS = pkgdns.Remove
+	readDNS   = func() (*pkgdns.ResolvConf, error) {
+		content, err := pkgdns.ReadResolvConf()
+		if err != nil {
+			return nil, err
+		}
+		return pkgdns.ParseResolvConf(content)
+	}
+	writeDNS = pkgdns.WriteResolvConf
 )
 
 func newDNSGuard(ctx context.Context, servers []string, device *net.Interface) (*dnsGuard, error) {
+	original, err := readDNS()
+	if err != nil {
+		return nil, err
+	}
 	config := dns.ClientConfig{Servers: append([]string(nil), servers...)}
 	if err := appendDNS(ctx, config, device); err != nil {
 		return nil, err
 	}
-	return &dnsGuard{config: config, device: device}, nil
+	return &dnsGuard{original: original}, nil
 }
 
 func (g *dnsGuard) Restore() error {
 	g.once.Do(func() {
-		g.err = removeDNS(context.Background(), g.config, g.device)
+		// Append/Remove cannot reconstruct a filtered loopback resolver from the
+		// post-start file. Restore the exact pre-client snapshot instead.
+		g.err = writeDNS(g.original)
 	})
 	return g.err
 }

@@ -195,7 +195,9 @@ PY
 start_client() {
     local service=$1 stack=$2 output pid attempt rc require_address=1 argument name
     local hook_env=()
-    for name in SSHIP_E2E_CLOSE_CONTROL SSHIP_E2E_CLOSE_DATA SSHIP_E2E_RELEASE_BASE_URL SSHIP_E2E_RELEASE_TAG; do
+    for name in SSHIP_E2E_CLOSE_CONTROL SSHIP_E2E_CLOSE_DATA SSHIP_E2E_RELEASE_BASE_URL SSHIP_E2E_RELEASE_TAG \
+        SSHIP_E2E_START_FAILURE SSHIP_E2E_ROUTE_FAIL_ADD SSHIP_E2E_ROUTE_FAIL_DELETE \
+        SSHIP_E2E_WORKER_PANIC SSHIP_E2E_TRACE_CLEANUP; do
         if [ -n "${!name:-}" ]; then
             hook_env+=(-e "$name=${!name}")
         fi

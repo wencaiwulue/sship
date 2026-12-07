@@ -427,6 +427,13 @@ func (s *engineState) shutdown(cause error) error {
 	if s.dataPlane != nil {
 		s.dataPlane.closeStack()
 	}
+	if s.peer != nil {
+		// Stop snapshot reads and synchronously delete peer-owned routes before
+		// either yamux or the TUN disappears. Accept uses the peer session context,
+		// so this join does not require the Engine-owned transport to close first.
+		cleanup = errors.Join(cleanup, s.peer.Close())
+		s.peer = nil
+	}
 	if s.prepared.transport != nil {
 		cleanup = errors.Join(cleanup, s.prepared.transport.Close())
 	}
@@ -434,11 +441,6 @@ func (s *engineState) shutdown(cause error) error {
 		cleanup = errors.Join(cleanup, s.dataPlane.closeFlows())
 	}
 	cleanup = errors.Join(cleanup, closeRuntime(s.runtime))
-	if s.peer != nil {
-		// The transport above owns and closes yamux before peer Close joins Accept.
-		cleanup = errors.Join(cleanup, s.peer.Close())
-		s.peer = nil
-	}
 	cleanup = errors.Join(cleanup, s.closePendingPrepare())
 	cleanup = errors.Join(cleanup, s.closePendingStart())
 	if s.prepareDone != nil {
