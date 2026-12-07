@@ -44,14 +44,19 @@ services:
         /usr/sbin/sshd -D -e &
         exec sship server --config /tmp/e2e-server.yaml
 
-  # Explicitly IPv4-only: no ip6net attachment, so dual clients must downgrade.
+  # Explicitly IPv4-only on the shared IP-version target network. Disabling
+  # IPv6 prevents Docker from auto-assigning a v6 address on this dual network.
   sshd-v4:
     build: ./sshd
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
     networks:
       tunnelnet:
         ipv4_address: 172.28.1.3
       targetnet:
         ipv4_address: 172.28.2.3
+      ip6net:
+        ipv4_address: 172.30.0.3
     volumes:
       - ../${SSHIP_BINARY:-bin/sship}:/usr/local/bin/sship:ro
       - ./server-config.yaml:/etc/sship/server.yaml:ro

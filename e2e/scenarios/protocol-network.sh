@@ -24,7 +24,8 @@ expect_http_unreachable() {
     else
         rc=$?
     fi
-    if [ "$rc" -ne 7 ] && [ "$rc" -ne 28 ]; then
+    # 7 = connect failure, 28 = timeout, 52 = connected but no HTTP response.
+    if [ "$rc" -ne 7 ] && [ "$rc" -ne 28 ] && [ "$rc" -ne 52 ]; then
         printf 'HTTP negative probe for %s had unexpected curl exit %d: %s\n' "$url" "$rc" "$output" >&2
         return 1
     fi
@@ -36,8 +37,8 @@ expect_udp_unreachable() {
     output=$(compose exec -T "$service" sh -c \
         'printf %s "$1" | socat -t 1 -T 2 - UDP:"$2":"$3"' sh "$payload" "$host" "$port" 2>&1)
     rc=$?
-    if [ "$rc" -eq 127 ]; then
-        printf 'UDP probe tool/query failed for %s:%s: %s\n' "$host" "$port" "$output" >&2
+    if [ "$rc" -ne 0 ]; then
+        printf 'UDP negative probe for %s:%s failed with status %d: %s\n' "$host" "$port" "$rc" "$output" >&2
         return 1
     fi
     if [ -n "$output" ]; then
@@ -166,11 +167,11 @@ observe_udp_idle_reaping() {
     local evidence=$E2E_CURRENT_RESULT_DIR/udp-flow-counts.txt
     : >"$evidence" || return 1
     for ((attempt = 1; attempt <= 320; attempt++)); do
-        if ! output=$(compose exec -T sshd cat /proc/net/udp 2>&1); then
+        output=$(compose exec -T sshd cat /proc/net/udp 2>&1) || {
             rc=$?
             printf 'server UDP socket query exited %d: %s\n' "$rc" "$output" >>"$evidence"
             return 1
-        fi
+        }
         count=0
         while read -r sl local_address remote state line; do
             # 172.28.2.101:7777 in /proc's little-endian hexadecimal form.

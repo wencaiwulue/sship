@@ -160,7 +160,7 @@ func (c *winTunConn) Write(b []byte) (n int, err error) {
 }
 
 func (c *winTunConn) LocalAddr() net.Addr {
-	return c.addr
+	return tunLocalAddr(c.addr, c.addr6)
 }
 
 func (c *winTunConn) RemoteAddr() net.Addr {

@@ -213,11 +213,11 @@ start_client() {
     ' sh "$stack" "$@" || return $?
 
     for ((attempt = 1; attempt <= 40; attempt++)); do
-        if ! output=$(compose exec -T "$service" cat /tmp/e2e-client.pid 2>&1); then
+        output=$(compose exec -T "$service" cat /tmp/e2e-client.pid 2>&1) || {
             rc=$?
             printf 'could not query %s PID (exit %d): %s\n' "$service" "$rc" "$output" >&2
             return 1
-        fi
+        }
         pid=$output
         if compose exec -T "$service" grep -q 'sship is up' /tmp/sship.log 2>/dev/null; then
             # Registration is asynchronous with respect to the up log line.
@@ -226,12 +226,12 @@ start_client() {
                 return 0
             fi
         fi
-        if ! output=$(compose exec -T "$service" kill -0 "$pid" 2>&1); then
+        output=$(compose exec -T "$service" kill -0 "$pid" 2>&1) || {
             rc=$?
             compose exec -T "$service" cat /tmp/sship.log >&2 || true
             printf '%s exited during startup (liveness exit %d): %s\n' "$service" "$rc" "$output" >&2
             return 1
-        fi
+        }
         sleep 0.25
     done
     compose exec -T "$service" cat /tmp/sship.log >&2 || true
@@ -241,17 +241,17 @@ start_client() {
 
 stop_client() {
     local service=$1 pid output attempt rc
-    if ! pid=$(compose exec -T "$service" cat /tmp/e2e-client.pid 2>&1); then
+    pid=$(compose exec -T "$service" cat /tmp/e2e-client.pid 2>&1) || {
         rc=$?
         printf 'could not query %s client PID (exit %d): %s\n' "$service" "$rc" "$pid" >&2
         return 1
-    fi
+    }
     case "$pid" in ''|*[!0-9]*) printf 'invalid %s PID %q\n' "$service" "$pid" >&2; return 1 ;; esac
-    if ! output=$(compose exec -T "$service" kill -0 "$pid" 2>&1); then
+    output=$(compose exec -T "$service" kill -0 "$pid" 2>&1) || {
         rc=$?
         printf 'could not confirm %s client is running (exit %d): %s\n' "$service" "$rc" "$output" >&2
         return 1
-    fi
+    }
     compose exec -T "$service" kill -TERM "$pid" || return $?
     for ((attempt = 1; attempt <= 40; attempt++)); do
         if output=$(compose exec -T "$service" kill -0 "$pid" 2>&1); then
@@ -300,17 +300,17 @@ start_loopback_udp() {
 stop_test_service() {
     local service=$1 kind=$2 port=$3 pid output attempt rc
     local pidfile="/tmp/e2e-$kind-$port.pid"
-    if ! pid=$(compose exec -T "$service" cat "$pidfile" 2>&1); then
+    pid=$(compose exec -T "$service" cat "$pidfile" 2>&1) || {
         rc=$?
         printf 'could not query %s %s PID (exit %d): %s\n' "$service" "$kind" "$rc" "$pid" >&2
         return 1
-    fi
+    }
     case "$pid" in ''|*[!0-9]*) printf 'invalid %s PID %q\n' "$kind" "$pid" >&2; return 1 ;; esac
-    if ! output=$(compose exec -T "$service" kill -0 "$pid" 2>&1); then
+    output=$(compose exec -T "$service" kill -0 "$pid" 2>&1) || {
         rc=$?
         printf '%s %s PID query failed (exit %d): %s\n' "$service" "$kind" "$rc" "$output" >&2
         return 1
-    fi
+    }
     compose exec -T "$service" kill -TERM "$pid" || return $?
     for ((attempt = 1; attempt <= 20; attempt++)); do
         if output=$(compose exec -T "$service" kill -0 "$pid" 2>&1); then
@@ -408,11 +408,11 @@ assert_client_dns() {
 
 assert_client_stopped() {
     local service=$1 pid output rc
-    if ! pid=$(compose exec -T "$service" cat /tmp/e2e-client.pid 2>&1); then
+    pid=$(compose exec -T "$service" cat /tmp/e2e-client.pid 2>&1) || {
         rc=$?
         printf 'failed-start PID query exited %d: %s\n' "$rc" "$pid" >&2
         return 1
-    fi
+    }
     case "$pid" in ''|*[!0-9]*) printf 'invalid failed-start PID %q\n' "$pid" >&2; return 1 ;; esac
     if output=$(compose exec -T "$service" kill -0 "$pid" 2>&1); then
         printf 'failed-start client PID %s is still running\n' "$pid" >&2
