@@ -150,9 +150,9 @@ func (e *Engine) Prepare(ctx context.Context, cfg Config, protector SocketProtec
 		e.prepareMu.Unlock()
 		select {
 		case <-e.actor.Done():
-			return Info{ServerCompatibility: update.Unknown}, net.ErrClosed
+			return Info{}, net.ErrClosed
 		default:
-			return Info{ServerCompatibility: update.Unknown}, ErrAlreadyPrepared
+			return Info{}, ErrAlreadyPrepared
 		}
 	}
 	e.prepareUsed = true
@@ -167,9 +167,9 @@ func (e *Engine) Prepare(ctx context.Context, cfg Config, protector SocketProtec
 		e.actor.Cancel()
 		closeErr := e.actor.Wait()
 		if ctx.Err() != nil {
-			return Info{ServerCompatibility: update.Unknown}, errors.Join(ctx.Err(), closeErr)
+			return Info{}, errors.Join(ctx.Err(), closeErr)
 		}
-		return Info{ServerCompatibility: update.Unknown}, errors.Join(net.ErrClosed, closeErr)
+		return Info{}, errors.Join(net.ErrClosed, closeErr)
 	}
 	select {
 	case result := <-command.result:
@@ -186,7 +186,7 @@ func (e *Engine) Prepare(ctx context.Context, cfg Config, protector SocketProtec
 			if err == nil {
 				err = net.ErrClosed
 			}
-			return Info{ServerCompatibility: update.Unknown}, err
+			return Info{}, err
 		}
 	}
 }

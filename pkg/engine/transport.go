@@ -52,9 +52,8 @@ func newPanicError(worker string, value any) error {
 }
 
 func prepareTransport(ctx context.Context, cfg Config, protector SocketProtector) (result preparedTransport, err error) {
-	// The zero value of update.Compatibility is Compatible; an Info that was
-	// never classified must read as Unknown.
-	result.info.ServerCompatibility = update.Unknown
+	// A failed query is unknown whatever else the probe returned; the zero
+	// value of ServerStatus is already Unknown.
 	var client *gossh.Client
 	var session *yamux.Session
 	defer func() {
@@ -107,7 +106,7 @@ func prepareTransport(ctx context.Context, cfg Config, protector SocketProtector
 	serverStatus, statusErr := serverVersionProbe(ctx, client, cfg.ClientVersion)
 	if statusErr != nil {
 		// A failed query is unknown whatever else the probe returned.
-		serverStatus = update.ServerStatus{ClientVersion: cfg.ClientVersion, Compatibility: update.Unknown}
+		serverStatus = update.ServerStatus{ClientVersion: cfg.ClientVersion}
 		log.WithError(statusErr).Warn("could not determine server version")
 	} else if serverStatus.Compatibility == update.Incompatible {
 		log.Warnf("client/server versions are incompatible: client=%s server=%s", serverStatus.ClientVersion, serverStatus.ServerVersion)

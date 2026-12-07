@@ -10,14 +10,14 @@ import (
 )
 
 // Compatibility is the classification of a client version against a server
-// version. The zero value is Compatible, so a status that has not been
-// classified must start from Unknown.
+// version. The zero value is Unknown, so a status or Info that has not been
+// classified never reads as compatible.
 type Compatibility int
 
 const (
-	Compatible Compatibility = iota
+	Unknown Compatibility = iota
+	Compatible
 	Incompatible
-	Unknown
 )
 
 func (c Compatibility) String() string {
@@ -31,8 +31,9 @@ func (c Compatibility) String() string {
 	}
 }
 
-// ServerStatus is the outcome of a server version check. Compatibility is
-// Unknown unless both the client and the server reported a formal version.
+// ServerStatus is the outcome of a server version check. Compatibility and
+// ServerVersion stay at their zero values unless both the client and the
+// server reported a formal version.
 type ServerStatus struct {
 	ClientVersion, ServerVersion string
 	Compatibility                Compatibility
@@ -66,20 +67,21 @@ var remoteVersionProbe = func(ctx context.Context, client *gossh.Client) (string
 }
 
 // CheckServerVersion queries the server version over the existing SSH
-// connection and classifies it against the full client version. A failed
-// query or an unparsable version returns Unknown and a non-nil error; the
-// caller decides whether that is fatal. It makes no download or install.
+// connection and classifies it against the full client version. A client
+// without a formal version is rejected before the server is contacted. A
+// failed query or an unparsable version returns Unknown and a non-nil error;
+// the caller decides whether that is fatal. It makes no download or install.
 func CheckServerVersion(ctx context.Context, client *gossh.Client, clientVersion string) (ServerStatus, error) {
-	status := ServerStatus{ClientVersion: clientVersion, Compatibility: Unknown}
+	status := ServerStatus{ClientVersion: clientVersion}
+	parsedClient, err := ParseVersion(clientVersion)
+	if err != nil {
+		return status, err
+	}
 	output, err := remoteVersionProbe(ctx, client)
 	if err != nil {
 		return status, err
 	}
 	server, err := ParseVersionOutput(output)
-	if err != nil {
-		return status, err
-	}
-	parsedClient, err := ParseVersion(clientVersion)
 	if err != nil {
 		return status, err
 	}

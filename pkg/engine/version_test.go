@@ -63,6 +63,13 @@ func TestPrepareReportsServerCompatibilityWithoutBlocking(t *testing.T) {
 	}
 }
 
+// An Info that never reached the probe must not claim compatibility.
+func TestInfoZeroValueIsUnknown(t *testing.T) {
+	if (Info{}).ServerCompatibility != update.Unknown {
+		t.Fatalf("zero value = %v, want unknown", (Info{}).ServerCompatibility)
+	}
+}
+
 // An unknown server version is informational: startup continues and the
 // tunnel still comes up.
 func TestPrepareContinuesWhenServerVersionUnknown(t *testing.T) {

@@ -8,8 +8,9 @@ import (
 )
 
 // Info contains the network information learned while preparing an engine.
-// ServerCompatibility is Unknown whenever the server version could not be
-// determined; a compatibility result never blocks an ordinary session.
+// ServerCompatibility is Unknown (the zero value) whenever the server version
+// could not be determined; a compatibility result never blocks an ordinary
+// session.
 type Info struct {
 	DNSServers          []string
 	RemoteIPv6          bool

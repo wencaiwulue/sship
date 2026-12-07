@@ -133,9 +133,14 @@ func TestVersionCheckDialFailureIsUnknown(t *testing.T) {
 }
 
 func TestVersionCheckRequiresSSHTarget(t *testing.T) {
-	stubVersionCheckRoute(t, nil, update.ServerStatus{}, nil)
-	if _, err := runVersion(t, "--check"); err == nil || errors.Is(err, ErrUnknown) {
-		t.Fatalf("missing SSH target must be a usage error, got %v", err)
+	spy := stubVersionCheckRoute(t, nil, update.ServerStatus{}, nil)
+	_, err := runVersion(t, "--check")
+	// Exit 1 is reserved for a known incompatibility; a missing target is unknown.
+	if !errors.Is(err, ErrUnknown) || errors.Is(err, ErrIncompatible) {
+		t.Fatalf("missing SSH target must exit as unknown, got %v", err)
+	}
+	if spy.dialed || spy.checked {
+		t.Fatalf("dialed=%v probed=%v; a missing SSH target must not contact the server", spy.dialed, spy.checked)
 	}
 }
 

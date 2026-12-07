@@ -79,8 +79,10 @@ func CmdVersion() *cobra.Command {
 			// no server installation, so engine and client are never involved.
 			cfg := config.DefaultClientConfig()
 			cfg.SSH = sshConf
+			// Exit 1 is reserved for a known incompatibility; anything that
+			// prevents the query, including a missing SSH target, is unknown.
 			if err := cfg.Apply(); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", ErrUnknown, err)
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
 			defer cancel()

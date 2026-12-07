@@ -19,6 +19,37 @@ func stubVersionProbe(t *testing.T, probe func(context.Context, *gossh.Client) (
 	t.Cleanup(func() { remoteVersionProbe = old })
 }
 
+// A status that was never classified must read as unknown, not compatible.
+func TestCompatibilityZeroValueIsUnknown(t *testing.T) {
+	if (ServerStatus{}).Compatibility != Unknown || Compatibility(0) != Unknown {
+		t.Fatalf("zero value = %v, want unknown", (ServerStatus{}).Compatibility)
+	}
+}
+
+// A client without a formal version cannot be compared, so the server is not
+// contacted at all.
+func TestCheckServerVersionRejectsInvalidClientVersionWithoutProbing(t *testing.T) {
+	for _, clientVersion := range []string{"", "latest"} {
+		t.Run(clientVersion, func(t *testing.T) {
+			probed := false
+			stubVersionProbe(t, func(context.Context, *gossh.Client) (string, error) {
+				probed = true
+				return "Version: v1.3.1\n", nil
+			})
+			status, err := CheckServerVersion(context.Background(), nil, clientVersion)
+			if err == nil {
+				t.Fatal("invalid client version must be an error")
+			}
+			if probed {
+				t.Fatal("invalid client version must not run the remote probe")
+			}
+			if status != (ServerStatus{ClientVersion: clientVersion}) {
+				t.Fatalf("status=%#v, want unknown with no server version", status)
+			}
+		})
+	}
+}
+
 func TestCheckServerVersionClassifiesCompatibility(t *testing.T) {
 	stubVersionProbe(t, func(context.Context, *gossh.Client) (string, error) { return "Version: v1.2.3\n", nil })
 	status, err := CheckServerVersion(context.Background(), nil, "v1.3.0")
