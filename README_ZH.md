@@ -406,6 +406,32 @@ go test ./...    # 单元测试
 make test-e2e    # A 档 e2e：docker-compose（sshd + httpbin），无需 root
 ```
 
+Docker 场景测试分为四个可独立运行的组。先构建一次带故障注入的二进制，
+再依次运行各组；这些组使用固定 Compose 子网，不能并发共享这些网络。
+
+```shell
+make build-e2e
+./e2e/run-scenarios.sh protocol-network
+./e2e/run-scenarios.sh failure-reconnect
+./e2e/run-scenarios.sh lifecycle-cleanup
+./e2e/run-scenarios.sh peer-tunneling
+```
+
+每个场景都会在 `e2e/artifacts/<group>/<scenario>/` 下写入脱敏日志、清理证据、
+诊断信息和 `result.json`。成功时状态为 `PASS`；断言、清理、产物处理或其他
+意外错误为 `FAIL`；有界 Docker/镜像仓库初始化以状态码 90 退出时为 `INFRA`；
+场景超时包装器以状态码 124 退出时为 `TIMEOUT`。每个场景默认限时 120 秒，
+可用 `E2E_SCENARIO_TIMEOUT` 覆盖。单个场景失败后仍会继续执行后续场景，
+但只要存在非 `PASS` 结果，整组最终就以非零状态退出。
+
+GitHub Actions 将同样四组作为独立的 `e2e-scenarios` 检查运行。每个检查的
+job 上限为 20 分钟，每组另有 900 秒超时包装器；到期后依次向进程组发送
+SIGQUIT、SIGTERM、SIGKILL，以便在终止前输出诊断信息。workflow 通过
+`set -o pipefail` 保留经 `tee` 传递的实际退出状态，并且无论成功或失败，
+都为每组上传保留七天的产物，其中包括 `build.log`、`group.log` 和各场景结果。
+这些 Docker 检查不会构建或验证 Android App：`.github/workflows/android.yml`
+仍是独立的 Android CI 门禁，真机验证方法见上文。
+
 B 档冒烟测试（`make smoke-test`）会运行真实 client，创建 TUN 设备并把真实
 流量送进隧道。需要 `sudo` 和一台真实的 SSH server：
 

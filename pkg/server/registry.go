@@ -474,7 +474,7 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 	if !watcherStarted {
 		return RegisterResponse{}, errors.New("registry control watcher startup failed")
 	}
-	entry.writer = newSnapshotWriter(r.ctx, registration.control)
+	entry.writer = newSnapshotWriter(r.ctx, registration.control, registration.clientID)
 	if err := r.superviseSnapshotWriter(state, entry, watcherFatal); err != nil {
 		return RegisterResponse{}, err
 	}
@@ -557,7 +557,7 @@ func (r *PeerRegistry) subscribe(state *registryState, registration peerRegistra
 	if !watcherStarted {
 		return errors.New("registry control watcher startup failed")
 	}
-	entry.writer = newSnapshotWriter(r.ctx, registration.control)
+	entry.writer = newSnapshotWriter(r.ctx, registration.control, registration.clientID)
 	if err := r.superviseSnapshotWriter(state, entry, watcherFatal); err != nil {
 		return err
 	}

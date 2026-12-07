@@ -178,8 +178,17 @@ func (c *tunConn) Close() (err error) {
 	return c.ifce.Close()
 }
 
+// tunLocalAddr preserves the IPv4 listener address in dual-stack mode and
+// falls back to IPv6 when no IPv4 address was configured.
+func tunLocalAddr(addr, addr6 net.Addr) net.Addr {
+	if ipAddr, ok := addr.(*net.IPAddr); ok && ipAddr.IP == nil {
+		return addr6
+	}
+	return addr
+}
+
 func (c *tunConn) LocalAddr() net.Addr {
-	return c.addr
+	return tunLocalAddr(c.addr, c.addr6)
 }
 
 func (c *tunConn) RemoteAddr() net.Addr {

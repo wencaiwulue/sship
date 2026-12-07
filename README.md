@@ -462,6 +462,36 @@ go test ./...    # unit tests
 make test-e2e    # tier-A e2e: docker-compose (sshd + httpbin), no root needed
 ```
 
+The Docker scenario suite is split into four independently runnable groups.
+Build the fault-instrumented binary once, then run the groups sequentially:
+they use fixed Compose subnets and must not share those networks concurrently.
+
+```shell
+make build-e2e
+./e2e/run-scenarios.sh protocol-network
+./e2e/run-scenarios.sh failure-reconnect
+./e2e/run-scenarios.sh lifecycle-cleanup
+./e2e/run-scenarios.sh peer-tunneling
+```
+
+Each scenario writes sanitized logs, cleanup evidence, diagnostics and
+`result.json` under `e2e/artifacts/<group>/<scenario>/`. A result is `PASS` on
+success, `FAIL` for an assertion, cleanup, artifact or other unexpected error,
+`INFRA` when bounded Docker/registry setup exits with status 90, or `TIMEOUT`
+when the scenario wrapper exits with status 124. The default per-scenario
+timeout is 120 seconds (`E2E_SCENARIO_TIMEOUT` overrides it). The runner keeps
+executing later scenarios, then exits non-zero if any result is not `PASS`.
+
+GitHub Actions runs the same four groups as separate `e2e-scenarios` checks.
+Each check has a 20-minute job limit and wraps its group in a 900-second
+timeout; on expiry the wrapper sends SIGQUIT, then SIGTERM, then SIGKILL to the
+process group so diagnostics can be flushed before termination. The workflow
+preserves the wrapped exit status through `tee` and uploads one seven-day
+artifact per group on success or failure, including `build.log`, `group.log`
+and the per-scenario results. These Docker checks do not build or verify the
+Android app: `.github/workflows/android.yml` remains the separate Android CI
+gate, with real-device validation described above.
+
 Tier-B smoke test (`make smoke-test`) runs the real client with a TUN device
 and routes real traffic through the tunnel. It needs `sudo` and a real SSH
 server:

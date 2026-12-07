@@ -6,6 +6,7 @@
 set -e
 if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
 cd "$(dirname "$0")/.."
+. e2e/lib/peer-smoke.sh || exit 1
 
 compose="docker compose -f e2e/smoke-compose.yml"
 PEER_POOL=198.18.0.0/16
@@ -13,32 +14,13 @@ PEER_POOL_HOST_PREFIX=$(printf '%s\n' "${PEER_POOL%/*}" | awk -F. '{print $1 "."
 HTTP_PORT=18080
 UDP_PORT=18081
 CHURN_CYCLES=20
-
-client_pid() {
-  $compose exec -T "$1" sh -c 'cat /tmp/sship.pid 2>/dev/null || true'
-}
-
-client_running() {
-  service=$1
-  pid=$(client_pid "$service")
-  [ -n "$pid" ] && $compose exec -T "$service" kill -0 "$pid" 2>/dev/null
-}
-
-stop_client() {
-  service=$1
-  pid=$(client_pid "$service")
-  if [ -n "$pid" ] && $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-    $compose exec -T "$service" kill -TERM "$pid"
-    for i in $(seq 1 20); do
-      if ! $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
-      [ "$i" = 20 ] && { echo "ERROR: $service did not stop within 20s" >&2; return 1; }
-      sleep 1
-    done
-  fi
-  $compose exec -T "$service" rm -f /tmp/sship.pid
-}
+# The standalone smoke retains every stage. The scenario runner selects the
+# same real assertions in isolated Compose projects without duplicating them.
+PEER_SMOKE_CASE=${PEER_SMOKE_CASE:-all}
+case "$PEER_SMOKE_CASE" in
+  all|dynamic_tcp_udp|frequent_churn|lease_recovery|outbound_only) ;;
+  *) echo "ERROR: unknown PEER_SMOKE_CASE $PEER_SMOKE_CASE" >&2; exit 2 ;;
+esac
 
 start_client() {
   service=$1
@@ -54,7 +36,7 @@ start_client() {
     exec sship client --ssh-addr sshd:22 --ssh-username root --ssh-password testpassword \
       --port 56788 --stack ipv4 \
       --install-server=false --peer-sharing='"$sharing"' > /tmp/sship.log 2>&1'
-  for i in $(seq 1 40); do
+  for i in $(seq 1 400); do
     if $compose exec -T "$service" grep -q "sship is up" /tmp/sship.log 2>/dev/null; then
       if [ "$sharing" = false ] || [ -n "$(assigned_address "$service")" ]; then
         pid=$(client_pid "$service")
@@ -78,12 +60,12 @@ start_client() {
       $compose exec -T "$service" cat /tmp/sship.log >&2 || true
       return 1
     fi
-    [ "$i" = 40 ] && {
+    [ "$i" = 400 ] && {
       echo "ERROR: $service did not finish startup/registration:" >&2
       $compose exec -T "$service" cat /tmp/sship.log >&2 || true
       return 1
     }
-    sleep 1
+    sleep 0.1
   done
 }
 
@@ -135,10 +117,8 @@ peer_host_routes() {
     echo "ERROR: $service TUN device was not captured" >&2
     return 1
   }
-  if ! main_routes=$($compose exec -T "$service" ip -o -4 route show table main); then
-    echo "ERROR: could not query $service main route table" >&2
-    return 1
-  fi
+  # One table-all query is an atomic snapshot for both validations. Splitting
+  # main/all into separate Docker execs doubled latency across 40 churn waits.
   if ! all_routes=$($compose exec -T "$service" ip -o -4 route show table all); then
     echo "ERROR: could not query $service all route tables" >&2
     return 1
@@ -185,7 +165,7 @@ peer_host_routes() {
     printf '%s\n' "$invalid_routes" >&2
     return 1
   }
-  if ! host_routes=$(printf '%s\n' "$main_routes" | awk \
+  if ! host_routes=$(printf '%s\n' "$all_routes" | awk \
     -v pool_prefix="$PEER_POOL_HOST_PREFIX" -v device="$device" '
     function is_pool_host(destination, parts, address, rest, octets) {
       if (split(destination, parts, "/") > 1 && parts[2] != "32") return 0
@@ -196,15 +176,50 @@ peer_host_routes() {
         octets[1] ~ /^[0-9]+$/ && octets[2] ~ /^[0-9]+$/ &&
         octets[1] <= 255 && octets[2] <= 255
     }
-    $2 == "dev" && $3 == device && is_pool_host($1) {
-      sub(/\/32$/, "", $1)
-      print $1
+    {
+      type = "unicast"
+      destination = $1
+      dev_field = 2
+      if ($1 ~ /^(unicast|local|broadcast|multicast|throw|unreachable|blackhole|prohibit|nat)$/) {
+        type = $1
+        destination = $2
+        dev_field = 3
+      }
+      table = "main"
+      for (i = 1; i <= NF; i++) {
+        if ($i == "table") table = $(i + 1)
+      }
+      if (type == "unicast" && table == "main" &&
+          $dev_field == "dev" && $(dev_field + 1) == device && is_pool_host(destination)) {
+        sub(/\/32$/, "", destination)
+        print destination
+      }
     }
   '); then
     echo "ERROR: could not parse $service main route table" >&2
     return 1
   fi
   printf '%s\n' "$host_routes" | sort
+}
+
+# Query both clients concurrently, but always join both jobs and fail closed if
+# either query or capture fails. Each client still uses one atomic table-all snapshot.
+route_state_observation() {
+  observation_dir=$(mktemp -d "${TMPDIR:-/tmp}/sship-peer-routes.XXXXXX") || return 1
+  peer_host_routes client-b "$B_TUN_DEVICE" >"$observation_dir/b" &
+  observation_b_pid=$!
+  peer_host_routes client "$A_TUN_DEVICE" >"$observation_dir/a" &
+  observation_a_pid=$!
+  if wait "$observation_b_pid"; then observation_b_rc=0; else observation_b_rc=$?; fi
+  if wait "$observation_a_pid"; then observation_a_rc=0; else observation_a_rc=$?; fi
+  if actual_b=$(cat "$observation_dir/b"); then capture_b_rc=0; else capture_b_rc=$?; fi
+  if actual_a=$(cat "$observation_dir/a"); then capture_a_rc=0; else capture_a_rc=$?; fi
+  if rm -rf "$observation_dir"; then cleanup_rc=0; else cleanup_rc=$?; fi
+  if [ "$observation_b_rc" != 0 ] || [ "$observation_a_rc" != 0 ] ||
+     [ "$capture_b_rc" != 0 ] || [ "$capture_a_rc" != 0 ] || [ "$cleanup_rc" != 0 ]; then
+    echo "ERROR: concurrent peer route observation failed (B=$observation_b_rc A=$observation_a_rc capture=$capture_b_rc/$capture_a_rc cleanup=$cleanup_rc)" >&2
+    return 1
+  fi
 }
 
 # B's expected routes come first, then A's. Require two identical observations
@@ -217,9 +232,8 @@ wait_for_route_state() {
   stable=0
   actual_b=
   actual_a=
-  for i in $(seq 1 30); do
-    actual_b=$(peer_host_routes client-b "$B_TUN_DEVICE") || return 1
-    actual_a=$(peer_host_routes client "$A_TUN_DEVICE") || return 1
+  for i in $(seq 1 300); do
+    route_state_observation || return 1
     if [ "$actual_b" = "$expected_b" ] && [ "$actual_a" = "$expected_a" ]; then
       if [ "$stable" = 1 ] && [ "$actual_b" = "$previous_b" ] && [ "$actual_a" = "$previous_a" ]; then
         return 0
@@ -230,7 +244,7 @@ wait_for_route_state() {
     fi
     previous_b=$actual_b
     previous_a=$actual_a
-    [ "$i" = 30 ] && {
+    [ "$i" = 300 ] && {
       echo "ERROR: peer host routes did not remain converged for two observations" >&2
       echo "B expected: [$expected_b], actual: [$actual_b]" >&2
       echo "A expected: [$expected_a], actual: [$actual_a]" >&2
@@ -240,48 +254,30 @@ wait_for_route_state() {
       $compose exec -T client tail -n 60 /tmp/sship.log >&2 || true
       return 1
     }
-    sleep 1
+    if [ "$stable" = 1 ]; then
+      # Preserve the original two identical observations one second apart.
+      sleep 1
+    else
+      sleep 0.1
+    fi
   done
 }
 
 wait_for_peer_http() {
   address=$1
   code=000
-  for i in $(seq 1 20); do
+  for i in $(seq 1 200); do
     if code=$($compose exec -T client-b curl -sS -m 3 -o /dev/null -w '%{http_code}' \
       "http://$address:$HTTP_PORT/") && [ "$code" = 200 ]; then
       return 0
     fi
-    [ "$i" = 20 ] && {
+    [ "$i" = 200 ] && {
       echo "ERROR: peer HTTP did not recover for $address:$HTTP_PORT (last status $code)" >&2
       $compose exec -T client-b tail -n 60 /tmp/sship.log >&2 || true
       return 1
     }
-    sleep 1
+    sleep 0.1
   done
-}
-
-stop_test_services() {
-  service=$1
-  for name in httpd udp-echo; do
-    pid=$($compose exec -T "$service" sh -c "cat /tmp/$name.pid 2>/dev/null || true")
-    if [ -n "$pid" ] && $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-      $compose exec -T "$service" kill -TERM "$pid" 2>/dev/null || true
-    fi
-  done
-  for name in httpd udp-echo; do
-    pid=$($compose exec -T "$service" sh -c "cat /tmp/$name.pid 2>/dev/null || true")
-    if [ -n "$pid" ]; then
-      for i in $(seq 1 10); do
-        if ! $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-          break
-        fi
-        [ "$i" = 10 ] && { echo "ERROR: $service test service $name did not stop" >&2; return 1; }
-        sleep 1
-      done
-    fi
-  done
-  $compose exec -T "$service" rm -f /tmp/httpd.pid /tmp/udp-echo.pid
 }
 
 cleanup() {
@@ -289,6 +285,18 @@ cleanup() {
   stop_client client-b >/dev/null 2>&1 || true
   stop_test_services client >/dev/null 2>&1 || true
   stop_test_services client-b >/dev/null 2>&1 || true
+}
+
+finish_selected_case() {
+  stop_client client
+  stop_client client-b
+  stop_test_services client
+  stop_test_services client-b
+  wait_for_route_state "" ""
+  # Recheck after cleanup to reject delayed route resurrection.
+  wait_for_route_state "" ""
+  echo "PEER SMOKE CASE $PEER_SMOKE_CASE OK"
+  exit 0
 }
 trap cleanup EXIT
 
@@ -321,15 +329,14 @@ $compose exec -T -d client sh -c '
   busybox-extras httpd -f -p 127.0.0.1:'"$HTTP_PORT"' -h /tmp/peer-http > /tmp/httpd.log 2>&1 &
   echo $! > /tmp/httpd.pid
   wait'
-for i in $(seq 1 10); do
+for i in $(seq 1 100); do
   if $compose exec -T client nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
     break
   fi
-  [ "$i" = 10 ] && { echo "ERROR: loopback HTTP service did not start" >&2; exit 1; }
-  sleep 1
+  [ "$i" = 100 ] && { echo "ERROR: loopback HTTP service did not start" >&2; exit 1; }
+  sleep 0.1
 done
-HTTPD_PID=$($compose exec -T client sh -c 'cat /tmp/httpd.pid 2>/dev/null || true')
-[ -n "$HTTPD_PID" ] || { echo "ERROR: HTTP service did not record its PID" >&2; exit 1; }
+HTTPD_PID=$(read_pidfile client /tmp/httpd.pid) || exit 1
 
 # 4. No second registration: B uses A's virtual IP and the unchanged port.
 if ! HTTP_CODE=$($compose exec -T client-b curl -sS -m 10 -o /tmp/peer-http-response \
@@ -343,23 +350,25 @@ $compose exec -T client-b grep -q peer-http-ok /tmp/peer-http-response
 echo "TCP: B received HTTP 200 from $A_ADDRESS:$HTTP_PORT after dynamic service start"
 
 # 5. Start a second, loopback-only UDP echo service after registration as well.
+# Frequent churn keeps the initial TCP/HTTP assertion but leaves UDP to the
+# dedicated dynamic scenario so its mandatory 20 cycles fit the 120s bound.
+if [ "$PEER_SMOKE_CASE" != frequent_churn ]; then
 $compose exec -T -d client sh -c '
   socat UDP-LISTEN:'"$UDP_PORT"',bind=127.0.0.1,pf=ip4,reuseaddr ECHO > /tmp/udp-echo.log 2>&1 &
   echo $! > /tmp/udp-echo.pid
   wait'
-for i in $(seq 1 10); do
+for i in $(seq 1 100); do
   if $compose exec -T client ss -H -u -l | grep -q "127.0.0.1:$UDP_PORT"; then
     break
   fi
-  [ "$i" = 10 ] && {
+  [ "$i" = 100 ] && {
     echo "ERROR: loopback UDP service did not start" >&2
     $compose exec -T client cat /tmp/udp-echo.log >&2 || true
     exit 1
   }
-  sleep 1
+  sleep 0.1
 done
-UDP_ECHO_PID=$($compose exec -T client sh -c 'cat /tmp/udp-echo.pid 2>/dev/null || true')
-[ -n "$UDP_ECHO_PID" ] || { echo "ERROR: UDP service did not record its PID" >&2; exit 1; }
+UDP_ECHO_PID=$(read_pidfile client /tmp/udp-echo.pid) || exit 1
 UDP_STARTED=$(date +%s)
 if ! UDP_RESPONSE=$($compose exec -T client-b sh -c \
   "printf peer-udp-ok | socat -t 5 -T 5 - UDP:$A_ADDRESS:$UDP_PORT"); then
@@ -381,9 +390,13 @@ UDP_ELAPSED=$(($(date +%s) - UDP_STARTED))
   exit 1
 }
 echo "UDP: B received echo from $A_ADDRESS:$UDP_PORT after dynamic service start"
+fi
+[ "$PEER_SMOKE_CASE" != dynamic_tcp_udp ] || finish_selected_case
 
 # 6. Restart only A. Its persisted client identity and preferred address must
-# recover the original lease; B remains connected throughout.
+# recover the original lease; B remains connected throughout. The lease scenario
+# owns this assertion; churn does not spend its bounded budget repeating it.
+if [ "$PEER_SMOKE_CASE" != frequent_churn ]; then
 stop_client client
 start_client client true
 RESTARTED_A_ADDRESS=$(assigned_address client)
@@ -396,25 +409,30 @@ HTTP_CODE=$($compose exec -T client-b curl -sS -m 10 -o /dev/null -w '%{http_cod
   "http://$RESTARTED_A_ADDRESS:$HTTP_PORT/")
 [ "$HTTP_CODE" = 200 ] || { echo "ERROR: HTTP after A restart returned $HTTP_CODE" >&2; exit 1; }
 echo "restart: A reused $A_ADDRESS and served B without another service registration"
+fi
+[ "$PEER_SMOKE_CASE" != lease_recovery ] || finish_selected_case
 
 # 7. Churn A while B stays connected. Every transition waits for the complete
 # route state, not merely for A's own route to appear or disappear.
-cycle=1
-while [ "$cycle" -le "$CHURN_CYCLES" ]; do
-  stop_client client
-  wait_for_route_state "" ""
+if [ "$PEER_SMOKE_CASE" != outbound_only ]; then
+  cycle=1
+  while [ "$cycle" -le "$CHURN_CYCLES" ]; do
+    stop_client client
+    wait_for_route_state "" ""
 
-  start_client client true
-  CHURNED_A_ADDRESS=$(assigned_address client)
-  [ "$CHURNED_A_ADDRESS" = "$A_ADDRESS" ] || {
-    echo "ERROR: A address changed during churn cycle $cycle: $A_ADDRESS -> $CHURNED_A_ADDRESS" >&2
-    exit 1
-  }
-  wait_for_route_state "$A_ADDRESS" "$B_ADDRESS"
-  wait_for_peer_http "$A_ADDRESS"
-  echo "churn $cycle/$CHURN_CYCLES: offline routes removed; online /32 routes and HTTP recovered"
-  cycle=$((cycle + 1))
-done
+    start_client client true
+    CHURNED_A_ADDRESS=$(assigned_address client)
+    [ "$CHURNED_A_ADDRESS" = "$A_ADDRESS" ] || {
+      echo "ERROR: A address changed during churn cycle $cycle: $A_ADDRESS -> $CHURNED_A_ADDRESS" >&2
+      exit 1
+    }
+    wait_for_route_state "$A_ADDRESS" "$B_ADDRESS"
+    wait_for_peer_http "$A_ADDRESS"
+    echo "churn $cycle/$CHURN_CYCLES: offline routes removed; online /32 routes and HTTP recovered"
+    cycle=$((cycle + 1))
+  done
+fi
+[ "$PEER_SMOKE_CASE" != frequent_churn ] || finish_selected_case
 
 # 8. An ordinary reconnect with sharing disabled must unregister the old address
 # while retaining an outbound-only subscription to B.
@@ -431,15 +449,14 @@ $compose exec -T -d client-b sh -c '
   busybox-extras httpd -f -p 127.0.0.1:'"$HTTP_PORT"' -h /tmp/peer-http > /tmp/httpd.log 2>&1 &
   echo $! > /tmp/httpd.pid
   wait'
-for i in $(seq 1 10); do
+for i in $(seq 1 100); do
   if $compose exec -T client-b nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
     break
   fi
-  [ "$i" = 10 ] && { echo "ERROR: B loopback HTTP service did not start" >&2; exit 1; }
-  sleep 1
+  [ "$i" = 100 ] && { echo "ERROR: B loopback HTTP service did not start" >&2; exit 1; }
+  sleep 0.1
 done
-B_HTTPD_PID=$($compose exec -T client-b sh -c 'cat /tmp/httpd.pid 2>/dev/null || true')
-[ -n "$B_HTTPD_PID" ] || { echo "ERROR: B HTTP service did not record its PID" >&2; exit 1; }
+B_HTTPD_PID=$(read_pidfile client-b /tmp/httpd.pid) || exit 1
 if ! DISABLED_HTTP_CODE=$($compose exec -T client curl -sS -m 10 \
   -o /tmp/peer-b-http-response -w '%{http_code}' "http://$B_ADDRESS:$HTTP_PORT/"); then
   echo "ERROR: outbound-only A could not connect to B's HTTP service" >&2
@@ -472,10 +489,7 @@ for service in client client-b; do
     client-b) pid=$CLIENT_B_PID ;;
   esac
   [ -n "$pid" ] || { echo "ERROR: $service PID was not captured" >&2; exit 1; }
-  if $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-    echo "ERROR: $service client process $pid is still running" >&2
-    exit 1
-  fi
+  assert_process_absent "$service" "$pid" || exit 1
   SESSIONS=$($compose exec -T "$service" ss -H -tn state established '( dport = :22 )')
   [ -z "$SESSIONS" ] || { echo "ERROR: $service retained SSH session: $SESSIONS" >&2; exit 1; }
 done
@@ -484,27 +498,12 @@ for name in httpd udp-echo; do
     httpd) pid=$HTTPD_PID ;;
     udp-echo) pid=$UDP_ECHO_PID ;;
   esac
-  if $compose exec -T client kill -0 "$pid" 2>/dev/null; then
-    echo "ERROR: test service $name process $pid is still running" >&2
-    exit 1
-  fi
+  assert_process_absent client "$pid" || exit 1
 done
-if $compose exec -T client-b kill -0 "$B_HTTPD_PID" 2>/dev/null; then
-  echo "ERROR: B test HTTP service process $B_HTTPD_PID is still running" >&2
-  exit 1
-fi
-if $compose exec -T client nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
-  echo "ERROR: A test HTTP service still accepts connections" >&2
-  exit 1
-fi
-if $compose exec -T client-b nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
-  echo "ERROR: B test HTTP service still accepts connections" >&2
-  exit 1
-fi
-if $compose exec -T client ss -H -u -l | grep -F "127.0.0.1:$UDP_PORT" >/dev/null; then
-  echo "ERROR: test UDP listener is still present" >&2
-  exit 1
-fi
+assert_process_absent client-b "$B_HTTPD_PID" || exit 1
+assert_tcp_refused client 127.0.0.1 "$HTTP_PORT" || exit 1
+assert_tcp_refused client-b 127.0.0.1 "$HTTP_PORT" || exit 1
+assert_udp_listener_absent client 127.0.0.1 "$UDP_PORT" || exit 1
 
 # Recheck after every other cleanup assertion to catch delayed route resurrection.
 wait_for_route_state "" ""

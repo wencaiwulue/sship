@@ -12,29 +12,32 @@ import (
 )
 
 type dnsGuard struct {
-	config dns.ClientConfig
-	device *net.Interface
-	once   sync.Once
-	err    error
+	restore func() error
+	once    sync.Once
+	err     error
 }
 
 var (
 	appendDNS = pkgdns.Append
-	removeDNS = pkgdns.Remove
+	// snapshotDNS is implemented by the platform files. Non-Android Linux reads
+	// raw resolver bytes; Darwin, Windows and Android retain their platform Remove.
+	snapshotDNS = snapshotDNSPlatform
 )
 
 func newDNSGuard(ctx context.Context, servers []string, device *net.Interface) (*dnsGuard, error) {
 	config := dns.ClientConfig{Servers: append([]string(nil), servers...)}
+	restore, err := snapshotDNS(ctx, config, device)
+	if err != nil {
+		return nil, err
+	}
 	if err := appendDNS(ctx, config, device); err != nil {
 		return nil, err
 	}
-	return &dnsGuard{config: config, device: device}, nil
+	return &dnsGuard{restore: restore}, nil
 }
 
 func (g *dnsGuard) Restore() error {
-	g.once.Do(func() {
-		g.err = removeDNS(context.Background(), g.config, g.device)
-	})
+	g.once.Do(func() { g.err = g.restore() })
 	return g.err
 }
 

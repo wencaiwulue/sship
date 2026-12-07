@@ -28,6 +28,14 @@ var ErrPeerSubscription = errors.New("peer snapshot subscription interrupted")
 // the linearization point between Open returning and its outcome publication.
 var openOutcomePublicationHook func()
 
+// controlStreamHook is nil in ordinary builds. The e2e-tagged implementation
+// attaches a signal-triggered fault watcher to the existing peer actor.
+var controlStreamHook func(*lifecycle.Actor, net.Conn) error
+
+// registerRequestHook is nil in production. The e2e build uses it to force
+// deterministic client identity and preferred-address registration attempts.
+var registerRequestHook func(*RegisterRequest)
+
 // Options configures the peer snapshot subscription and optional localhost
 // reverse flows. A nonempty RouteDevice creates a Client-owned route manager.
 type Options struct {
@@ -159,6 +167,9 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 		DisplayName: c.options.DisplayName, PreferredAddress: c.options.PreferredAddress,
 		Share: c.options.Enabled,
 	}
+	if registerRequestHook != nil {
+		registerRequestHook(&request)
+	}
 	if err := request.Validate(); err != nil {
 		status.Err = err
 		return
@@ -273,6 +284,12 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 	status.Pool = response.PeerAddressPool
 	if c.options.Enabled {
 		c.routes.SetOwnAddress(response.VirtualAddress)
+	}
+	if controlStreamHook != nil {
+		if err := controlStreamHook(actor, control); err != nil {
+			status.Err = fmt.Errorf("install e2e control fault watcher: %w", err)
+			return
+		}
 	}
 	keepControl = true
 	registered = true

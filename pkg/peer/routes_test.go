@@ -1,9 +1,11 @@
 package peer
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -200,6 +202,26 @@ func (f *fakePeerRouteTimers) wait(t *testing.T, index int) *fakePeerRouteTimer 
 		case <-time.After(5 * time.Second):
 			t.Fatalf("timed out waiting for timer %d", index)
 		}
+	}
+}
+
+func TestRouteManagerReconcileObservationUsesEffectiveDesiredSet(t *testing.T) {
+	oldHook := peerRouteReconcileHook
+	t.Cleanup(func() { peerRouteReconcileHook = oldHook })
+	var observed []string
+	peerRouteReconcileHook = func(addresses []string, err error) {
+		if err != nil {
+			t.Errorf("observation error = %v", err)
+		}
+		observed = append([]string(nil), addresses...)
+	}
+	manager, _ := newTestRouteManager(t, "tun0")
+	manager.SetOwnAddress("198.18.0.23")
+	if err := manager.Reconcile([]string{"198.18.0.23", "198.18.0.2"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"198.18.0.2"}; !reflect.DeepEqual(observed, want) {
+		t.Fatalf("observed desired routes = %v, want own address excluded %v", observed, want)
 	}
 }
 
@@ -450,6 +472,24 @@ func TestRouteManagerNewSnapshotReplacesRetry(t *testing.T) {
 	}
 }
 
+func waitPeerRouteCloseCallers(t *testing.T, want int, release func()) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		got := bytes.Count(buf[:n], []byte("(*PeerRouteManager).Close("))
+		if got == want {
+			return
+		}
+		if got > want || time.Now().After(deadline) {
+			release()
+			t.Fatalf("goroutines inside PeerRouteManager.Close = %d, want %d\n%s", got, want, buf[:n])
+		}
+		runtime.Gosched()
+	}
+}
+
 func TestRouteManagerCloseAggregatesErrorsAndJoinsActor(t *testing.T) {
 	manager, recorder := newTestRouteManager(t, "tun0")
 	if err := manager.Reconcile([]string{"198.18.0.2", "198.18.0.3"}); err != nil {
@@ -460,12 +500,12 @@ func TestRouteManagerCloseAggregatesErrorsAndJoinsActor(t *testing.T) {
 	recorder.failDeletes("198.18.0.3", secondErr)
 	recorder.deleteStarted = make(chan string, 2)
 	recorder.deleteGate = make(chan struct{})
+	releaseGate := sync.OnceFunc(func() { close(recorder.deleteGate) })
+	t.Cleanup(releaseGate)
 
 	const closers = 6
 	returned := make(chan error, closers)
-	for range closers {
-		go func() { returned <- manager.Close() }()
-	}
+	go func() { returned <- manager.Close() }()
 	select {
 	case address := <-recorder.deleteStarted:
 		if address != "198.18.0.2" {
@@ -474,12 +514,18 @@ func TestRouteManagerCloseAggregatesErrorsAndJoinsActor(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not begin route cleanup")
 	}
+	// Keep the first cleanup blocked until every other caller has observably
+	// entered Close. This exercises concurrent joining, not sequential repeats.
+	for range closers - 1 {
+		go func() { returned <- manager.Close() }()
+	}
+	waitPeerRouteCloseCallers(t, closers, releaseGate)
 	select {
 	case err := <-returned:
 		t.Fatalf("Close returned before route cleanup completed: %v", err)
 	default:
 	}
-	close(recorder.deleteGate)
+	releaseGate()
 	for range closers {
 		select {
 		case err := <-returned:

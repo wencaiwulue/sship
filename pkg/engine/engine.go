@@ -34,6 +34,11 @@ type Config struct {
 	Version string
 }
 
+// ErrTunnelClosed marks an established transport interruption. The CLI treats
+// it as transient and creates a fresh session; permanent startup errors do not
+// enter that reconnect path.
+var ErrTunnelClosed = errors.New("tunnel closed")
+
 // ErrAlreadyPrepared reports a rejected Prepare on an engine whose one
 // preparation attempt is still active or has succeeded.
 var ErrAlreadyPrepared = errors.New("engine already prepared")
@@ -53,6 +58,9 @@ var (
 	newRouter  = NewRouter
 	// probeV6 is a test seam for the IPv6 connectivity probe.
 	probeV6 = probeRemoteIPv6
+	// startE2EDataFaultWatcher is nil in ordinary builds. The e2e build attaches
+	// its signal watcher to this Engine actor so Close cancels and joins it.
+	startE2EDataFaultWatcher func(*lifecycle.Actor) bool
 )
 
 type prepareCommand struct {
@@ -226,6 +234,9 @@ func (e *Engine) Wait() error { return e.actor.Wait() }
 func (e *Engine) Done() <-chan struct{} { return e.actor.Done() }
 
 func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
+	if startE2EDataFaultWatcher != nil && !startE2EDataFaultWatcher(actor) {
+		return net.ErrClosed
+	}
 	state := engineState{phase: "New"}
 	prepared := make(chan prepareOutcome, 1)
 	started := make(chan startOutcome, 1)
@@ -343,7 +354,7 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 			// Ordinary registration rejection is a nonfatal, stable nil result.
 			// The nilled channel above prevents a closed Done from spinning.
 		case <-tunnelDead:
-			return state.shutdownChild(ctx, errors.New("tunnel closed"))
+			return state.shutdownChild(ctx, ErrTunnelClosed)
 		case <-linkDead:
 			return state.shutdownLink(ctx)
 		case <-flowsDone:
@@ -422,6 +433,13 @@ func (s *engineState) shutdown(cause error) error {
 	if s.dataPlane != nil {
 		s.dataPlane.closeStack()
 	}
+	if s.peer != nil {
+		// Stop snapshot reads and synchronously delete peer-owned routes before
+		// either yamux or the TUN disappears. Accept uses the peer session context,
+		// so this join does not require the Engine-owned transport to close first.
+		cleanup = errors.Join(cleanup, s.peer.Close())
+		s.peer = nil
+	}
 	if s.prepared.transport != nil {
 		cleanup = errors.Join(cleanup, s.prepared.transport.Close())
 	}
@@ -429,11 +447,6 @@ func (s *engineState) shutdown(cause error) error {
 		cleanup = errors.Join(cleanup, s.dataPlane.closeFlows())
 	}
 	cleanup = errors.Join(cleanup, closeRuntime(s.runtime))
-	if s.peer != nil {
-		// The transport above owns and closes yamux before peer Close joins Accept.
-		cleanup = errors.Join(cleanup, s.peer.Close())
-		s.peer = nil
-	}
 	cleanup = errors.Join(cleanup, s.closePendingPrepare())
 	cleanup = errors.Join(cleanup, s.closePendingStart())
 	if s.prepareDone != nil {

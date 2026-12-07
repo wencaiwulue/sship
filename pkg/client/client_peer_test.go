@@ -10,6 +10,7 @@ import (
 	logtest "github.com/sirupsen/logrus/hooks/test"
 
 	"github.com/wencaiwulue/sship/pkg/config"
+	"github.com/wencaiwulue/sship/pkg/engine"
 	"github.com/wencaiwulue/sship/pkg/peer"
 )
 
@@ -46,6 +47,57 @@ func TestConnectRetriesOnlySubscriptionInterruption(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("ordinary failure triggered %d reconnects, want none", calls)
+	}
+}
+
+func TestConnectRetriesTunnelInterruption(t *testing.T) {
+	oldRun, oldDelay := runClientSession, peerSubscriptionReconnectDelay
+	t.Cleanup(func() {
+		runClientSession, peerSubscriptionReconnectDelay = oldRun, oldDelay
+	})
+	peerSubscriptionReconnectDelay = 0
+
+	calls := 0
+	runClientSession = func(context.Context, *config.ClientConfig) error {
+		calls++
+		if calls == 1 {
+			return fmt.Errorf("fresh transport required: %w", engine.ErrTunnelClosed)
+		}
+		return nil
+	}
+	if err := Connect(context.Background(), config.DefaultClientConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("Connect attempts = %d, want a fresh transport after tunnel failure", calls)
+	}
+}
+
+func TestConnectDoesNotRetryPermanentFailures(t *testing.T) {
+	oldRun, oldDelay := runClientSession, peerSubscriptionReconnectDelay
+	t.Cleanup(func() {
+		runClientSession, peerSubscriptionReconnectDelay = oldRun, oldDelay
+	})
+	peerSubscriptionReconnectDelay = 0
+
+	for _, failure := range []string{
+		`invalid mode "invalid"`,
+		"ssh dial: host key mismatch for sshd: key unknown",
+		"ssh authentication failed",
+	} {
+		t.Run(failure, func(t *testing.T) {
+			calls := 0
+			runClientSession = func(context.Context, *config.ClientConfig) error {
+				calls++
+				return errors.New(failure)
+			}
+			if err := Connect(context.Background(), config.DefaultClientConfig()); err == nil || err.Error() != failure {
+				t.Fatalf("Connect error = %v, want %q", err, failure)
+			}
+			if calls != 1 {
+				t.Fatalf("permanent failure triggered %d attempts, want one", calls)
+			}
+		})
 	}
 }
 

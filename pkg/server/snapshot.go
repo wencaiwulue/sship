@@ -23,6 +23,10 @@ func Snapshot(addresses []string, revision uint64) PeerSnapshot {
 	}
 }
 
+// snapshotWriterControlHook is nil in production. The e2e build can wrap one
+// client's control writer with synchronous, writer-context-supervised faults.
+var snapshotWriterControlHook func(context.Context, string, net.Conn) net.Conn
+
 type snapshotWriter struct {
 	actor   *lifecycle.Actor
 	mu      sync.Mutex
@@ -36,10 +40,20 @@ type snapshotWriter struct {
 }
 
 // newSnapshotWriter takes ownership of control. Close closes control and joins
-// the writer actor, including when the actor has already failed.
-func newSnapshotWriter(ctx context.Context, control net.Conn) *snapshotWriter {
+// the writer actor, including when the actor has already failed. The optional
+// client ID is used only by the nil-by-default e2e fault hook.
+func newSnapshotWriter(ctx context.Context, control net.Conn, clientIDs ...string) *snapshotWriter {
+	clientID := ""
+	if len(clientIDs) > 0 {
+		clientID = clientIDs[0]
+	}
 	writer := &snapshotWriter{wake: make(chan struct{}, 1), control: control}
 	writer.actor = lifecycle.Start(ctx, "snapshot-writer", writer.run)
+	if snapshotWriterControlHook != nil {
+		// No snapshot can be offered before construction returns. Wrap with the
+		// writer actor context so Close, not only registry shutdown, interrupts delay.
+		writer.control = snapshotWriterControlHook(writer.actor.Context(), clientID, control)
+	}
 	return writer
 }
 

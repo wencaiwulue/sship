@@ -72,6 +72,10 @@ var setDataPlaneHandlers = func(plane *dataPlane) {
 	plane.runtime.stack.SetTransportProtocolHandler(udp.ProtocolNumber, plane.flows.UDPForwarder(plane.runtime.stack))
 }
 
+// wrapDataStream is the identity in ordinary builds. The e2e-tagged hook tracks
+// established data streams so a signal can interrupt exactly one active flow.
+var wrapDataStream = func(stream net.Conn) net.Conn { return stream }
+
 func newDataPlane(ctx context.Context, runtime Runtime, prepared preparedTransport) (plane *dataPlane, err error) {
 	plane = &dataPlane{}
 	defer func() {
@@ -87,7 +91,11 @@ func newDataPlane(ctx context.Context, runtime Runtime, prepared preparedTranspo
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return prepared.transport.session.Open()
+		stream, err := prepared.transport.session.Open()
+		if err != nil {
+			return nil, err
+		}
+		return wrapDataStream(stream), nil
 	})
 	plane.flows = netstack.NewFlowSupervisor(ctx, prepared.router, tunnel, prepared.direct, runtime.OnDNSAnswer)
 	setDataPlaneHandlers(plane)
