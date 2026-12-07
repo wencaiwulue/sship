@@ -280,7 +280,17 @@ stop_installed_server() {
     return 1
 }
 
+set_auto_install_server_state() {
+    local state=$1
+    case "$state" in
+        pre-install|running|stopped) ;;
+        *) printf 'invalid auto-install server state: %s\n' "$state" >&2; return 2 ;;
+    esac
+    printf '%s\n' "$state" >"$E2E_CURRENT_RESULT_DIR/auto-install-server.state"
+}
+
 scenario_auto_install() {
+    set_auto_install_server_state pre-install || return $?
     compose_up client httpbin udp-echo || return $?
     compose_build sshd || return $?
     # Establish recovery before compose run can create the one-off. The cleanup
@@ -311,9 +321,19 @@ scenario_auto_install() {
     wait_udp client "$TARGET_UDP" 7777 auto-install-valid || return $?
     compose exec -T sshd test -x /root/.local/bin/sship || return $?
     assert_listener sshd || return $?
+    set_auto_install_server_state running || return $?
     stop_client client || return $?
+    # Exercise the real failure-diagnostic path while the installed server is
+    # alive. The one-off has no Compose PID file, so this proves exact-process
+    # discovery, SIGQUIT and stack capture before any server/container teardown.
+    compose stop httpbin || return $?
+    collect_diagnostics || return $?
+    grep -q 'SIGQUIT sent to container PID' "$E2E_CURRENT_RESULT_DIR/stacks.txt" || return $?
+    grep -q 'SIGQUIT: quit' "$E2E_CURRENT_RESULT_DIR/stacks.txt" || return $?
+    grep -q 'goroutine ' "$E2E_CURRENT_RESULT_DIR/stacks.txt" || return $?
     stop_installed_server || return $?
     assert_no_listener sshd || return $?
+    set_auto_install_server_state stopped || return $?
 
     make_release_fixture invalid || return $?
     expect_start_failure client ipv4 --ssh-addr "$COMPOSE_PROJECT_NAME-sshd-1:22" --install-server=true --extra-cidr 172.28.2.0/24 || return $?

@@ -126,8 +126,8 @@ collect_host_processes() {
 }
 
 collect_container_diagnostics() {
-    local directory=$1 containers container service rc pids pid attempt log_name query output
-    containers=$(diagnostic_compose ps -q 2>>"$directory/processes.txt")
+    local directory=$1 containers container service rc pids pid attempt log_name query output state state_file server_output process_alive
+    containers=$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" 2>>"$directory/processes.txt")
     rc=$?
     if [ "$rc" -ne 0 ]; then
         for output in processes.txt routes.txt dns.txt sockets.txt stacks.txt; do
@@ -158,32 +158,101 @@ collect_container_diagnostics() {
         diagnostic_capture "$directory/sockets.txt" docker exec "$container" ss -lntup || true
 
         if [ "$service" = sshd ]; then
-            # The Compose sshd service always owns a server process. An absent
-            # PID file is missing diagnostic evidence, not an empty process set.
-            pids=$(docker exec "$container" sh -c '
+            # The regular Compose command writes its pre-exec PID. Auto-install's
+            # overridden one-off starts only sshd, so fall back to exactly one
+            # pidof match and validate the real process identity before signaling.
+            server_output=$(docker exec "$container" sh -c '
+                validate_server_pid() {
+                    pid=$1
+                    case "$pid" in ""|*[!0-9]*) printf "invalid sship PID: %s\n" "$pid" >&2; return 2 ;; esac
+                    if [ "$pid" -le 0 ]; then printf "sship PID must be positive\n" >&2; return 2; fi
+                    comm=$(cat "/proc/$pid/comm" 2>&1) || return $?
+                    if [ "$comm" != sship ]; then
+                        printf "PID %s comm is %s, not sship\n" "$pid" "$comm" >&2
+                        return 46
+                    fi
+                    cmdline=$(tr "\0" " " <"/proc/$pid/cmdline") || return $?
+                    case "$cmdline" in
+                        "sship server "*|"/usr/local/bin/sship server "*|"/root/.local/bin/sship server "*) ;;
+                        *) printf "PID %s is not an sship server: %s\n" "$pid" "$cmdline" >&2; return 46 ;;
+                    esac
+                }
                 if [ -r /tmp/sship-server.pid ]; then
-                    cat /tmp/sship-server.pid
-                else
-                    exit 44
-                fi' 2>>"$directory/processes.txt")
+                    pid=$(cat /tmp/sship-server.pid) || exit $?
+                    validate_server_pid "$pid" || exit $?
+                    printf "SSHIP_E2E_SERVER_PID=%s\n" "$pid"
+                    exit 0
+                fi
+                found=$(pidof sship 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] && [ -z "$found" ]; then
+                    printf "SSHIP_E2E_SERVER_ABSENT\n"
+                    exit 0
+                fi
+                if [ "$rc" -ne 0 ]; then printf "%s\n" "$found" >&2; exit "$rc"; fi
+                set -- $found
+                if [ "$#" -ne 1 ]; then
+                    printf "ambiguous sship server PIDs: %s\n" "$found" >&2
+                    exit 45
+                fi
+                validate_server_pid "$1" || exit $?
+                printf "SSHIP_E2E_SERVER_PID=%s\n" "$1"
+            ' 2>>"$directory/processes.txt")
             rc=$?
+            pids=''
             if [ "$rc" -ne 0 ]; then
-                printf 'no server PID recorded in %s (query exit %d); cannot collect goroutine stack\n' \
+                printf 'server process discovery for %s exited %d; stack state is unknown\n' \
                     "$container" "$rc" >>"$directory/processes.txt"
                 record_diagnostic_status "$rc"
-                continue
+            else
+                case "$server_output" in
+                    SSHIP_E2E_SERVER_PID=*) pids=${server_output#SSHIP_E2E_SERVER_PID=} ;;
+                    SSHIP_E2E_SERVER_ABSENT)
+                        state=required
+                        state_file="$directory/auto-install-server.state"
+                        if [ -f "$state_file" ]; then
+                            state=$(cat "$state_file" 2>&1)
+                            rc=$?
+                            if [ "$rc" -ne 0 ]; then
+                                printf 'could not read auto-install server state: %s\n' "$state" >>"$directory/processes.txt"
+                                record_diagnostic_status "$rc"
+                                state=invalid
+                            fi
+                        fi
+                        case "$state" in
+                            pre-install|stopped)
+                                printf 'intentional auto-install server absence (%s); no stack to collect\n' \
+                                    "$state" >>"$directory/processes.txt"
+                                ;;
+                            running|required)
+                                printf 'expected sship server is absent (state %s); cannot collect goroutine stack\n' \
+                                    "$state" >>"$directory/processes.txt"
+                                record_diagnostic_status 1
+                                ;;
+                            *)
+                                printf 'invalid auto-install server state: %s\n' "$state" >>"$directory/processes.txt"
+                                record_diagnostic_status 2
+                                ;;
+                        esac
+                        ;;
+                    *)
+                        printf 'server discovery returned an invalid result marker: %s\n' \
+                            "$server_output" >>"$directory/processes.txt"
+                        record_diagnostic_status 2
+                        ;;
+                esac
             fi
         else
             pids=$(docker exec "$container" sh -c '
                 for file in /tmp/sship.pid /tmp/sship-client.pid /tmp/e2e-client.pid; do
                     if [ -r "$file" ]; then cat "$file"; fi
                 done' 2>>"$directory/processes.txt")
-        fi
-        rc=$?
-        if [ "$rc" -ne 0 ]; then
-            printf 'PID query for container %s exited %d; process state is unknown\n' "$container" "$rc" >>"$directory/processes.txt"
-            record_diagnostic_status "$rc"
-            continue
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                printf 'PID query for container %s exited %d; process state is unknown\n' "$container" "$rc" >>"$directory/processes.txt"
+                record_diagnostic_status "$rc"
+                pids=''
+            fi
         fi
         for pid in $pids; do
             case "$pid" in
@@ -216,25 +285,40 @@ collect_container_diagnostics() {
                 record_diagnostic_status "$rc"
             fi
 
+            process_alive=1
             for attempt in $(seq 1 20); do
                 query=$(docker exec "$container" kill -0 "$pid" 2>&1)
                 rc=$?
                 if [ "$rc" -ne 0 ]; then
-                    printf 'container PID %d post-SIGQUIT liveness query exited %d; state unknown: %s\n' \
-                        "$pid" "$rc" "$query" >>"$directory/processes.txt"
-                    record_diagnostic_status "$rc"
+                    case "$query" in
+                        *'No such process'*)
+                            process_alive=0
+                            printf 'container PID %d exited after SIGQUIT (proven ESRCH)\n' \
+                                "$pid" >>"$directory/processes.txt"
+                            ;;
+                        *)
+                            process_alive=2
+                            printf 'container PID %d post-SIGQUIT liveness query exited %d; state unknown: %s\n' \
+                                "$pid" "$rc" "$query" >>"$directory/processes.txt"
+                            record_diagnostic_status "$rc"
+                            ;;
+                    esac
                     break
                 fi
                 sleep 0.1
             done
             if docker exec "$container" test -f /tmp/sship.log 2>/dev/null; then
-                docker exec "$container" cat /tmp/sship.log >>"$directory/stacks.txt" 2>&1 || true
+                diagnostic_capture "$directory/stacks.txt" docker exec "$container" cat /tmp/sship.log || true
+            elif docker exec "$container" test -f /root/.sship-server.log 2>/dev/null; then
+                diagnostic_capture "$directory/stacks.txt" docker exec "$container" cat /root/.sship-server.log || true
             else
-                printf 'no /tmp/sship.log; see docker.log for process stderr\n' >>"$directory/stacks.txt"
+                printf 'no sship process log; see docker.log for process stderr\n' >>"$directory/stacks.txt"
             fi
-            # Unknown state is not absence. Always attempt termination after
-            # the SIGQUIT/stack interval and retain any Docker error.
-            diagnostic_capture "$directory/processes.txt" docker exec "$container" kill -TERM "$pid" || true
+            # Unknown state is not absence. Attempt termination after the
+            # SIGQUIT/stack interval unless ESRCH proved the process exited.
+            if [ "${process_alive:-1}" -ne 0 ]; then
+                diagnostic_capture "$directory/processes.txt" docker exec "$container" kill -TERM "$pid" || true
+            fi
         done
 
         case "$service" in

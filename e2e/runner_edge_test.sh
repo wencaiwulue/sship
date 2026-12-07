@@ -137,6 +137,7 @@ docker() {
     fi
     case "${1:-}" in
         network) return 0 ;;
+        ps) printf 'fake-container\n'; return 0 ;;
         inspect) printf 'client\n'; return 0 ;;
         top) return 0 ;;
         exec)

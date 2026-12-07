@@ -6,7 +6,7 @@
 set -e
 if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
 cd "$(dirname "$0")/.."
-source e2e/lib/peer-smoke.sh || exit 1
+. e2e/lib/peer-smoke.sh || exit 1
 
 compose="docker compose -f e2e/smoke-compose.yml"
 PEER_POOL=198.18.0.0/16

@@ -70,4 +70,15 @@ FAKE_DOCKER_MODE=absent stop_test_services client
 FAKE_DOCKER_MODE=absent assert_process_absent client 123
 FAKE_DOCKER_MODE=absent assert_tcp_refused client 127.0.0.1 18080
 FAKE_DOCKER_MODE=absent assert_udp_listener_absent client 127.0.0.1 18081
+
+# The real /bin/sh entrypoint must load its library under dash before the
+# existing invalid-case guard exits. No Docker operation is needed or allowed.
+set +e
+PEER_SMOKE_CASE=load_probe dash ./e2e/peer-smoke.sh >"$root/dash.log" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ]
+grep -q 'unknown PEER_SMOKE_CASE load_probe' "$root/dash.log"
+! grep -q 'source: not found' "$root/dash.log"
+printf 'PEER SMOKE DASH LOAD PASS\n'
 printf 'PEER SMOKE UNIT PASS\n'
