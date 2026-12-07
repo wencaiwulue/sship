@@ -12,7 +12,7 @@ cleanup_fixtures() {
         "${fixture_prefix}missing_pid.sh" "${fixture_prefix}writer.sh" \
         "${fixture_prefix}redaction.sh" "${fixture_prefix}prep.sh" \
         "${fixture_prefix}docker.sh" "${fixture_prefix}recovery.sh" \
-        "${fixture_prefix}pid_zero.sh"
+        "${fixture_prefix}pid_zero.sh" "${fixture_prefix}faults.sh" "${fixture_prefix}fault_publish.sh"
     if [ -f "$root/host/host.pid" ]; then
         kill -KILL "$(cat "$root/host/host.pid")" 2>/dev/null || true
     fi
@@ -193,6 +193,41 @@ kill() {
 }
 EOF
 
+cat >"${fixture_prefix}faults.sh" <<'EOF'
+SCENARIOS=("fault_state")
+scenario_fault_state() {
+    mkdir -p "$E2E_CURRENT_RESULT_DIR/faults"
+    printf 'service=sshd\ncompose_network=tunnelnet\nip=172.28.1.2\naliases=sshd\n' >"$E2E_CURRENT_RESULT_DIR/faults/network-sshd-tunnelnet.state"
+}
+cleanup_runner_faults() {
+    printf 'cleanup failed; fault state retained\n' >"$E2E_CURRENT_RESULT_DIR/cleanup.txt"
+    return 23
+}
+docker() {
+    if [ "$1" = compose ]; then
+        shift
+        if [ "$1" = -p ]; then shift 2; fi
+        case "${1:-}" in down) return 24 ;; esac
+        return 0
+    fi
+    return 0
+}
+EOF
+
+cat >"${fixture_prefix}fault_publish.sh" <<'EOF'
+SCENARIOS=("fault_preserve_failure")
+scenario_fault_preserve_failure() {
+    mkdir -p "$E2E_CURRENT_RESULT_DIR/faults"
+    printf 'device=eth0\noriginal_qdisc=qdisc noqueue 0: root\n' >"$E2E_CURRENT_RESULT_DIR/faults/netem-client.state"
+}
+cleanup_runner_fault_publish() { printf 'cleaned\n' >"$E2E_CURRENT_RESULT_DIR/cleanup.txt"; }
+cp() {
+    case " $* " in *"/fault-recovery/"*) return 75 ;; esac
+    command cp "$@"
+}
+docker() { return 0; }
+EOF
+
 run_group() {
     local group=$1 directory=$2 artifacts=$3
     mkdir -p "$directory"
@@ -362,7 +397,33 @@ case_pid_zero() {
     [ ! -s "$directory/signal-attempts.txt" ]
 }
 
-for case_name in host cleanup invalid binary missing_pid writer redaction prep docker recovery pid_zero; do
+case_faults() {
+    local directory=$root/faults
+    local artifacts=$directory/artifacts
+    local result=$artifacts/runner_faults/fault_state
+    run_group runner_faults "$directory" "$artifacts"
+    assert_common "$result" fault_state FAIL
+    grep -q 'cleanup exited 23' "$result/result.json"
+    grep -q 'Compose teardown exited 24' "$result/result.json"
+    [ -f "$result/fault-recovery/network-sshd-tunnelnet.state" ]
+    grep -q 'aliases=sshd' "$result/fault-recovery/network-sshd-tunnelnet.state"
+}
+
+case_fault_publish() {
+    local directory=$root/fault-publish
+    local artifacts=$directory/artifacts
+    local result=$artifacts/runner_fault_publish/fault_preserve_failure
+    run_group runner_fault_publish "$directory" "$artifacts"
+    python3 - "$result/result.json" <<'PY'
+import json, pathlib, sys
+result = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert result["status"] == "FAIL", result
+assert "fault-state preservation exited 75" in result["reason"], result
+assert "fault-state preservation exited 0" not in result["reason"], result
+PY
+}
+
+for case_name in host cleanup invalid binary missing_pid writer redaction prep docker recovery pid_zero faults fault_publish; do
     if [ "$requested" = all ] || [ "$requested" = "$case_name" ]; then
         "case_$case_name"
         printf 'EDGE %s PASS\n' "$case_name"

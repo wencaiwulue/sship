@@ -14,8 +14,9 @@ BUILD_DIR := ./build
 OUTPUT_DIR := ./bin
 
 # Setup the -ldflags option for go build here, interpolate the variable values
+LD_VERSION = $(VERSION)
 LDFLAGS=--ldflags "\
- -X ${FOLDER}/cmds.Version=${VERSION} \
+ -X ${FOLDER}/cmds.Version=${LD_VERSION} \
  -X ${FOLDER}/cmds.GitCommit=${GIT_COMMIT} \
  -X ${FOLDER}/cmds.BuildTime=${BUILD_TIME} \
  -X ${FOLDER}/cmds.Branch=${BRANCH} \
@@ -113,6 +114,7 @@ android:
 DOCKER_GOARCH := $(shell docker version --format '{{.Server.Arch}}' 2>/dev/null)
 
 .PHONY: build-e2e
+build-e2e: LD_VERSION = $(if $(strip $(VERSION)),$(VERSION),v0.0.0-e2e)
 build-e2e:
 	@if [ -z "$(DOCKER_GOARCH)" ]; then \
 		echo "error: docker daemon not reachable; needed for build-e2e" >&2; \

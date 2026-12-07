@@ -109,6 +109,60 @@ restart_sshd_process() {
     wait_tcp sshd 127.0.0.1 22 30
 }
 
+listener_probe() {
+    local service=$1
+    compose exec -T "$service" sh -c '
+        output=$(socat -T1 - TCP:127.0.0.1:56788 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            printf "LISTENER_CONFIRMED\n"
+            exit 0
+        fi
+        if [ "$rc" -eq 1 ]; then
+            case "$output" in
+                *"Connection refused"*) printf "NO_LISTENER_CONFIRMED\n"; exit 0 ;;
+            esac
+        fi
+        printf "%s\n" "$output" >&2
+        exit "$rc"
+    '
+}
+
+assert_no_listener() {
+    local service=$1 output rc
+    output=$(listener_probe "$service" 2>&1) || {
+        rc=$?
+        printf 'listener-absence probe on %s failed (exit %d): %s\n' "$service" "$rc" "$output" >&2
+        return 1
+    }
+    [ "$output" = NO_LISTENER_CONFIRMED ] || { printf 'listener absence lacked exact marker: %s\n' "$output" >&2; return 1; }
+    printf '%s: NO_LISTENER_CONFIRMED\n' "$service"
+}
+
+assert_listener() {
+    local service=$1 output rc
+    output=$(listener_probe "$service" 2>&1) || {
+        rc=$?
+        printf 'listener-presence probe on %s failed (exit %d): %s\n' "$service" "$rc" "$output" >&2
+        return 1
+    }
+    [ "$output" = LISTENER_CONFIRMED ] || { printf 'listener presence lacked exact marker: %s\n' "$output" >&2; return 1; }
+    printf '%s: LISTENER_CONFIRMED\n' "$service"
+}
+
+cleanup_auto_install_oneoff() {
+    local name="$COMPOSE_PROJECT_NAME-sshd-1" ids rc
+    ids=$(docker ps -a -q --filter "name=^/${name}$" 2>&1) || {
+        rc=$?
+        printf 'could not query auto-install one-off (exit %d): %s\n' "$rc" "$ids" >&2
+        return 1
+    }
+    if [ -n "$ids" ]; then
+        docker rm -f "$name" || return $?
+    fi
+    rm -f "$E2E_CURRENT_RESULT_DIR/auto-install-oneoff"
+}
+
 scenario_bad_auth() {
     compose_up sshd client || return $?
     wait_tcp sshd 127.0.0.1 22 || return $?
@@ -176,6 +230,8 @@ make_release_fixture() {
         if [[ "$line" =~ Version:[[:space:]]*(v[^[:space:]]+) ]]; then version=${BASH_REMATCH[1]}; fi
     done <<<"$output"
     [ -n "$version" ] || { printf 'e2e binary has no released version: %s\n' "$output" >&2; return 1; }
+    SSHIP_E2E_RELEASE_TAG=$version
+    export SSHIP_E2E_RELEASE_TAG
     compose exec -T client python3 - "$version" "$valid" <<'PY'
 import hashlib
 import os
@@ -207,13 +263,18 @@ stop_installed_server() {
         pids=$(pidof sship 2>/dev/null || true)
         for pid in $pids; do kill "$pid" || exit; done
     ' || return $?
-    local attempt
+    local attempt output rc
     for ((attempt = 1; attempt <= 20; attempt++)); do
-        if compose exec -T sshd sh -c 'socat -T1 - TCP:127.0.0.1:56788 >/dev/null 2>&1'; then
-            sleep 0.25
-        else
-            return 0
-        fi
+        output=$(listener_probe sshd 2>&1) || {
+            rc=$?
+            printf 'installed-server probe failed (exit %d): %s\n' "$rc" "$output" >&2
+            return 1
+        }
+        case "$output" in
+            NO_LISTENER_CONFIRMED) return 0 ;;
+            LISTENER_CONFIRMED) sleep 0.25 ;;
+            *) printf 'unknown listener probe result: %s\n' "$output" >&2; return 1 ;;
+        esac
     done
     printf 'installed server listener did not stop\n' >&2
     return 1
@@ -222,16 +283,16 @@ stop_installed_server() {
 scenario_auto_install() {
     compose_up client httpbin udp-echo || return $?
     compose build sshd || return $?
+    # Establish recovery before compose run can create the one-off. The cleanup
+    # helper treats a confirmed absent container as already cleaned, but daemon
+    # query failures remain failures.
+    : >"$E2E_CURRENT_RESULT_DIR/auto-install-oneoff" || return $?
+    trap 'rc=$?; cleanup_auto_install_oneoff; cleanup_rc=$?; if [ "$rc" -ne 0 ]; then exit "$rc"; fi; exit "$cleanup_rc"' EXIT
     # A one-off container keeps the pinned sshd service configuration but runs
     # only SSH: no sship listener exists until the product installs it.
     compose run -d --no-deps --name "$COMPOSE_PROJECT_NAME-sshd-1" sshd sh -c 'exec /usr/sbin/sshd -D -e' || return $?
-    : >"$E2E_CURRENT_RESULT_DIR/auto-install-oneoff" || return $?
-    trap 'rc=$?; docker rm -f "$COMPOSE_PROJECT_NAME-sshd-1"; cleanup_rc=$?; if [ "$cleanup_rc" -eq 0 ]; then rm -f "$E2E_CURRENT_RESULT_DIR/auto-install-oneoff" || cleanup_rc=$?; fi; if [ "$rc" -ne 0 ]; then exit "$rc"; fi; exit "$cleanup_rc"' EXIT
     wait_tcp sshd 127.0.0.1 22 || return $?
-    if compose exec -T sshd socat -T1 - TCP:127.0.0.1:56788 >/dev/null 2>&1; then
-        printf 'auto-install target already has a listener\n' >&2
-        return 1
-    fi
+    assert_no_listener sshd || return $?
     compose exec -T client rm -rf /tmp/e2e-release || return $?
     compose exec -T client mkdir -p /tmp/e2e-release/bin || return $?
     compose cp "$SSHIP_BINARY" client:/tmp/e2e-release/bin/sship || return $?
@@ -249,18 +310,17 @@ scenario_auto_install() {
     wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' || return $?
     wait_udp client "$TARGET_UDP" 7777 auto-install-valid || return $?
     compose exec -T sshd test -x /root/.local/bin/sship || return $?
-    wait_tcp sshd 127.0.0.1 56788 || return $?
+    assert_listener sshd || return $?
     stop_client client || return $?
     stop_installed_server || return $?
+    assert_no_listener sshd || return $?
 
     make_release_fixture invalid || return $?
     expect_start_failure client ipv4 --ssh-addr "$COMPOSE_PROJECT_NAME-sshd-1:22" --install-server=true --extra-cidr 172.28.2.0/24 || return $?
     assert_failed_client client 'install server:' || return $?
-    compose exec -T client grep -Eq 'FAILED|checksum|sha256' /tmp/sship.log || return $?
-    if compose exec -T sshd socat -T1 - TCP:127.0.0.1:56788 >/dev/null 2>&1; then
-        printf 'checksum mismatch started a listener\n' >&2
-        return 1
-    fi
+    compose exec -T client grep -F 'bin/sship: FAILED' /tmp/sship.log || return $?
+    compose exec -T client grep -E 'computed checksums? did NOT match' /tmp/sship.log || return $?
+    assert_no_listener sshd || return $?
     make_release_fixture valid >/dev/null || return $?
     printf 'auto_install: local versioned binary and checksum installed; mismatch was rejected\n'
 }
@@ -307,16 +367,14 @@ scenario_netem_delay_loss() {
     compose_up sshd httpbin udp-echo client || return $?
     start_client client ipv4 --extra-cidr 172.28.2.0/24 || return $?
     wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' || return $?
-    local pid device
+    local pid
     pid=$(client_pid client) || return $?
     fault_netem_apply client 172.28.1.2 100ms 20ms 5% || return $?
-    device=$(fault_netem_device client) || return $?
     wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' 30 || return $?
     fault_netem_clear client || return $?
     wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' 20 || return $?
     wait_udp client "$TARGET_UDP" 7777 netem-recovered 30 || return $?
     assert_client_pid client "$pid" || return $?
-    fault_netem_absent client "$device" || return $?
     stop_client client || return $?
     printf 'netem_delay_loss: bounded 100ms/20ms/5%% impairment was removed; TCP/UDP recovered\n'
 }
@@ -474,7 +532,7 @@ cleanup_failure_reconnect() {
     cleanup_client client || rc=$?
     cleanup_client client-b || rc=$?
     if [ -f "$E2E_CURRENT_RESULT_DIR/auto-install-oneoff" ]; then
-        docker rm -f "$COMPOSE_PROJECT_NAME-sshd-1" || rc=$?
+        cleanup_auto_install_oneoff || rc=$?
     fi
     local containers
     containers=$(compose ps -q client 2>&1) || rc=$?

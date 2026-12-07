@@ -118,6 +118,9 @@ func TestEnsureUsesE2EReleaseBaseURL(t *testing.T) {
 	if strings.Contains(installScript, "github.com") {
 		t.Fatalf("local install still references GitHub: %s", installScript)
 	}
+	if strings.Contains(installScript, "sha256sum -c checksums.txt 2>/dev/null") {
+		t.Fatalf("install suppresses the computed-checksum mismatch warning: %s", installScript)
+	}
 }
 
 func TestEnsureResolvesLatestTag(t *testing.T) {

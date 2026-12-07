@@ -58,6 +58,17 @@ collect_failure_diagnostics() {
     fi
 }
 
+preserve_fault_state() {
+    local raw=$1 publish=$2 state base
+    [ -d "$raw/faults" ] || return 0
+    mkdir -p "$publish/fault-recovery" || return 1
+    for state in "$raw/faults"/*.state; do
+        [ -f "$state" ] || continue
+        base=${state##*/}
+        cp "$state" "$publish/fault-recovery/$base" || return $?
+    done
+}
+
 overall=0
 results=()
 scenario_index=0
@@ -170,10 +181,16 @@ for scenario in "${SCENARIOS[@]}"; do
         if redact_artifacts "$raw_dir"; then
             # Copy only after the complete result, including result.json, was
             # successfully sanitized in scratch. Publish contains no raw data.
-            if cp -R "$raw_dir"/. "$publish_dir"/; then
-                finalized=1
+            # Keep a second, explicitly scoped copy of recovery state even when
+            # both fault cleanup and Compose teardown failed above.
+            if preserve_fault_state "$raw_dir" "$publish_dir"; then
+                if cp -R "$raw_dir"/. "$publish_dir"/; then
+                    finalized=1
+                else
+                    recovery_reason="sanitized result publication exited $?"
+                fi
             else
-                recovery_reason="sanitized result publication exited $?"
+                recovery_reason="fault-state preservation exited $?"
             fi
         else
             recovery_reason="redaction exited $?"

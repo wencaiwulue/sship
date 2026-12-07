@@ -27,6 +27,9 @@ var (
 		return client.DialContext(ctx, "tcp", addr)
 	}
 	latestTag = fetchLatestTag
+	// releaseConfigError is nil in ordinary builds. The e2e hook sets it when
+	// only part of the local release configuration is present.
+	releaseConfigError error
 	// releaseBaseURL is replaced only by e2e-tagged code to use a pinned,
 	// local release fixture. Ordinary builds always use the GitHub release.
 	releaseBaseURL = "https://github.com/" + releaseRepo + "/releases/download"
@@ -38,7 +41,7 @@ const (
 d=$(mktemp -d)
 curl -fsSL -o "$d/sship.zip" '%s'
 unzip -o -d "$d" "$d/sship.zip"
-cd "$d" && (sha256sum -c checksums.txt 2>/dev/null || shasum -a 256 -c checksums.txt)
+cd "$d" && (sha256sum -c checksums.txt || shasum -a 256 -c checksums.txt)
 mkdir -p "$HOME/.local/bin"
 cp "$d/bin/sship" "$HOME/.local/bin/sship"
 chmod +x "$HOME/.local/bin/sship"
@@ -51,6 +54,9 @@ nohup "$HOME/.local/bin/sship" server --listen-addr 127.0.0.1:%d >"$HOME/.sship-
 // and starts the server using the release matching the client version
 // ("latest" resolves to the newest release tag).
 func Ensure(ctx context.Context, client *gossh.Client, port int, version string) error {
+	if releaseConfigError != nil {
+		return releaseConfigError
+	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	if conn, err := probeDial(ctx, client, addr); err == nil {
 		_ = conn.Close()

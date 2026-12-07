@@ -20,8 +20,10 @@ type e2eDataTracker struct {
 
 type e2eDataStream struct {
 	net.Conn
-	tracker *e2eDataTracker
-	once    sync.Once
+	tracker  *e2eDataTracker
+	mu       sync.Mutex
+	closed   bool
+	closeErr error
 }
 
 func (s *e2eDataStream) CloseWrite() error {
@@ -37,18 +39,30 @@ func (s *e2eDataStream) CloseWrite() error {
 	return net.ErrClosed
 }
 
-func (s *e2eDataStream) Close() error {
-	var err error
-	s.once.Do(func() {
-		s.tracker.mu.Lock()
-		delete(s.tracker.streams, s)
-		remaining := len(s.tracker.streams)
-		s.tracker.mu.Unlock()
-		log.Debugf("e2e: closed data stream %p; active=%d", s, remaining)
-		err = s.Conn.Close()
-	})
+func (s *e2eDataStream) close(fault bool) error {
+	s.mu.Lock()
+	if s.closed {
+		err := s.closeErr
+		s.mu.Unlock()
+		return err
+	}
+	s.closed = true
+	err := s.Conn.Close()
+	s.closeErr = err
+	s.mu.Unlock()
+
+	s.tracker.mu.Lock()
+	delete(s.tracker.streams, s)
+	remaining := len(s.tracker.streams)
+	s.tracker.mu.Unlock()
+	log.Debugf("e2e: closed data stream %p; active=%d", s, remaining)
+	if fault && err == nil {
+		log.Warn("e2e: interrupted one active data stream")
+	}
 	return err
 }
+
+func (s *e2eDataStream) Close() error { return s.close(false) }
 
 func (t *e2eDataTracker) wrap(stream net.Conn) net.Conn {
 	wrapped := &e2eDataStream{Conn: stream, tracker: t}
@@ -73,8 +87,9 @@ func (t *e2eDataTracker) interruptOne() {
 		log.Error("e2e: data interruption requested with no active data stream")
 		return
 	}
-	log.Warn("e2e: interrupted one active data stream")
-	_ = selected.Close()
+	if err := selected.close(true); err != nil {
+		log.Errorf("e2e: data stream fault close failed: %v", err)
+	}
 }
 
 func init() {

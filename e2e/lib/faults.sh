@@ -52,6 +52,18 @@ print(" ".join(endpoint.get("Aliases") or []))
 PY
 }
 
+fault_aliases_match() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+
+expected = set(sys.argv[1].split())
+actual = set(sys.argv[2].split())
+if expected != actual:
+    print(f"aliases differ: expected={sorted(expected)} actual={sorted(actual)}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
 fault_network_connected() {
     local service=$1 network=$2 expected_ip=${3:-} container network_name dump ip aliases
     container=$(fault_container "$service") || return 1
@@ -62,6 +74,9 @@ fault_network_connected() {
     if [ -n "$expected_ip" ] && [ "$ip" != "$expected_ip" ]; then
         printf '%s IP on %s is %s, want %s\n' "$service" "$network_name" "$ip" "$expected_ip" >&2
         return 1
+    fi
+    if [ "$#" -ge 4 ]; then
+        fault_aliases_match "$4" "$aliases" || return 1
     fi
     printf '%s remains attached to %s at %s (aliases: %s)\n' "$service" "$network_name" "$ip" "$aliases"
 }
@@ -106,23 +121,31 @@ fault_network_reconnect() {
     done <"$state"
     [ -n "$container" ] && [ -n "$network_name" ] && [ -n "$ip" ] || { printf 'invalid network state %s\n' "$state" >&2; return 1; }
 
+    local actual_ip='' actual_aliases='' needs_repair=0
     current=$(fault_network_dump "$container" "$network_name")
     dump_rc=$?
     if [ "$dump_rc" -eq 0 ]; then
-        local actual_ip
-        { IFS= read -r actual_ip; } <<<"$current"
-        [ "$actual_ip" = "$ip" ] || { printf 'restored endpoint IP %s, want %s\n' "$actual_ip" "$ip" >&2; return 1; }
+        { IFS= read -r actual_ip; IFS= read -r actual_aliases; } <<<"$current"
+        if [ "$actual_ip" != "$ip" ] || ! fault_aliases_match "$aliases" "$actual_aliases"; then
+            needs_repair=1
+        fi
     elif [ "$dump_rc" -eq 2 ]; then
+        needs_repair=1
+    else
+        printf 'could not query endpoint before restoration (exit %d)\n' "$dump_rc" >&2
+        return "$dump_rc"
+    fi
+    if [ "$needs_repair" -eq 1 ]; then
+        if [ "$dump_rc" -eq 0 ]; then
+            docker network disconnect -f "$network_name" "$container" || return $?
+        fi
         args=(network connect --ip "$ip")
         for alias in $aliases; do
             args+=(--alias "$alias")
         done
         docker "${args[@]}" "$network_name" "$container" || return $?
-    else
-        printf 'could not query endpoint before restoration (exit %d)\n' "$dump_rc" >&2
-        return "$dump_rc"
     fi
-    fault_network_connected "$service" "$network" "$ip" || return 1
+    fault_network_connected "$service" "$network" "$ip" "$aliases" || return 1
     rm -f "$state" || return $?
     printf 'restored %s on %s at %s with original aliases\n' "$service" "$network_name" "$ip"
 }
@@ -131,17 +154,38 @@ fault_netem_state() {
     printf '%s/netem-%s.state\n' "$(fault_state_dir)" "$1"
 }
 
+fault_root_qdisc() {
+    local service=$1 device=$2 output rc line root=''
+    output=$(compose exec -T "$service" tc qdisc show dev "$device" 2>&1) || {
+        rc=$?
+        printf 'root qdisc query exited %d: %s\n' "$rc" "$output" >&2
+        return 1
+    }
+    while IFS= read -r line; do
+        case "$line" in
+            *' root '*)
+                [ -z "$root" ] || { printf 'multiple root qdiscs on %s/%s\n' "$service" "$device" >&2; return 1; }
+                root=$line
+                ;;
+        esac
+    done <<<"$output"
+    [ -n "$root" ] || { printf 'root qdisc absent on %s/%s: %s\n' "$service" "$device" "$output" >&2; return 1; }
+    printf '%s\n' "$root"
+}
+
 fault_netem_apply() {
-    local service=$1 target=$2 delay=$3 jitter=$4 loss=$5 route device state output rc
+    local service=$1 target=$2 delay=$3 jitter=$4 loss=$5 route device state output original rc
     route=$(compose exec -T "$service" ip -o route get "$target" 2>&1) || {
         rc=$?
         printf 'route query for netem exited %d: %s\n' "$rc" "$route" >&2
         return 1
     }
     if [[ "$route" =~ dev[[:space:]]+([^[:space:]]+) ]]; then device=${BASH_REMATCH[1]}; else printf 'no device in route: %s\n' "$route" >&2; return 1; fi
+    original=$(fault_root_qdisc "$service" "$device") || return 1
+    [[ "$original" != *'netem'* ]] || { printf 'refusing to replace existing netem on %s/%s\n' "$service" "$device" >&2; return 1; }
     mkdir -p "$(fault_state_dir)" || return 1
     state=$(fault_netem_state "$service") || return 1
-    printf 'device=%s\n' "$device" >"$state" || return 1
+    printf 'device=%s\noriginal_qdisc=%s\n' "$device" "$original" >"$state" || return 1
     compose exec -T "$service" tc qdisc replace dev "$device" root netem delay "$delay" "$jitter" loss "$loss" || return $?
     output=$(compose exec -T "$service" tc qdisc show dev "$device" 2>&1) || {
         rc=$?
@@ -156,23 +200,29 @@ fault_netem_apply() {
 }
 
 fault_netem_clear() {
-    local service=$1 state device output rc
+    local service=$1 state device original current
     state=$(fault_netem_state "$service") || return 1
     [ -f "$state" ] || return 0
-    device=''
-    while IFS='=' read -r key value; do [ "$key" = device ] && device=$value; done <"$state"
-    [ -n "$device" ] || { printf 'invalid netem state %s\n' "$state" >&2; return 1; }
-    output=$(compose exec -T "$service" tc qdisc show dev "$device" 2>&1) || {
-        rc=$?
-        printf 'netem cleanup query exited %d: %s\n' "$rc" "$output" >&2
-        return 1
-    }
-    if [[ "$output" == *'netem'* ]]; then
+    device='' original=''
+    while IFS='=' read -r key value; do
+        case "$key" in device) device=$value ;; original_qdisc) original=$value ;; esac
+    done <"$state"
+    [ -n "$device" ] && [ -n "$original" ] || { printf 'invalid netem state %s\n' "$state" >&2; return 1; }
+    current=$(fault_root_qdisc "$service" "$device") || return 1
+    if [ "$current" != "$original" ]; then
+        [[ "$current" == *'netem'* ]] || {
+            printf 'unexpected root qdisc before cleanup on %s/%s: got %q, want %q\n' "$service" "$device" "$current" "$original" >&2
+            return 1
+        }
         compose exec -T "$service" tc qdisc del dev "$device" root || return $?
     fi
-    fault_netem_absent "$service" "$device" || return 1
+    current=$(fault_root_qdisc "$service" "$device") || return 1
+    [ "$current" = "$original" ] || {
+        printf 'root qdisc restoration mismatch on %s/%s: got %q, want %q\n' "$service" "$device" "$current" "$original" >&2
+        return 1
+    }
     rm -f "$state" || return $?
-    printf 'removed netem from %s/%s\n' "$service" "$device"
+    printf 'restored exact original qdisc on %s/%s: %s\n' "$service" "$device" "$current"
 }
 
 fault_netem_device() {
