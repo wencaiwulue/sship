@@ -65,7 +65,8 @@ services:
              exec sship server --config /etc/sship/server.yaml"
 
   httpbin:
-    image: mccutchen/go-httpbin:v2.26.0
+    image: mccutchen/go-httpbin:v2.26.0@sha256:873b4fdb27fe7cc66fa12cb9362574e1b0bf31df7ca8a71b2502988327a0b8a4
+    pull_policy: missing
     command: ["-port", "80"]
     networks:
       targetnet:

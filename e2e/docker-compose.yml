@@ -13,7 +13,8 @@ services:
              socat UDP4-LISTEN:7777,fork PIPE &
              exec sship server --config /etc/sship/server.yaml"
   httpbin:
-    image: mccutchen/go-httpbin:v2.26.0
+    image: mccutchen/go-httpbin:v2.26.0@sha256:873b4fdb27fe7cc66fa12cb9362574e1b0bf31df7ca8a71b2502988327a0b8a4
+    pull_policy: missing
     # go-httpbin listens on 8080 by default; run it on 80 as the tunnel target
     # (the image entrypoint is /usr/bin/go-httpbin, so only flags go here)
     command: ["-port", "80"]

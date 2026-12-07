@@ -38,12 +38,36 @@ compose_require_daemon() {
 
 compose_pull() {
     compose_require_daemon || return $?
-    compose_retry_infra compose pull --ignore-buildable
+
+    # Compose v2.34 can resolve a digest reference over the registry even with
+    # --policy missing. Avoid that network dependency when every digest-pinned
+    # external image is already present. Buildable images are not in this set.
+    local images image pinned=0 missing=0
+    if ! images=$(compose config --images 2>&1); then
+        printf 'could not query Compose images: %s\n' "$images" >&2
+        return 1
+    fi
+    while IFS= read -r image; do
+        case "$image" in
+            *@sha256:*)
+                pinned=$((pinned + 1))
+                if ! docker image inspect "$image" >/dev/null 2>&1; then
+                    missing=$((missing + 1))
+                fi
+                ;;
+        esac
+    done <<<"$images"
+    if [ "$pinned" -gt 0 ] && [ "$missing" -eq 0 ]; then
+        printf 'all %d digest-pinned images are present locally; pull skipped\n' "$pinned"
+        return 0
+    fi
+
+    # Any absent image (or failed local query) takes the bounded registry path.
+    compose_retry_infra compose pull --policy missing --ignore-buildable
 }
 
 compose_up() {
-    compose_require_daemon || return $?
-    compose_retry_infra compose pull --ignore-buildable || return $?
+    compose_pull || return $?
     compose up -d --build
 }
 
