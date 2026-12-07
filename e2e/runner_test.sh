@@ -25,3 +25,6 @@ for path in root.rglob("*"):
 PY
 
 ./e2e/runner_edge_test.sh "$root/edges" all
+./e2e/compose_unit_test.sh all
+bash e2e/failure_reconnect_unit_test.sh all
+./e2e/peer_smoke_unit_test.sh

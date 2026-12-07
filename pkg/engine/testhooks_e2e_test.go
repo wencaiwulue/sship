@@ -6,12 +6,17 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
+	"go.uber.org/goleak"
+
+	"github.com/wencaiwulue/sship/internal/lifecycle"
 )
 
 type e2eCloseConn struct {
@@ -120,4 +125,61 @@ func TestE2EDataFaultReportsOnlySuccessfulFaultClose(t *testing.T) {
 	tracker, _, hook := newE2ECloseFixture(t, &e2eCloseConn{})
 	tracker.interruptOne()
 	assertE2EFaultMarkers(t, hook, 1)
+}
+
+func installE2EDataWatcherForTest(t *testing.T, tracker *e2eDataTracker) (*Engine, <-chan struct{}) {
+	t.Helper()
+	oldWatcher := startE2EDataFaultWatcher
+	t.Cleanup(func() { startE2EDataFaultWatcher = oldWatcher })
+	installed := make(chan struct{})
+	startE2EDataFaultWatcher = func(actor *lifecycle.Actor) bool {
+		ok := tracker.watch(actor)
+		close(installed)
+		return ok
+	}
+	e := New()
+	select {
+	case <-installed:
+	case <-time.After(time.Second):
+		_ = e.Close()
+		t.Fatal("engine did not install its tracked data-fault watcher")
+	}
+	return e, installed
+}
+
+func TestE2EDataFaultWatcherIsOwnedAndDeterministic(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	tracker, _, hook := newE2ECloseFixture(t, &e2eCloseConn{})
+	e, _ := installE2EDataWatcherForTest(t, tracker)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		entries := hook.AllEntries()
+		if len(entries) > 0 && entries[len(entries)-1].Message == "e2e: interrupted one active data stream" {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = e.Close()
+			t.Fatalf("data fault did not fire; entries: %+v", entries)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for range 2 {
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestE2EDataFaultWatcherRepeatedCloseCancelsPendingWatcher(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	tracker := &e2eDataTracker{streams: make(map[*e2eDataStream]struct{})}
+	e, _ := installE2EDataWatcherForTest(t, tracker)
+	for range 2 {
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

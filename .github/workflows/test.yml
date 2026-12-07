@@ -28,6 +28,9 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Scenario runner regression tests
+        run: ./e2e/runner_test.sh "$(mktemp -d)"
+
       # action v6 only ships golangci-lint v1.x binaries (built with go1.24,
       # which cannot lint a go 1.26 module). v7 + goinstall builds the v2
       # binary with this job's Go toolchain, so the targeted Go version is

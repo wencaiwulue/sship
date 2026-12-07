@@ -12,10 +12,17 @@ cleanup_fixtures() {
         "${fixture_prefix}missing_pid.sh" "${fixture_prefix}writer.sh" \
         "${fixture_prefix}redaction.sh" "${fixture_prefix}prep.sh" \
         "${fixture_prefix}docker.sh" "${fixture_prefix}recovery.sh" \
-        "${fixture_prefix}pid_zero.sh" "${fixture_prefix}faults.sh" "${fixture_prefix}fault_publish.sh"
+        "${fixture_prefix}pid_zero.sh" "${fixture_prefix}faults.sh" "${fixture_prefix}fault_publish.sh" \
+        "${fixture_prefix}nested.sh"
     if [ -f "$root/host/host.pid" ]; then
         kill -KILL "$(cat "$root/host/host.pid")" 2>/dev/null || true
     fi
+    for pid_file in "$root/nested"/*.pid; do
+        [ -f "$pid_file" ] || continue
+        pid=$(cat "$pid_file" 2>/dev/null || true)
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        if [ "$pid" -gt 0 ]; then kill -KILL "$pid" 2>/dev/null || true; fi
+    done
 }
 trap cleanup_fixtures EXIT
 
@@ -228,6 +235,42 @@ cp() {
 docker() { return 0; }
 EOF
 
+cat >"${fixture_prefix}nested.sh" <<'EOF'
+SCENARIOS=("nested_timeout" "after_group_timeout")
+scenario_nested_timeout() {
+    printf 'password=runner-test-secret\n'
+    python3 - <<'PY'
+import os
+import pathlib
+import subprocess
+import time
+
+root = pathlib.Path(os.environ["E2E_FIXTURE_ROOT"])
+child = subprocess.Popen(
+    ["python3", "-c", "import time; time.sleep(60)"],
+    start_new_session=True,
+)
+(root / "scenario.pid").write_text(str(os.getpid()))
+(root / "descendant.pid").write_text(str(child.pid))
+(root / "nested.ready").write_text("ready")
+while True:
+    time.sleep(1)
+PY
+}
+scenario_after_group_timeout() { : >"$E2E_FIXTURE_ROOT/after-group-timeout"; }
+cleanup_runner_nested() { printf 'cleaned\n' >"$E2E_CURRENT_RESULT_DIR/cleanup.txt"; }
+docker() {
+    if [ "$1" = compose ]; then
+        shift
+        if [ "$1" = -p ]; then shift 2; fi
+        printf '%s\n' "${1:-}" >>"$E2E_FIXTURE_ROOT/compose-events.txt"
+        return 0
+    fi
+    if [ "$1" = network ]; then return 0; fi
+    return 0
+}
+EOF
+
 run_group() {
     local group=$1 directory=$2 artifacts=$3
     mkdir -p "$directory"
@@ -423,7 +466,61 @@ assert "fault-state preservation exited 0" not in result["reason"], result
 PY
 }
 
-for case_name in host cleanup invalid binary missing_pid writer redaction prep docker recovery pid_zero faults fault_publish; do
+case_nested_timeout() {
+    local directory=$root/nested
+    local artifacts=$directory/artifacts
+    local result=$artifacts/runner_nested/nested_timeout
+    mkdir -p "$directory"
+    python3 -c 'import time; time.sleep(30)' &
+    local unrelated=$!
+    printf '%s\n' "$unrelated" >"$directory/unrelated.pid"
+    set +e
+    E2E_FIXTURE_ROOT="$directory" E2E_ARTIFACTS_ROOT="$artifacts" E2E_SCENARIO_TIMEOUT=30 \
+        E2E_TIMEOUT_CLEANUP_GRACE=5 python3 e2e/lib/timeout.py 1 \
+        ./e2e/run-scenarios.sh runner_nested >"$directory/run.log" 2>&1
+    local timeout_rc=$?
+    set -e
+    [ "$timeout_rc" -eq 124 ]
+    assert_common "$result" nested_timeout TIMEOUT
+    grep -q 'scenario timed out after 30s' "$result/result.json"
+    assert_no_secrets "$directory"
+    [ ! -e "$directory/after-group-timeout" ]
+    python3 - "$directory" "$unrelated" <<'PY'
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+root = pathlib.Path(sys.argv[1])
+unrelated = int(sys.argv[2])
+os.kill(unrelated, 0)
+events = (root / "compose-events.txt").read_text().splitlines()
+assert "logs" in events and "down" in events, events
+assert events.index("logs") < events.index("down"), events
+pids = [int((root / name).read_text()) for name in ("scenario.pid", "descendant.pid")]
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    surviving = []
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        surviving.append(pid)
+    if not surviving:
+        break
+    time.sleep(0.05)
+else:
+    states = subprocess.check_output(["ps", "-p", ",".join(map(str, pids)), "-o", "pid=,stat=,command="], text=True)
+    raise AssertionError(f"nested descendants survived group timeout: {states}")
+PY
+    kill -TERM "$unrelated"
+    wait "$unrelated" 2>/dev/null || true
+    rm -f "$directory/unrelated.pid"
+}
+
+for case_name in host cleanup invalid binary missing_pid writer redaction prep docker recovery pid_zero faults fault_publish nested_timeout; do
     if [ "$requested" = all ] || [ "$requested" = "$case_name" ]; then
         "case_$case_name"
         printf 'EDGE %s PASS\n' "$case_name"

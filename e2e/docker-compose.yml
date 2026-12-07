@@ -9,7 +9,8 @@ services:
       - ../${SSHIP_BINARY:-bin/sship}:/usr/local/bin/sship:ro
       - ./server-config.yaml:/etc/sship/server.yaml:ro
     command: >
-      sh -c "/usr/sbin/sshd -D -e &
+      sh -c "echo $$$$ > /tmp/sship-server.pid;
+             /usr/sbin/sshd -D -e &
              socat UDP4-LISTEN:7777,fork PIPE &
              exec sship server --config /etc/sship/server.yaml"
   httpbin:

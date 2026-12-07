@@ -282,7 +282,7 @@ stop_installed_server() {
 
 scenario_auto_install() {
     compose_up client httpbin udp-echo || return $?
-    compose build sshd || return $?
+    compose_build sshd || return $?
     # Establish recovery before compose run can create the one-off. The cleanup
     # helper treats a confirmed absent container as already cleaned, but daemon
     # query failures remain failures.

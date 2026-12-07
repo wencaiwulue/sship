@@ -58,6 +58,9 @@ var (
 	newRouter  = NewRouter
 	// probeV6 is a test seam for the IPv6 connectivity probe.
 	probeV6 = probeRemoteIPv6
+	// startE2EDataFaultWatcher is nil in ordinary builds. The e2e build attaches
+	// its signal watcher to this Engine actor so Close cancels and joins it.
+	startE2EDataFaultWatcher func(*lifecycle.Actor) bool
 )
 
 type prepareCommand struct {
@@ -231,6 +234,9 @@ func (e *Engine) Wait() error { return e.actor.Wait() }
 func (e *Engine) Done() <-chan struct{} { return e.actor.Done() }
 
 func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
+	if startE2EDataFaultWatcher != nil && !startE2EDataFaultWatcher(actor) {
+		return net.ErrClosed
+	}
 	state := engineState{phase: "New"}
 	prepared := make(chan prepareOutcome, 1)
 	started := make(chan startOutcome, 1)

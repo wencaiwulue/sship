@@ -213,6 +213,12 @@ for scenario in "${SCENARIOS[@]}"; do
     if [ "$status" != PASS ]; then
         overall=1
     fi
+    # An outer group deadline owns termination of the whole run. The active
+    # inner wrapper has returned 124 and the normal path above has captured
+    # diagnostics, cleanup and a sanitized result; do not start another case.
+    if [ -n "${E2E_TIMEOUT_GROUP_EXPIRED:-}" ] && [ -f "$E2E_TIMEOUT_GROUP_EXPIRED" ]; then
+        break
+    fi
 done
 
 for result in "${results[@]}"; do

@@ -6,6 +6,7 @@
 set -e
 if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
 cd "$(dirname "$0")/.."
+source e2e/lib/peer-smoke.sh || exit 1
 
 compose="docker compose -f e2e/smoke-compose.yml"
 PEER_POOL=198.18.0.0/16
@@ -20,32 +21,6 @@ case "$PEER_SMOKE_CASE" in
   all|dynamic_tcp_udp|frequent_churn|lease_recovery|outbound_only) ;;
   *) echo "ERROR: unknown PEER_SMOKE_CASE $PEER_SMOKE_CASE" >&2; exit 2 ;;
 esac
-
-client_pid() {
-  $compose exec -T "$1" sh -c 'cat /tmp/sship.pid 2>/dev/null || true'
-}
-
-client_running() {
-  service=$1
-  pid=$(client_pid "$service")
-  [ -n "$pid" ] && $compose exec -T "$service" kill -0 "$pid" 2>/dev/null
-}
-
-stop_client() {
-  service=$1
-  pid=$(client_pid "$service")
-  if [ -n "$pid" ] && $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-    $compose exec -T "$service" kill -TERM "$pid"
-    for i in $(seq 1 200); do
-      if ! $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
-      [ "$i" = 200 ] && { echo "ERROR: $service did not stop within 20s" >&2; return 1; }
-      sleep 0.1
-    done
-  fi
-  $compose exec -T "$service" rm -f /tmp/sship.pid
-}
 
 start_client() {
   service=$1
@@ -305,29 +280,6 @@ wait_for_peer_http() {
   done
 }
 
-stop_test_services() {
-  service=$1
-  for name in httpd udp-echo; do
-    pid=$($compose exec -T "$service" sh -c "cat /tmp/$name.pid 2>/dev/null || true")
-    if [ -n "$pid" ] && $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-      $compose exec -T "$service" kill -TERM "$pid" 2>/dev/null || true
-    fi
-  done
-  for name in httpd udp-echo; do
-    pid=$($compose exec -T "$service" sh -c "cat /tmp/$name.pid 2>/dev/null || true")
-    if [ -n "$pid" ]; then
-      for i in $(seq 1 100); do
-        if ! $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-          break
-        fi
-        [ "$i" = 100 ] && { echo "ERROR: $service test service $name did not stop" >&2; return 1; }
-        sleep 0.1
-      done
-    fi
-  done
-  $compose exec -T "$service" rm -f /tmp/httpd.pid /tmp/udp-echo.pid
-}
-
 cleanup() {
   stop_client client >/dev/null 2>&1 || true
   stop_client client-b >/dev/null 2>&1 || true
@@ -384,8 +336,7 @@ for i in $(seq 1 100); do
   [ "$i" = 100 ] && { echo "ERROR: loopback HTTP service did not start" >&2; exit 1; }
   sleep 0.1
 done
-HTTPD_PID=$($compose exec -T client sh -c 'cat /tmp/httpd.pid 2>/dev/null || true')
-[ -n "$HTTPD_PID" ] || { echo "ERROR: HTTP service did not record its PID" >&2; exit 1; }
+HTTPD_PID=$(read_pidfile client /tmp/httpd.pid) || exit 1
 
 # 4. No second registration: B uses A's virtual IP and the unchanged port.
 if ! HTTP_CODE=$($compose exec -T client-b curl -sS -m 10 -o /tmp/peer-http-response \
@@ -417,8 +368,7 @@ for i in $(seq 1 100); do
   }
   sleep 0.1
 done
-UDP_ECHO_PID=$($compose exec -T client sh -c 'cat /tmp/udp-echo.pid 2>/dev/null || true')
-[ -n "$UDP_ECHO_PID" ] || { echo "ERROR: UDP service did not record its PID" >&2; exit 1; }
+UDP_ECHO_PID=$(read_pidfile client /tmp/udp-echo.pid) || exit 1
 UDP_STARTED=$(date +%s)
 if ! UDP_RESPONSE=$($compose exec -T client-b sh -c \
   "printf peer-udp-ok | socat -t 5 -T 5 - UDP:$A_ADDRESS:$UDP_PORT"); then
@@ -506,8 +456,7 @@ for i in $(seq 1 100); do
   [ "$i" = 100 ] && { echo "ERROR: B loopback HTTP service did not start" >&2; exit 1; }
   sleep 0.1
 done
-B_HTTPD_PID=$($compose exec -T client-b sh -c 'cat /tmp/httpd.pid 2>/dev/null || true')
-[ -n "$B_HTTPD_PID" ] || { echo "ERROR: B HTTP service did not record its PID" >&2; exit 1; }
+B_HTTPD_PID=$(read_pidfile client-b /tmp/httpd.pid) || exit 1
 if ! DISABLED_HTTP_CODE=$($compose exec -T client curl -sS -m 10 \
   -o /tmp/peer-b-http-response -w '%{http_code}' "http://$B_ADDRESS:$HTTP_PORT/"); then
   echo "ERROR: outbound-only A could not connect to B's HTTP service" >&2
@@ -540,10 +489,7 @@ for service in client client-b; do
     client-b) pid=$CLIENT_B_PID ;;
   esac
   [ -n "$pid" ] || { echo "ERROR: $service PID was not captured" >&2; exit 1; }
-  if $compose exec -T "$service" kill -0 "$pid" 2>/dev/null; then
-    echo "ERROR: $service client process $pid is still running" >&2
-    exit 1
-  fi
+  assert_process_absent "$service" "$pid" || exit 1
   SESSIONS=$($compose exec -T "$service" ss -H -tn state established '( dport = :22 )')
   [ -z "$SESSIONS" ] || { echo "ERROR: $service retained SSH session: $SESSIONS" >&2; exit 1; }
 done
@@ -552,27 +498,12 @@ for name in httpd udp-echo; do
     httpd) pid=$HTTPD_PID ;;
     udp-echo) pid=$UDP_ECHO_PID ;;
   esac
-  if $compose exec -T client kill -0 "$pid" 2>/dev/null; then
-    echo "ERROR: test service $name process $pid is still running" >&2
-    exit 1
-  fi
+  assert_process_absent client "$pid" || exit 1
 done
-if $compose exec -T client-b kill -0 "$B_HTTPD_PID" 2>/dev/null; then
-  echo "ERROR: B test HTTP service process $B_HTTPD_PID is still running" >&2
-  exit 1
-fi
-if $compose exec -T client nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
-  echo "ERROR: A test HTTP service still accepts connections" >&2
-  exit 1
-fi
-if $compose exec -T client-b nc -z 127.0.0.1 "$HTTP_PORT" 2>/dev/null; then
-  echo "ERROR: B test HTTP service still accepts connections" >&2
-  exit 1
-fi
-if $compose exec -T client ss -H -u -l | grep -F "127.0.0.1:$UDP_PORT" >/dev/null; then
-  echo "ERROR: test UDP listener is still present" >&2
-  exit 1
-fi
+assert_process_absent client-b "$B_HTTPD_PID" || exit 1
+assert_tcp_refused client 127.0.0.1 "$HTTP_PORT" || exit 1
+assert_tcp_refused client-b 127.0.0.1 "$HTTP_PORT" || exit 1
+assert_udp_listener_absent client 127.0.0.1 "$UDP_PORT" || exit 1
 
 # Recheck after every other cleanup assertion to catch delayed route resurrection.
 wait_for_route_state "" ""

@@ -157,10 +157,28 @@ collect_container_diagnostics() {
         diagnostic_capture "$directory/dns.txt" docker exec "$container" cat /etc/resolv.conf || true
         diagnostic_capture "$directory/sockets.txt" docker exec "$container" ss -lntup || true
 
-        pids=$(docker exec "$container" sh -c '
-            for file in /tmp/sship.pid /tmp/sship-client.pid /tmp/sship-server.pid /tmp/e2e-client.pid; do
-                if [ -r "$file" ]; then cat "$file"; fi
-            done' 2>>"$directory/processes.txt")
+        if [ "$service" = sshd ]; then
+            # The Compose sshd service always owns a server process. An absent
+            # PID file is missing diagnostic evidence, not an empty process set.
+            pids=$(docker exec "$container" sh -c '
+                if [ -r /tmp/sship-server.pid ]; then
+                    cat /tmp/sship-server.pid
+                else
+                    exit 44
+                fi' 2>>"$directory/processes.txt")
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                printf 'no server PID recorded in %s (query exit %d); cannot collect goroutine stack\n' \
+                    "$container" "$rc" >>"$directory/processes.txt"
+                record_diagnostic_status "$rc"
+                continue
+            fi
+        else
+            pids=$(docker exec "$container" sh -c '
+                for file in /tmp/sship.pid /tmp/sship-client.pid /tmp/e2e-client.pid; do
+                    if [ -r "$file" ]; then cat "$file"; fi
+                done' 2>>"$directory/processes.txt")
+        fi
         rc=$?
         if [ "$rc" -ne 0 ]; then
             printf 'PID query for container %s exited %d; process state is unknown\n' "$container" "$rc" >>"$directory/processes.txt"
@@ -175,6 +193,12 @@ collect_container_diagnostics() {
                     continue
                     ;;
             esac
+            if [ "$pid" -le 0 ]; then
+                printf 'ignoring invalid container PID %s: PID must be greater than zero; no signal sent\n' \
+                    "$pid" >>"$directory/processes.txt"
+                record_diagnostic_status 2
+                continue
+            fi
 
             query=$(docker exec "$container" kill -0 "$pid" 2>&1)
             rc=$?

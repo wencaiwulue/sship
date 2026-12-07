@@ -2,7 +2,7 @@
 # project and a private, subsequently redacted result directory for each case.
 source e2e/lib/network.sh || return 1
 
-SCENARIOS=("tcp_udp" "pac" "ip_versions" "half_close_delay" "udp_idle_keepalive" "custom_dns_pac" "custom_peer_pool")
+SCENARIOS=("tcp_udp" "pac" "ip_versions" "half_close_delay" "udp_idle_keepalive" "custom_dns_pac" "custom_peer_pool" "large_tcp" "udp_sustained")
 
 TARGET_HTTP=172.28.2.100
 TARGET_UDP=172.28.2.101
@@ -317,6 +317,112 @@ scenario_custom_peer_pool() {
     assert_routes client "$a_device" 10.42.0.0/24 '' || return $?
     assert_routes client-b "$b_device" 10.42.0.0/24 '' || return $?
     printf 'custom_peer_pool: 10.42.0.0/24 issued .2/.3 with dynamic TCP/UDP and exact /32 routes\n'
+}
+
+scenario_large_tcp() {
+    use_smoke_compose
+    compose_up sshd half-close client || return $?
+    wait_tcp sshd 127.0.0.1 22 || return $?
+    wait_tcp sshd 127.0.0.1 56788 || return $?
+    compose exec -T half-close sh -c 'rm -f /tmp/e2e-large-tcp.ready; cat > /tmp/e2e-large-tcp.py' <<'PY' || return $?
+import hashlib
+import socket
+
+payload = bytes(range(256)) * (8 * 1024 * 1024 // 256)
+digest = hashlib.sha256(payload).hexdigest()
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("0.0.0.0", 18084))
+listener.listen(1)
+with open("/tmp/e2e-large-tcp.ready", "w") as ready:
+    ready.write("listening\n")
+conn, _ = listener.accept()
+with conn:
+    header = f"{len(payload)} {digest}\n".encode()
+    conn.sendall(header + payload)
+    conn.shutdown(socket.SHUT_WR)
+conn.close()
+listener.close()
+PY
+    compose exec -T -d half-close python3 -u /tmp/e2e-large-tcp.py || return $?
+    local attempt
+    for ((attempt = 1; attempt <= 50; attempt++)); do
+        if compose exec -T half-close test -f /tmp/e2e-large-tcp.ready; then break; fi
+        [ "$attempt" -eq 50 ] && { printf 'large TCP target did not listen\n' >&2; return 1; }
+        sleep 0.1
+    done
+    start_client client ipv4 --extra-cidr 172.28.2.0/24 || return $?
+    compose exec -T client python3 - "$TARGET_HALF_CLOSE" 18084 <<'PY' || return $?
+import hashlib
+import socket
+import sys
+import time
+
+host, port = sys.argv[1], int(sys.argv[2])
+expected_length = 8 * 1024 * 1024
+expected_digest = "7d212b9c884f5c77896de960ae17cc341cda43b14d6a971f34ca29ebd4badf7f"
+started = time.monotonic()
+with socket.create_connection((host, port), timeout=10) as conn:
+    conn.settimeout(30)
+    data = bytearray()
+    while b"\n" not in data:
+        chunk = conn.recv(4096)
+        assert chunk, "large TCP header was truncated"
+        data.extend(chunk)
+    header, initial = bytes(data).split(b"\n", 1)
+    length_text, digest = header.decode().split(" ", 1)
+    length = int(length_text)
+    assert length == expected_length, (length, expected_length)
+    assert digest == expected_digest, (digest, expected_digest)
+    body = bytearray(initial)
+    while len(body) < length:
+        chunk = conn.recv(min(262144, length - len(body)))
+        assert chunk, f"large TCP body truncated at {len(body)}/{length}"
+        body.extend(chunk)
+    assert len(body) == length
+    assert conn.recv(1) == b"", "large TCP response contained trailing bytes"
+actual_digest = hashlib.sha256(body).hexdigest()
+assert actual_digest == expected_digest, (actual_digest, expected_digest)
+print(f"large_tcp: received exactly {len(body)} bytes with SHA-256 {actual_digest} in {time.monotonic() - started:.3f}s")
+PY
+    stop_client client || return $?
+}
+
+scenario_udp_sustained() {
+    use_smoke_compose
+    compose_up sshd udp-echo client || return $?
+    wait_tcp sshd 127.0.0.1 22 || return $?
+    wait_tcp sshd 127.0.0.1 56788 || return $?
+    start_client client ipv4 --extra-cidr 172.28.2.0/24 || return $?
+    compose exec -T client python3 - "$TARGET_UDP" 7777 <<'PY' || return $?
+import socket
+import sys
+import time
+
+host, port = sys.argv[1], int(sys.argv[2])
+datagrams = 4096
+payload_length = 1000
+received = 0
+started = time.monotonic()
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(5)
+    sock.connect((host, port))
+    for sequence in range(datagrams):
+        prefix = f"udp-sequence-{sequence:06d}:".encode()
+        payload = prefix + bytes([sequence % 251]) * (payload_length - len(prefix))
+        assert len(payload) == payload_length
+        sock.send(payload)
+        try:
+            response = sock.recv(2048)
+        except socket.timeout as exc:
+            raise AssertionError(f"lost UDP datagram {sequence}; received={received}") from exc
+        assert response == payload, f"UDP payload/order mismatch at {sequence}: received={received}"
+        received += 1
+assert received == datagrams
+elapsed = time.monotonic() - started
+print(f"udp_sustained: {received}/{datagrams} exact {payload_length}-byte datagrams, loss=0, {elapsed:.3f}s")
+PY
+    stop_client client || return $?
 }
 
 cleanup_protocol_network() {

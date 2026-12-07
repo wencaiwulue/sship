@@ -13,6 +13,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 	log "github.com/sirupsen/logrus"
+
+	"github.com/wencaiwulue/sship/internal/lifecycle"
 )
 
 type e2eDataTracker struct {
@@ -94,6 +96,27 @@ func (t *e2eDataTracker) interruptOne() {
 	}
 }
 
+func (t *e2eDataTracker) watch(actor *lifecycle.Actor) bool {
+	signalCtx, stop := signal.NotifyContext(actor.Context(), syscall.SIGUSR1)
+	if !actor.Go("e2e-data-fault-signal", func(ctx context.Context) {
+		defer stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-signalCtx.Done():
+			// Administrative Close wins a signal/cancellation race and must not
+			// manufacture a data fault during teardown.
+			if ctx.Err() == nil {
+				t.interruptOne()
+			}
+		}
+	}) {
+		stop()
+		return false
+	}
+	return true
+}
+
 // installE2EStartFailure wraps the existing stack constructor and deliberately
 // returns its acquired runtime with an error. Engine.shutdown therefore owns
 // and rolls back the real stack, TUN, DNS guard, SSH client and yamux session.
@@ -118,11 +141,5 @@ func init() {
 	}
 	tracker := &e2eDataTracker{streams: make(map[*e2eDataStream]struct{})}
 	wrapDataStream = tracker.wrap
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGUSR1)
-	go func() {
-		<-signals
-		signal.Stop(signals)
-		tracker.interruptOne()
-	}()
+	startE2EDataFaultWatcher = tracker.watch
 }

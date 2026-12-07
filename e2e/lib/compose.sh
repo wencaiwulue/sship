@@ -83,9 +83,19 @@ compose_pull() {
     compose_retry_infra compose pull --policy missing --ignore-buildable
 }
 
+compose_build() {
+    # Base-image pulls and cache resolution happen during build, not during the
+    # earlier pull --ignore-buildable phase. Keep all setup retries in the INFRA
+    # class and never hide them in a subsequent container-startup failure.
+    compose_retry_infra compose build "$@"
+}
+
 compose_up() {
     compose_pull || return $?
-    compose up -d --build "$@"
+    compose_build "$@" || return $?
+    # Startup/configuration/product failures deliberately retain Compose's own
+    # nonzero status so the runner reports FAIL rather than INFRA.
+    compose up -d --no-build "$@"
 }
 
 compose_teardown() {
