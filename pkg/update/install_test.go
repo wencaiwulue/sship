@@ -146,6 +146,86 @@ func TestInstallerRestoresOldExecutable(t *testing.T) {
 	}
 }
 
+// When the replacement and the rollback both fail, the error reports both
+// causes and names the backup so the user can still find the old executable.
+func TestInstallerReportsFailedRollback(t *testing.T) {
+	dir := t.TempDir()
+	executable := filepath.Join(dir, "sship")
+	oldBytes := []byte("old binary")
+	if err := os.WriteFile(executable, oldBytes, 0700); err != nil {
+		t.Fatal(err)
+	}
+	replacementErr := errors.New("injected replacement failure")
+	rollbackErr := errors.New("injected rollback failure")
+	calls := 0
+	var backupPath string
+	oldRename := renameFile
+	renameFile = func(oldPath, newPath string) error {
+		calls++
+		switch calls {
+		case 2:
+			return replacementErr
+		case 3:
+			backupPath = oldPath
+			return rollbackErr
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	t.Cleanup(func() { renameFile = oldRename })
+	installer := &Installer{Executable: executable, GOOS: "linux", GOARCH: "amd64", RunVersion: func(string) (string, error) { return "Version: " + testVersion + "\n", nil }}
+	err := installer.Install(testArchive(t), testVersion)
+	if err == nil {
+		t.Fatal("replacement and rollback should fail")
+	}
+	if !errors.Is(err, replacementErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("error does not report both failures: %v", err)
+	}
+	if !strings.Contains(err.Error(), backupPath) {
+		t.Fatalf("error does not name the backup %q: %v", backupPath, err)
+	}
+	got, readErr := os.ReadFile(backupPath)
+	if readErr != nil || string(got) != string(oldBytes) {
+		t.Fatalf("old executable is not kept at the backup: %q, %v", got, readErr)
+	}
+}
+
+// The replacement keeps the permission bits of the executable it replaces.
+func TestInstallerPreservesExecutableMode(t *testing.T) {
+	installer, executable := testInstaller(t, testVersion)
+	if err := os.WriteFile(executable, []byte("old binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := installer.Install(testArchive(t), testVersion); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0755 {
+		t.Fatalf("executable mode is %v, want -rwxr-xr-x", info.Mode().Perm())
+	}
+}
+
+// An executable whose mode cannot be read is not replaced.
+func TestInstallerRejectsUnreadableExecutableMode(t *testing.T) {
+	dir := t.TempDir()
+	// A dangling symlink can be renamed but not stat'ed.
+	executable := filepath.Join(dir, "sship")
+	if err := os.Symlink(filepath.Join(dir, "missing"), executable); err != nil {
+		t.Fatal(err)
+	}
+	installer, _ := testInstaller(t, testVersion)
+	installer.Executable = executable
+	err := installer.Install(testArchive(t), testVersion)
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("an executable with an unreadable mode was accepted: %v", err)
+	}
+	if _, statErr := os.Lstat(executable); statErr != nil {
+		t.Fatalf("executable was moved aside: %v", statErr)
+	}
+}
+
 func TestInstallerRejectsUnsafeArchive(t *testing.T) {
 	for _, name := range []string{"../escape", "unexpected.txt"} {
 		archive := archiveWithExtraEntry(t, name, []byte("x"), 0)

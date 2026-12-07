@@ -4,8 +4,10 @@ import (
 	"archive/zip"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,9 +52,11 @@ type Installer struct {
 
 // Install extracts archive next to the executable, verifies the binary
 // against checksums.txt and its reported version, then replaces the
-// executable. Nothing is written over the executable until the new binary has
-// passed every check; if the replacement fails the previous executable is put
-// back and the original error is returned. Temporary files are removed.
+// executable, keeping its permission bits. Nothing is written over the
+// executable until the new binary has passed every check; if the replacement
+// fails the previous executable is put back. When that rollback fails too,
+// the error names the backup that still holds the previous executable.
+// Temporary files are removed.
 func (i *Installer) Install(archive, expectedVersion string) error {
 	dir := filepath.Dir(i.Executable)
 	temporaryDir, err := os.MkdirTemp(dir, ".sship-update-")
@@ -87,6 +91,13 @@ func (i *Installer) Install(archive, expectedVersion string) error {
 	if actual.Raw != expectedVersion {
 		return fmt.Errorf("downloaded version %s, want %s", actual.Raw, expectedVersion)
 	}
+	// The mode is read before anything is moved; an unreadable mode is an
+	// error rather than a silent default.
+	info, err := os.Stat(i.Executable)
+	if err != nil {
+		return fmt.Errorf("read mode of %s: %w", i.Executable, err)
+	}
+	mode := info.Mode().Perm()
 	backup, err := os.CreateTemp(dir, ".sship-backup-")
 	if err != nil {
 		return err
@@ -97,12 +108,23 @@ func (i *Installer) Install(archive, expectedVersion string) error {
 	if err := renameFile(i.Executable, backupPath); err != nil {
 		return err
 	}
-	if err := renameFile(binaryPath, i.Executable); err != nil {
-		_ = renameFile(backupPath, i.Executable)
+	if err := replaceFile(binaryPath, i.Executable, mode); err != nil {
+		if rollbackErr := renameFile(backupPath, i.Executable); rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("restoring the previous executable failed, it is kept at %s: %w", backupPath, rollbackErr))
+		}
 		return err
 	}
 	_ = os.Remove(backupPath)
 	return nil
+}
+
+// replaceFile gives the extracted binary the permission bits of the executable
+// it replaces, then moves it into place.
+func replaceFile(binaryPath, executable string, mode fs.FileMode) error {
+	if err := os.Chmod(binaryPath, mode); err != nil {
+		return err
+	}
+	return renameFile(binaryPath, executable)
 }
 
 func runVersionCommand(path string) (string, error) {
