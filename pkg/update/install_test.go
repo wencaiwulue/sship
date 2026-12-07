@@ -250,3 +250,168 @@ func TestInstallerRejectsUnverifiableBinary(t *testing.T) {
 		t.Fatal("executable was modified before the version check")
 	}
 }
+
+// publishedEntries is the exact layout .github/workflows/upload_release.yml
+// packs: the binary under bin/, three documentation files and a checksums.txt
+// holding the bare hash of the binary. docs optionally prefixes every path
+// with "./" as some zip tools do.
+func publishedEntries(binaryName, checksum string, dotted bool) []archiveEntry {
+	prefix := ""
+	if dotted {
+		prefix = "./"
+	}
+	return []archiveEntry{
+		{name: prefix + binaryName, data: testBinary, mode: 0755},
+		{name: prefix + "LICENSE", data: []byte("MIT License\n"), mode: 0644},
+		{name: prefix + "README.md", data: []byte("# sship\n"), mode: 0644},
+		{name: prefix + "README_ZH.md", data: []byte("# sship\n"), mode: 0644},
+		{name: prefix + "checksums.txt", data: []byte(checksum + "\n"), mode: 0644},
+	}
+}
+
+// The archive the release workflow publishes installs: the documentation
+// entries are tolerated and nothing but the executable is written.
+func TestInstallerAcceptsPublishedArchive(t *testing.T) {
+	for name, dotted := range map[string]bool{"plain paths": false, "dot-prefixed paths": true} {
+		t.Run(name, func(t *testing.T) {
+			installer, executable := testInstaller(t, testVersion)
+			if err := os.WriteFile(executable, []byte("old binary"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			checksum := fmt.Sprintf("%x", sha256.Sum256(testBinary))
+			archive := writeArchive(t, publishedEntries("bin/sship", checksum, dotted)...)
+			if err := installer.Install(archive, testVersion); err != nil {
+				t.Fatalf("published archive was rejected: %v", err)
+			}
+			got, err := os.ReadFile(executable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(testBinary) {
+				t.Fatalf("executable was not replaced, got %q", got)
+			}
+			entries, err := os.ReadDir(filepath.Dir(executable))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != "sship" {
+				t.Fatalf("documentation entries were extracted: %v", entries)
+			}
+		})
+	}
+}
+
+// Windows archives carry bin/sship.exe; other platforms carry bin/sship. The
+// other name is not a substitute, and both checksum formats work for either.
+func TestInstallerSelectsBinaryForGOOS(t *testing.T) {
+	checksum := fmt.Sprintf("%x", sha256.Sum256(testBinary))
+	for _, tc := range []struct {
+		goos, binaryName string
+	}{
+		{"windows", "bin/sship.exe"},
+		{"linux", "bin/sship"},
+		{"darwin", "bin/sship"},
+	} {
+		for _, form := range []string{"bare", "two-column"} {
+			t.Run(tc.goos+" "+form, func(t *testing.T) {
+				installer, executable := testInstaller(t, testVersion)
+				installer.GOOS = tc.goos
+				if err := os.WriteFile(executable, []byte("old binary"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				text := checksum
+				if form == "two-column" {
+					text = checksum + "  " + tc.binaryName
+				}
+				archive := writeArchive(t, publishedEntries(tc.binaryName, text, false)...)
+				if err := installer.Install(archive, testVersion); err != nil {
+					t.Fatalf("archive for %s was rejected: %v", tc.goos, err)
+				}
+				got, err := os.ReadFile(executable)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != string(testBinary) {
+					t.Fatalf("executable was not replaced, got %q", got)
+				}
+			})
+		}
+	}
+
+	other := map[string]string{"windows": "bin/sship", "linux": "bin/sship.exe"}
+	for goos, wrongName := range other {
+		t.Run(goos+" wrong binary name", func(t *testing.T) {
+			installer, _ := testInstaller(t, testVersion)
+			installer.GOOS = goos
+			archive := writeArchive(t, publishedEntries(wrongName, checksum, false)...)
+			if err := installer.Install(archive, testVersion); err == nil {
+				t.Fatalf("%s archive with %q was accepted", goos, wrongName)
+			}
+		})
+	}
+}
+
+// A documentation entry that is a symlink is still rejected.
+func TestInstallerRejectsSymlinkDocument(t *testing.T) {
+	checksum := fmt.Sprintf("%x", sha256.Sum256(testBinary))
+	for _, name := range []string{"LICENSE", "README.md", "README_ZH.md"} {
+		entries := publishedEntries("bin/sship", checksum, false)
+		entries[1] = archiveEntry{name: name, data: nil, mode: fs.ModeSymlink | 0777}
+		installer, _ := testInstaller(t, testVersion)
+		err := installer.Install(writeArchive(t, entries...), testVersion)
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("symlinked %s was accepted: %v", name, err)
+		}
+	}
+}
+
+func TestReadChecksum(t *testing.T) {
+	valid := fmt.Sprintf("%x", sha256.Sum256(testBinary))
+	other := "0000000000000000000000000000000000000000000000000000000000000001"
+	cases := map[string]struct {
+		text       string
+		binaryName string
+		want       string
+		invalid    bool
+	}{
+		"bare hash":                     {text: valid + "\n", binaryName: "bin/sship", want: valid},
+		"bare hash without newline":     {text: valid, binaryName: "bin/sship", want: valid},
+		"bare hash with CRLF":           {text: valid + "\r\n", binaryName: "bin/sship", want: valid},
+		"hash and binary":               {text: valid + "  bin/sship\n", binaryName: "bin/sship", want: valid},
+		"hash and windows binary":       {text: valid + "  bin/sship.exe\n", binaryName: "bin/sship.exe", want: valid},
+		"hash and binary, single space": {text: valid + " bin/sship\n", binaryName: "bin/sship", want: valid},
+		"hash for another file ignored": {text: other + "  README.md\n" + valid + "  bin/sship\n", binaryName: "bin/sship", want: valid},
+		"bare hash, other file ignored": {text: other + "  README.md\n" + valid + "\n", binaryName: "bin/sship", want: valid},
+		"empty file":                    {text: "", binaryName: "bin/sship", invalid: true},
+		"no hash for the binary":        {text: other + "  README.md\n", binaryName: "bin/sship", invalid: true},
+		"hash for another binary":       {text: other + "  bin/sship\n", binaryName: "bin/sship.exe", invalid: true},
+		"two hashes for the binary":     {text: valid + "  bin/sship\n" + other + "  bin/sship\n", binaryName: "bin/sship", invalid: true},
+		"bare hash and named hash":      {text: valid + "\n" + other + "  bin/sship\n", binaryName: "bin/sship", invalid: true},
+		"two bare hashes":               {text: valid + "\n" + other + "\n", binaryName: "bin/sship", invalid: true},
+		"short hash":                    {text: valid[:63] + "\n", binaryName: "bin/sship", invalid: true},
+		"non-hex hash":                  {text: "g" + valid[1:] + "  bin/sship\n", binaryName: "bin/sship", invalid: true},
+		"three fields":                  {text: valid + " bin/sship extra\n", binaryName: "bin/sship", invalid: true},
+		"filename only":                 {text: "bin/sship\n", binaryName: "bin/sship", invalid: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "checksums.txt")
+			if err := os.WriteFile(path, []byte(tc.text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readChecksum(path, tc.binaryName)
+			if tc.invalid {
+				if err == nil {
+					t.Fatalf("checksums.txt %q was accepted as %s", tc.text, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("checksums.txt %q was rejected: %v", tc.text, err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

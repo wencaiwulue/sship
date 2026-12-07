@@ -2,6 +2,8 @@ package update
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -10,10 +12,27 @@ import (
 	"strings"
 )
 
-// maxArchiveEntries and maxBinaryBytes bound what the installer extracts: an
-// official CLI archive holds the binary and its checksums.
-const maxArchiveEntries = 4
+// maxArchiveEntries and maxBinaryBytes bound what the installer reads: an
+// official CLI archive holds the binary, its checksums and three
+// documentation files.
+const maxArchiveEntries = 5
 const maxBinaryBytes = 128 << 20
+
+// releaseDocuments are the documentation files the release workflow packs
+// next to the binary. They are optional and never extracted.
+var releaseDocuments = map[string]bool{
+	"LICENSE":      true,
+	"README.md":    true,
+	"README_ZH.md": true,
+}
+
+// releaseBinaryName returns the archive path of the CLI executable for goos.
+func releaseBinaryName(goos string) string {
+	if goos == "windows" {
+		return "bin/sship.exe"
+	}
+	return "bin/sship"
+}
 
 // renameFile is a test seam for the replacement step.
 var renameFile = os.Rename
@@ -41,11 +60,12 @@ func (i *Installer) Install(archive, expectedVersion string) error {
 		return err
 	}
 	defer os.RemoveAll(temporaryDir)
-	binaryPath, checksumPath, err := extractRelease(archive, temporaryDir)
+	binaryName := releaseBinaryName(i.GOOS)
+	binaryPath, checksumPath, err := extractRelease(archive, temporaryDir, binaryName)
 	if err != nil {
 		return err
 	}
-	checksum, err := readChecksum(checksumPath)
+	checksum, err := readChecksum(checksumPath, binaryName)
 	if err != nil {
 		return err
 	}
@@ -90,9 +110,10 @@ func runVersionCommand(path string) (string, error) {
 	return string(output), err
 }
 
-// extractRelease writes only bin/sship and checksums.txt out of the archive,
-// rejecting traversal, symlinks, oversized entries and anything unexpected.
-func extractRelease(archive, destination string) (binaryPath, checksumPath string, err error) {
+// extractRelease writes only the binary and checksums.txt out of the
+// archive, skipping the documentation files. Traversal, symlinks, oversized
+// entries and anything unexpected are rejected.
+func extractRelease(archive, destination, binaryName string) (binaryPath, checksumPath string, err error) {
 	reader, err := zip.OpenReader(archive)
 	if err != nil {
 		return "", "", err
@@ -105,12 +126,18 @@ func extractRelease(archive, destination string) (binaryPath, checksumPath strin
 		if file.UncompressedSize64 > maxBinaryBytes {
 			return "", "", fmt.Errorf("archive entry %q is too large", file.Name)
 		}
-		name := filepath.Clean(file.Name)
-		if name != "bin/sship" && name != "checksums.txt" {
+		// Zip names are slash-separated; cleaning them with the host
+		// separator would keep bin/sship from matching on Windows.
+		name := filepath.ToSlash(filepath.Clean(file.Name))
+		isBinary := name == binaryName
+		if !isBinary && name != "checksums.txt" && !releaseDocuments[name] {
 			return "", "", fmt.Errorf("unexpected archive entry %q", file.Name)
 		}
 		if file.Mode()&os.ModeSymlink != 0 {
 			return "", "", fmt.Errorf("symlink archive entry %q", file.Name)
+		}
+		if releaseDocuments[name] {
+			continue
 		}
 		path := filepath.Join(destination, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -134,7 +161,7 @@ func extractRelease(archive, destination string) (binaryPath, checksumPath strin
 		if closeTargetErr != nil {
 			return "", "", closeTargetErr
 		}
-		if name == "bin/sship" {
+		if isBinary {
 			binaryPath = path
 		} else {
 			checksumPath = path
@@ -147,15 +174,37 @@ func extractRelease(archive, destination string) (binaryPath, checksumPath strin
 }
 
 // readChecksum returns the hex SHA-256 that checksums.txt records for the
-// binary; any other layout is rejected.
-func readChecksum(path string) (string, error) {
+// binary. The release workflow writes the bare hash; the two-column
+// `<hash>  <name>` form is accepted too. Lines for other files are ignored,
+// and exactly one valid hash for the binary must remain.
+func readChecksum(path, binaryName string) (string, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	fields := strings.Fields(string(content))
-	if len(fields) != 2 || fields[1] != "bin/sship" {
-		return "", fmt.Errorf("invalid checksums.txt")
+	var checksum string
+	for _, line := range strings.Split(string(content), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) > 2 {
+			return "", fmt.Errorf("invalid checksums.txt")
+		}
+		if len(fields) == 2 && fields[1] != binaryName {
+			continue
+		}
+		digest, err := hex.DecodeString(fields[0])
+		if err != nil || len(digest) != sha256.Size {
+			return "", fmt.Errorf("invalid checksums.txt")
+		}
+		if checksum != "" {
+			return "", fmt.Errorf("checksums.txt records %s more than once", binaryName)
+		}
+		checksum = fields[0]
 	}
-	return fields[0], nil
+	if checksum == "" {
+		return "", fmt.Errorf("checksums.txt has no sha256 for %s", binaryName)
+	}
+	return checksum, nil
 }
