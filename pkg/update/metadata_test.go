@@ -15,37 +15,39 @@ import (
 
 const assetHash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-// overrideDownloadValidation replaces the package test seam for one test.
-// Only test code may replace validateDownloadURL; production always
-// validates through ValidateDownloadURL.
-func overrideDownloadValidation(t *testing.T, validate func(string) error) {
+// overrideURLValidation replaces both package test seams for one test. Only
+// test code may replace validateDownloadURL and validateMetadataURL;
+// production always validates through ValidateDownloadURL and
+// checkMetadataURL.
+func overrideURLValidation(t *testing.T, validate func(string) error) {
 	t.Helper()
-	previous := validateDownloadURL
-	validateDownloadURL = validate
-	t.Cleanup(func() { validateDownloadURL = previous })
+	previousDownload, previousMetadata := validateDownloadURL, validateMetadataURL
+	validateDownloadURL, validateMetadataURL = validate, validate
+	t.Cleanup(func() { validateDownloadURL, validateMetadataURL = previousDownload, previousMetadata })
 }
 
-// allowFixtureURL lets tests download from a local httptest server.
+// allowFixtureURL lets tests fetch downloads and metadata from a local
+// httptest server.
 func allowFixtureURL(t *testing.T, serverURL string) {
 	t.Helper()
-	overrideDownloadValidation(t, func(rawURL string) error {
+	overrideURLValidation(t, func(rawURL string) error {
 		if !strings.HasPrefix(rawURL, serverURL+"/") {
-			t.Errorf("unexpected download URL %q", rawURL)
-			return ValidateDownloadURL(rawURL)
+			t.Errorf("unexpected URL %q", rawURL)
+			return checkMetadataURL(rawURL)
 		}
 		return nil
 	})
 }
 
 // allowOnlyURL permits exactly one fixture URL, so any other URL a request
-// tries to reach (such as a redirect target) goes through ValidateDownloadURL.
+// tries to reach (such as a redirect target) goes through the real validation.
 func allowOnlyURL(t *testing.T, rawURL string) {
 	t.Helper()
-	overrideDownloadValidation(t, func(candidate string) error {
+	overrideURLValidation(t, func(candidate string) error {
 		if candidate == rawURL {
 			return nil
 		}
-		return ValidateDownloadURL(candidate)
+		return checkMetadataURL(candidate)
 	})
 }
 
@@ -71,6 +73,7 @@ func TestLatestRequiresHashWhenAssetSelected(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	allowFixtureURL(t, server.URL)
 	client := NewClient(server.URL, server.Client())
 	client.DownloadBaseURL = server.URL + "/releases/download"
 	metadata, err := client.Latest(context.Background())
@@ -90,6 +93,7 @@ func TestLatestRejectsNonStableRelease(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(body))
 		}))
+		allowFixtureURL(t, server.URL)
 		client := NewClient(server.URL, server.Client())
 		_, err := client.Latest(context.Background())
 		server.Close()
@@ -122,6 +126,7 @@ func TestReleaseRejectsInvalidMetadata(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(c.body))
 		}))
+		allowFixtureURL(t, server.URL)
 		client := NewClient(server.URL, server.Client())
 		client.DownloadBaseURL = server.URL + "/releases/download"
 		_, err := client.Release(context.Background(), c.tag)
@@ -136,6 +141,113 @@ func TestReleaseRejectsInvalidMetadata(t *testing.T) {
 	defer server.Close()
 	if _, err := NewClient(server.URL, nil).Release(context.Background(), "1.3.1"); err == nil {
 		t.Fatal("tag without v prefix must fail")
+	}
+}
+
+const (
+	latestPath  = "/repos/wencaiwulue/sship/releases/latest"
+	releasePath = "/releases/download/v1.3.1/release-metadata.json"
+)
+
+// redirectingFixture answers the metadata request at start with a 302 to
+// target and records every path it is asked for. Any other path serves valid
+// metadata, so a followed redirect makes the caller succeed.
+func redirectingFixture(t *testing.T, start, target string) (*httptest.Server, func() []string) {
+	t.Helper()
+	var requested []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested = append(requested, r.URL.Path)
+		if r.URL.Path == start {
+			http.Redirect(w, r, strings.ReplaceAll(target, "{host}", r.Host), http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"tag_name":"v1.3.1","draft":false,"prerelease":false,"tag":"v1.3.1","version":"v1.3.1+202612081200","assets":{}}`))
+	}))
+	t.Cleanup(server.Close)
+	return server, func() []string { return requested }
+}
+
+func TestReleaseRejectsUnsafeRedirect(t *testing.T) {
+	for _, c := range []struct{ name, target string }{
+		// Plain HTTP, even back to the host that served the redirect.
+		{"plain http", "http://{host}/stolen.json"},
+		// HTTPS, but a host outside the official allowlist.
+		{"non-GitHub host", "https://evil.example.com/stolen.json"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			server, requested := redirectingFixture(t, releasePath, c.target)
+			start := server.URL + releasePath
+			allowOnlyURL(t, start)
+			client := NewClient(server.URL, server.Client())
+			client.DownloadBaseURL = server.URL + "/releases/download"
+
+			_, err := client.Release(context.Background(), "v1.3.1")
+			if err == nil || !strings.Contains(err.Error(), "redirect rejected") {
+				t.Fatalf("unsafe redirect must be rejected, got %v", err)
+			}
+			if got := requested(); len(got) != 1 || got[0] != releasePath {
+				t.Fatalf("redirect target must not be requested, got requests %v", got)
+			}
+		})
+	}
+}
+
+func TestLatestRejectsUnsafeRedirect(t *testing.T) {
+	for _, c := range []struct{ name, target string }{
+		{"plain http", "http://{host}/stolen.json"},
+		{"non-GitHub host", "https://evil.example.com/stolen.json"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			server, requested := redirectingFixture(t, latestPath, c.target)
+			allowOnlyURL(t, server.URL+latestPath)
+			client := NewClient(server.URL, server.Client())
+			client.DownloadBaseURL = server.URL + "/releases/download"
+
+			_, err := client.Latest(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "redirect rejected") {
+				t.Fatalf("unsafe redirect must be rejected, got %v", err)
+			}
+			if got := requested(); len(got) != 1 || got[0] != latestPath {
+				t.Fatalf("redirect target must not be requested, got requests %v", got)
+			}
+		})
+	}
+}
+
+// TestLatestStopsRedirectLoops pins the redirect limit that the validated
+// redirect policy must keep for metadata requests.
+func TestLatestStopsRedirectLoops(t *testing.T) {
+	// The target is the request's own URL, which the override allows, so only
+	// the redirect limit can end the loop.
+	server, _ := redirectingFixture(t, latestPath, "http://{host}"+latestPath)
+	allowOnlyURL(t, server.URL+latestPath)
+	client := NewClient(server.URL, server.Client())
+
+	_, err := client.Latest(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Fatalf("redirect loop must stop, got %v", err)
+	}
+}
+
+func TestMetadataRejectsUnsafeBaseURL(t *testing.T) {
+	var requested int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested++
+		_, _ = w.Write([]byte(`{"tag_name":"v1.3.1","tag":"v1.3.1","version":"v1.3.1+202612081200","assets":{}}`))
+	}))
+	defer server.Close()
+	// No override: a plain HTTP base URL must fail before any request.
+	client := NewClient(server.URL, server.Client())
+	client.DownloadBaseURL = server.URL + "/releases/download"
+
+	if _, err := client.Release(context.Background(), "v1.3.1"); err == nil {
+		t.Fatal("plain HTTP metadata URL must be rejected")
+	}
+	if _, err := client.Latest(context.Background()); err == nil {
+		t.Fatal("plain HTTP API URL must be rejected")
+	}
+	if requested != 0 {
+		t.Fatalf("rejected metadata URL must not be requested, got %d requests", requested)
 	}
 }
 
@@ -176,10 +288,32 @@ func TestValidateDownloadURL(t *testing.T) {
 		"https://evil.example.com/a.zip",
 		"https://github.com.evil.example.com/a.zip",
 		"https://user:pass@github.com/a.zip",
+		"https://api.github.com/repos/wencaiwulue/sship/releases/latest",
 		"https://127.0.0.1/a.zip",
 		"a.zip",
 	} {
 		if err := ValidateDownloadURL(rawURL); err == nil {
+			t.Errorf("%s must be rejected", rawURL)
+		}
+	}
+}
+
+func TestCheckMetadataURL(t *testing.T) {
+	for _, rawURL := range []string{
+		"https://api.github.com/repos/wencaiwulue/sship/releases/latest",
+		"https://github.com/wencaiwulue/sship/releases/download/v1.3.0/release-metadata.json",
+		"https://objects.githubusercontent.com/example",
+	} {
+		if err := checkMetadataURL(rawURL); err != nil {
+			t.Errorf("%s must be allowed: %v", rawURL, err)
+		}
+	}
+	for _, rawURL := range []string{
+		"http://api.github.com/repos/wencaiwulue/sship/releases/latest",
+		"https://api.github.com.evil.example.com/releases/latest",
+		"https://user:pass@github.com/release-metadata.json",
+	} {
+		if err := checkMetadataURL(rawURL); err == nil {
 			t.Errorf("%s must be rejected", rawURL)
 		}
 	}

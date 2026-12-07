@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -24,8 +25,8 @@ const DefaultDownloadBaseURL = "https://github.com/wencaiwulue/sship/releases/do
 const maxMetadataBytes = 1 << 20
 const maxArchiveBytes = 128 << 20
 
-// maxRedirects bounds how many hops a download may follow, matching the
-// default client policy that DownloadFile replaces.
+// maxRedirects bounds how many hops a download or metadata request may
+// follow, matching the default client policy that doValidated replaces.
 const maxRedirects = 10
 
 var tagPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
@@ -60,20 +61,8 @@ func (c *Client) Release(ctx context.Context, tag string) (Metadata, error) {
 		return Metadata{}, fmt.Errorf("invalid release tag %q", tag)
 	}
 	endpoint := fmt.Sprintf("%s/%s/release-metadata.json", c.DownloadBaseURL, tag)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return Metadata{}, err
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return Metadata{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return Metadata{}, fmt.Errorf("release metadata: %s", resp.Status)
-	}
 	var metadata Metadata
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMetadataBytes)).Decode(&metadata); err != nil {
+	if err := c.getJSON(ctx, endpoint, "release metadata", &metadata); err != nil {
 		return Metadata{}, err
 	}
 	if metadata.Tag != tag {
@@ -88,30 +77,34 @@ func (c *Client) Release(ctx context.Context, tag string) (Metadata, error) {
 // Latest resolves the newest official non-draft, non-prerelease release and
 // returns its metadata.
 func (c *Client) Latest(ctx context.Context) (Metadata, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/repos/wencaiwulue/sship/releases/latest", nil)
-	if err != nil {
-		return Metadata{}, err
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return Metadata{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return Metadata{}, fmt.Errorf("latest release: %s", resp.Status)
-	}
 	var release struct {
 		Tag        string `json:"tag_name"`
 		Draft      bool   `json:"draft"`
 		Prerelease bool   `json:"prerelease"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMetadataBytes)).Decode(&release); err != nil {
+	endpoint := c.BaseURL + "/repos/wencaiwulue/sship/releases/latest"
+	if err := c.getJSON(ctx, endpoint, "latest release", &release); err != nil {
 		return Metadata{}, err
 	}
 	if release.Draft || release.Prerelease {
 		return Metadata{}, fmt.Errorf("latest release is not stable")
 	}
 	return c.Release(ctx, release.Tag)
+}
+
+// getJSON decodes the JSON document at rawURL into into. Metadata requests
+// use the same validated request and redirect policy as downloads; only the
+// host allowlist differs, admitting the API host as well.
+func (c *Client) getJSON(ctx context.Context, rawURL, what string, into any) error {
+	resp, err := doValidated(ctx, c.HTTP, rawURL, validateMetadataURL)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", what, resp.Status)
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, maxMetadataBytes)).Decode(into)
 }
 
 // AssetName returns the official CLI archive name for a release tag.
@@ -132,46 +125,60 @@ func (m Metadata) Hash(asset string) (string, error) {
 	return hex.EncodeToString(digest), nil
 }
 
-// validateDownloadURL is a test seam: only _test.go files may replace it so
-// local HTTP fixtures work. Production code always goes through
-// ValidateDownloadURL.
-var validateDownloadURL = ValidateDownloadURL
+// validateDownloadURL and validateMetadataURL are test seams: only _test.go
+// files may replace them so local HTTP fixtures work. Production code always
+// goes through ValidateDownloadURL and checkMetadataURL.
+var (
+	validateDownloadURL = ValidateDownloadURL
+	validateMetadataURL = checkMetadataURL
+)
 
 // ValidateDownloadURL permits only HTTPS URLs on official GitHub Release
 // storage, without embedded credentials.
 func ValidateDownloadURL(rawURL string) error {
+	return validateOfficialURL(rawURL, "github.com", "objects.githubusercontent.com")
+}
+
+// checkMetadataURL permits only HTTPS URLs on official GitHub hosts, without
+// embedded credentials: the API that resolves the latest release, and the
+// release storage that serves release metadata.
+func checkMetadataURL(rawURL string) error {
+	return validateOfficialURL(rawURL, "api.github.com", "github.com", "objects.githubusercontent.com")
+}
+
+func validateOfficialURL(rawURL string, hosts ...string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return err
 	}
 	if parsed.Scheme != "https" || parsed.User != nil {
 		// Redacted keeps embedded credentials out of the error text.
-		return fmt.Errorf("unsafe download URL %q", parsed.Redacted())
+		return fmt.Errorf("unsafe URL %q", parsed.Redacted())
 	}
-	if parsed.Hostname() != "github.com" && parsed.Hostname() != "objects.githubusercontent.com" {
-		return fmt.Errorf("unexpected download host %q", parsed.Hostname())
+	if !slices.Contains(hosts, parsed.Hostname()) {
+		return fmt.Errorf("unexpected host %q", parsed.Hostname())
 	}
 	return nil
 }
 
-// DownloadFile downloads rawURL into destination and returns the hex SHA-256
-// of the written file. The content is streamed to a temporary file next to
-// destination and renamed into place, so a failed download leaves an
-// existing destination untouched and removes the temporary file.
-func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination string) (string, error) {
-	if err := validateDownloadURL(rawURL); err != nil {
-		return "", err
+// doValidated sends a GET for rawURL and returns the response before its
+// status is checked. The initial URL and every redirect target must pass
+// validate before they are requested, and at most maxRedirects hops are
+// followed. The caller's client and its redirect policy are left intact.
+func doValidated(ctx context.Context, client *http.Client, rawURL string, validate func(string) error) (*http.Response, error) {
+	if err := validate(rawURL); err != nil {
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	// The client's default redirect policy would follow a redirect to any
 	// host, so every hop must pass the same validation as the initial URL.
 	// The copy keeps the caller's client and its redirect policy intact.
-	downloader := *client
-	downloader.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := validateDownloadURL(req.URL.String()); err != nil {
+	sender := *client
+	sender.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := validate(req.URL.String()); err != nil {
 			return fmt.Errorf("redirect rejected: %w", err)
 		}
 		if len(via) >= maxRedirects {
@@ -182,7 +189,15 @@ func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination 
 		}
 		return client.CheckRedirect(req, via)
 	}
-	resp, err := downloader.Do(req)
+	return sender.Do(req)
+}
+
+// DownloadFile downloads rawURL into destination and returns the hex SHA-256
+// of the written file. The content is streamed to a temporary file next to
+// destination and renamed into place, so a failed download leaves an
+// existing destination untouched and removes the temporary file.
+func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination string) (string, error) {
+	resp, err := doValidated(ctx, client, rawURL, validateDownloadURL)
 	if err != nil {
 		return "", err
 	}
