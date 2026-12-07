@@ -23,6 +23,9 @@ var (
 	newPeerRouteTimer   = func(delay time.Duration) peerRouteTimer {
 		return &systemPeerRouteTimer{timer: time.NewTimer(delay)}
 	}
+	// peerRouteReconcileHook observes the desired set after each reconcile attempt.
+	// It is nil in production and used by the e2e-tagged lifecycle barrier.
+	peerRouteReconcileHook func([]string, error)
 )
 
 // ErrPeerHostRouteExists reports that a desired address is occupied by a
@@ -218,6 +221,14 @@ func (m *PeerRouteManager) run(ctx context.Context, _ *lifecycle.Actor) error {
 				retryAttempt = 0
 				desired = next
 				err = m.applyPeerRoutes(owned, desired)
+				if peerRouteReconcileHook != nil {
+					sorted := sortedPeerRouteAddresses(desired)
+					observed := make([]string, 0, len(sorted))
+					for _, address := range sorted {
+						observed = append(observed, address.String())
+					}
+					peerRouteReconcileHook(observed, err)
+				}
 				if err != nil {
 					scheduleRetry()
 				}

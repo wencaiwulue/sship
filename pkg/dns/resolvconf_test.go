@@ -1,6 +1,9 @@
 package dns
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -57,6 +60,42 @@ func TestResolvConfRoundTrip(t *testing.T) {
 func TestParseResolvConfRejectsBadServer(t *testing.T) {
 	if _, err := ParseResolvConf([]byte("nameserver not-an-ip\n")); err == nil {
 		t.Error("expected error for invalid nameserver")
+	}
+}
+
+func TestAtomicResolvConfRestorePreservesExactBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resolv.conf")
+	original := []byte("# leading comment\n\n  nameserver 127.0.0.11    # inline comment\ndomain example.test\nsortlist 192.0.2.0/255.255.255.0\nunknown-directive keep-me\noptions  ndots:0\n")
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the lossy parsed rewrite performed during VPN startup.
+	if err := os.WriteFile(path, []byte("nameserver 172.28.1.53\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeResolvConfAtomic(path, original); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(restored, original) {
+		t.Fatalf("restored bytes = %q, want exact original %q", restored, original)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("restored mode = %o, want 0644", info.Mode().Perm())
+	}
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".resolv.conf.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("atomic restore left temporary files: %v", matches)
 	}
 }
 

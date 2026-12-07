@@ -197,7 +197,7 @@ start_client() {
     local hook_env=()
     for name in SSHIP_E2E_CLOSE_CONTROL SSHIP_E2E_CLOSE_DATA SSHIP_E2E_RELEASE_BASE_URL SSHIP_E2E_RELEASE_TAG \
         SSHIP_E2E_START_FAILURE SSHIP_E2E_ROUTE_FAIL_ADD SSHIP_E2E_ROUTE_FAIL_DELETE \
-        SSHIP_E2E_WORKER_PANIC SSHIP_E2E_TRACE_CLEANUP; do
+        SSHIP_E2E_WORKER_PANIC SSHIP_E2E_TRACE_CLEANUP SSHIP_E2E_TRACE_RECONCILE; do
         if [ -n "${!name:-}" ]; then
             hook_env+=(-e "$name=${!name}")
         fi

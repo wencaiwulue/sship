@@ -404,7 +404,9 @@ scenario_route_failure_retry() {
     start_client client-b ipv4 --peer-sharing=true || return $?
     b_device=$(tun_device client-b) || return $?
     lifecycle_wait_log client-b "e2e: injected route add failure for $a" || return $?
-    assert_routes client-b "$b_device" "$PEER_POOL" '' || return $?
+    # The fault log is the barrier. A fast retry may already have converged, so
+    # never assert an immediate intermediate route state here.
+    lifecycle_wait_log client-b "peer route reconciliation degraded: add peer route $a:" || return $?
     log=$(compose exec -T client-b cat /tmp/sship.log 2>&1) || return $?
     [[ "$log" == *"add peer route $a:"* && "$log" == *'injected route add failure'* ]] || { printf 'add diagnostic lacks address/failure: %s\n' "$log" >&2; return 1; }
     lifecycle_wait_routes client-b "$b_device" "$a" || return $?
@@ -413,7 +415,7 @@ scenario_route_failure_retry() {
 
     stop_client client || return $?
     lifecycle_wait_log client-b "e2e: injected route delete failure for $a" || return $?
-    assert_routes client-b "$b_device" "$PEER_POOL" "$a" || return $?
+    lifecycle_wait_log client-b "peer route reconciliation degraded: delete peer route $a:" || return $?
     log=$(compose exec -T client-b cat /tmp/sship.log 2>&1) || return $?
     [[ "$log" == *"delete peer route $a during close:"* || "$log" == *"delete peer route $a:"* ]] || { printf 'delete diagnostic lacks affected address: %s\n' "$log" >&2; return 1; }
     lifecycle_wait_routes client-b "$b_device" '' || return $?
@@ -495,6 +497,8 @@ scenario_external_route_preserved() {
     compose exec -T client-b ip route add "$a/32" dev eth0 || return $?
     printf 'address=%s\n' "$a" >"$E2E_CURRENT_RESULT_DIR/foreign-route" || return $?
     lifecycle_assert_foreign_route client-b "$a" present || return $?
+    SSHIP_E2E_TRACE_RECONCILE=1
+    export SSHIP_E2E_TRACE_RECONCILE
     start_client client-b ipv4 --peer-sharing=true || return $?
     lifecycle_wait_log client-b "add peer route $a:" 1 30 || return $?
     log=$(compose exec -T client-b cat /tmp/sship.log 2>&1) || return $?
@@ -502,6 +506,9 @@ scenario_external_route_preserved() {
     lifecycle_assert_foreign_route client-b "$a" present || return $?
     stop_client client || return $?
     lifecycle_wait_ssh_sessions 1 40 || return $?
+    lifecycle_wait_log client-b 'e2e: peer route reconcile complete addresses=[] error=<nil>' 1 40 || return $?
+    # The empty desired set has been applied before checking peer-removal
+    # survival. Client Close is a separate observation below.
     lifecycle_assert_foreign_route client-b "$a" present || return $?
     stop_client client-b || return $?
     lifecycle_assert_foreign_route client-b "$a" present || return $?

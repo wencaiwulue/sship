@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -76,16 +77,26 @@ func FilterLoopbackServers(servers []string) []string {
 	return filtered
 }
 
-// WriteResolvConf writes resolv.conf preserving options. It writes via a
-// temp file in the same directory and renames it into place, so readers
-// never observe a partially written file (atomic replace, 0644 mode).
+// WriteResolvConf writes parsed resolv.conf content atomically.
 func WriteResolvConf(r *ResolvConf) error {
-	tmp, err := os.CreateTemp("/etc", ".resolv.conf.")
+	return writeResolvConfAtomic(resolvConfPath, []byte(r.String()))
+}
+
+// RestoreResolvConf atomically restores raw resolver bytes without parsing or
+// discarding comments, unknown directives, whitespace, or directive ordering.
+func RestoreResolvConf(content []byte) error {
+	return writeResolvConfAtomic(resolvConfPath, content)
+}
+
+// writeResolvConfAtomic uses a temporary file in the target's directory and
+// rename, so readers never observe a partially written file. Mode is 0644.
+func writeResolvConfAtomic(path string, content []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".resolv.conf.")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.WriteString(r.String()); err != nil {
+	if _, err := tmp.Write(content); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -96,5 +107,5 @@ func WriteResolvConf(r *ResolvConf) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), resolvConfPath)
+	return os.Rename(tmp.Name(), path)
 }

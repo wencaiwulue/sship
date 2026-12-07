@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -18,30 +19,40 @@ var e2eControlFault struct {
 	once    sync.Once
 }
 
-func init() {
-	if os.Getenv("SSHIP_E2E_CLOSE_CONTROL") != "1" {
-		return
+// installE2EReconcileTrace observes production reconciliation synchronously.
+// It never changes the desired set, errors, retries, or route ownership.
+func installE2EReconcileTrace() {
+	peerRouteReconcileHook = func(addresses []string, err error) {
+		log.Warnf("e2e: peer route reconcile complete addresses=[%s] error=%v", strings.Join(addresses, ","), err)
 	}
-	controlStreamHook = func(control net.Conn) {
-		e2eControlFault.mu.Lock()
-		e2eControlFault.control = control
-		e2eControlFault.mu.Unlock()
-		e2eControlFault.once.Do(func() {
-			signals := make(chan os.Signal, 1)
-			signal.Notify(signals, syscall.SIGUSR1)
-			go func() {
-				<-signals
-				signal.Stop(signals)
-				e2eControlFault.mu.Lock()
-				selected := e2eControlFault.control
-				e2eControlFault.mu.Unlock()
-				if selected == nil {
-					log.Error("e2e: control interruption requested without a control stream")
-					return
-				}
-				log.Warn("e2e: closing peer control stream")
-				_ = closeClientStream(selected)
-			}()
-		})
+}
+
+func init() {
+	if os.Getenv("SSHIP_E2E_CLOSE_CONTROL") == "1" {
+		controlStreamHook = func(control net.Conn) {
+			e2eControlFault.mu.Lock()
+			e2eControlFault.control = control
+			e2eControlFault.mu.Unlock()
+			e2eControlFault.once.Do(func() {
+				signals := make(chan os.Signal, 1)
+				signal.Notify(signals, syscall.SIGUSR1)
+				go func() {
+					<-signals
+					signal.Stop(signals)
+					e2eControlFault.mu.Lock()
+					selected := e2eControlFault.control
+					e2eControlFault.mu.Unlock()
+					if selected == nil {
+						log.Error("e2e: control interruption requested without a control stream")
+						return
+					}
+					log.Warn("e2e: closing peer control stream")
+					_ = closeClientStream(selected)
+				}()
+			})
+		}
+	}
+	if os.Getenv("SSHIP_E2E_TRACE_RECONCILE") == "1" {
+		installE2EReconcileTrace()
 	}
 }

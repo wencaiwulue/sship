@@ -12,41 +12,32 @@ import (
 )
 
 type dnsGuard struct {
-	original *pkgdns.ResolvConf
-	once     sync.Once
-	err      error
+	restore func() error
+	once    sync.Once
+	err     error
 }
 
 var (
 	appendDNS = pkgdns.Append
-	readDNS   = func() (*pkgdns.ResolvConf, error) {
-		content, err := pkgdns.ReadResolvConf()
-		if err != nil {
-			return nil, err
-		}
-		return pkgdns.ParseResolvConf(content)
-	}
-	writeDNS = pkgdns.WriteResolvConf
+	// snapshotDNS is implemented by the platform files. Non-Android Linux reads
+	// raw resolver bytes; Darwin, Windows and Android retain their platform Remove.
+	snapshotDNS = snapshotDNSPlatform
 )
 
 func newDNSGuard(ctx context.Context, servers []string, device *net.Interface) (*dnsGuard, error) {
-	original, err := readDNS()
+	config := dns.ClientConfig{Servers: append([]string(nil), servers...)}
+	restore, err := snapshotDNS(ctx, config, device)
 	if err != nil {
 		return nil, err
 	}
-	config := dns.ClientConfig{Servers: append([]string(nil), servers...)}
 	if err := appendDNS(ctx, config, device); err != nil {
 		return nil, err
 	}
-	return &dnsGuard{original: original}, nil
+	return &dnsGuard{restore: restore}, nil
 }
 
 func (g *dnsGuard) Restore() error {
-	g.once.Do(func() {
-		// Append/Remove cannot reconstruct a filtered loopback resolver from the
-		// post-start file. Restore the exact pre-client snapshot instead.
-		g.err = writeDNS(g.original)
-	})
+	g.once.Do(func() { g.err = g.restore() })
 	return g.err
 }
 
