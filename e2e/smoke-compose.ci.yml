@@ -1,0 +1,13 @@
+services:
+  sshd:
+    build:
+      cache_from:
+        - type=gha,scope=sshd
+      cache_to:
+        - type=gha,mode=max,scope=sshd
+  client:
+    build:
+      cache_from:
+        - type=gha,scope=client
+      cache_to:
+        - type=gha,mode=max,scope=client

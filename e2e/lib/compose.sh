@@ -1,9 +1,23 @@
 #!/usr/bin/env bash
 
+compose_apply_ci_cache() {
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        case "$COMPOSE_FILE" in
+            e2e/docker-compose.yml)
+                COMPOSE_FILE="$COMPOSE_FILE:e2e/docker-compose.ci.yml"
+                ;;
+            e2e/smoke-compose.yml)
+                COMPOSE_FILE="$COMPOSE_FILE:e2e/smoke-compose.ci.yml"
+                ;;
+        esac
+    fi
+}
+
 compose_init() {
     local group=$1 scenario=$2
     COMPOSE_PROJECT_NAME="sship-${group}-${scenario}-$$-$(date +%s)"
     COMPOSE_FILE=${COMPOSE_FILE:-e2e/docker-compose.yml}
+    compose_apply_ci_cache
     E2E_COMPOSE_ACTIVE=1
     export COMPOSE_PROJECT_NAME COMPOSE_FILE E2E_COMPOSE_ACTIVE
     : >>"$E2E_CURRENT_RESULT_DIR/docker.log"
@@ -11,6 +25,9 @@ compose_init() {
 }
 
 compose() {
+    # A scenario may select its base Compose file after compose_init. Apply the
+    # matching CI cache override at first use as well as during initialization.
+    compose_apply_ci_cache
     docker compose -p "$COMPOSE_PROJECT_NAME" "$@" 2>&1 | tee -a "$E2E_CURRENT_RESULT_DIR/docker.log"
     return "${PIPESTATUS[0]}"
 }

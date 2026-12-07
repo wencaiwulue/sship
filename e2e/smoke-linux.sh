@@ -1,8 +1,8 @@
 #!/bin/sh
 # Tier-B Linux TUN smoke: run the REAL sship client (not a test double) with
 # a kernel TUN device inside a privileged container, and route real traffic
-# through the tunnel. Closes the "linux TUN path never executed" gap on
-# every push via CI (and locally via `make smoke-linux`).
+# through the tunnel. The peer-tunneling CI group includes these assertions;
+# the complete standalone suite remains available locally via `make smoke-linux`.
 #
 # Stack (e2e/smoke-compose.yml, project "sship-smoke"):
 #   client [tunnelnet] --SSH--> sshd [tunnelnet + targetnet] --> httpbin [targetnet]
@@ -39,6 +39,9 @@ export SSHIP_BINARY
 
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-sship-smoke}"
 compose="docker compose -f e2e/smoke-compose.yml"
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  compose="$compose -f e2e/smoke-compose.ci.yml"
+fi
 cleanup() { $compose down -v >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
