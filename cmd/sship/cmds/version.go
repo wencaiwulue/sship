@@ -1,12 +1,18 @@
 package cmds
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"runtime/debug"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/wencaiwulue/sship/pkg/config"
+	"github.com/wencaiwulue/sship/pkg/ssh"
+	"github.com/wencaiwulue/sship/pkg/update"
 )
 
 // --ldflags -X
@@ -16,7 +22,34 @@ var (
 	Branch    = ""
 	Version   = "latest"
 	GitCommit = ""
+	// FullVersion is the full build version (vX.Y.Z+YYYYMMDDhhmm). It is only
+	// used for compatibility checks; Version stays the release tag that
+	// --install-server uses to select a server release. Builds without it
+	// fall back to Version.
+	FullVersion = ""
 )
+
+// ErrIncompatible and ErrUnknown are the two `version --check` outcomes that
+// main maps to exit codes 1 and 2.
+var (
+	ErrIncompatible = errors.New("client and server versions are incompatible")
+	ErrUnknown      = errors.New("server version is unknown")
+)
+
+// Test seams for the SSH version query.
+var (
+	versionDialSSH = ssh.DialSshRemote
+	versionProbe   = update.CheckServerVersion
+)
+
+// fullClientVersion is the version used for compatibility reporting: the full
+// build version when the build injected one, otherwise the release tag.
+func fullClientVersion() string {
+	if FullVersion != "" {
+		return FullVersion
+	}
+	return Version
+}
 
 func reformatDate(buildTime string) string {
 	t, errTime := time.Parse(time.RFC3339Nano, buildTime)
@@ -27,20 +60,55 @@ func reformatDate(buildTime string) string {
 }
 
 func CmdVersion() *cobra.Command {
+	var check bool
+	var sshConf ssh.SshConfig
 	cmd := &cobra.Command{
 		Use:   "version",
-		Short: "Print the client version information",
-		Long:  `Print the client version information`,
-		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Printf("SSHVPN: CLI\n")
-			fmt.Printf("    Version: %s\n", Version)
-			fmt.Printf("    Branch: %s\n", Branch)
-			fmt.Printf("    Git commit: %s\n", GitCommit)
-			fmt.Printf("    Built time: %s\n", reformatDate(BuildTime))
-			fmt.Printf("    Built OS/Arch: %s\n", OsArch)
-			fmt.Printf("    Built Go version: %s\n", runtime.Version())
+		Short: "Print client and server version information",
+		Long:  `Print the client version information, or query the server with --check.`,
+		// A check result is a verdict, not a usage mistake; main reports the error.
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			fullVersion := fullClientVersion()
+			if !check {
+				fmt.Fprintf(out, "SSHVPN: CLI\n    Version: %s\n    Release: %s\n    Branch: %s\n    Git commit: %s\n    Built time: %s\n    Built OS/Arch: %s\n    Built Go version: %s\n", fullVersion, Version, Branch, GitCommit, reformatDate(BuildTime), OsArch, runtime.Version())
+				return nil
+			}
+			// The check only queries the server over SSH: no TUN, no VPN and
+			// no server installation, so engine and client are never involved.
+			cfg := config.DefaultClientConfig()
+			cfg.SSH = sshConf
+			if err := cfg.Apply(); err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
+			client, err := versionDialSSH(ctx, &cfg.SSH, nil)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrUnknown, err)
+			}
+			defer client.Close()
+			status, err := versionProbe(ctx, client, fullVersion)
+			fmt.Fprintf(out, "Client: %s\nServer: %s\n", status.ClientVersion, status.ServerVersion)
+			switch {
+			case err != nil:
+				fmt.Fprintf(out, "Unknown: %v\n", err)
+				return fmt.Errorf("%w: %w", ErrUnknown, err)
+			case status.Compatibility == update.Compatible:
+				fmt.Fprintln(out, "Compatible")
+				return nil
+			case status.Compatibility == update.Incompatible:
+				fmt.Fprintf(out, "Incompatible: major/minor versions differ (%s vs %s)\nUpgrade the client and server to compatible versions.\n", update.MajorMinor(status.ClientVersion), update.MajorMinor(status.ServerVersion))
+				return ErrIncompatible
+			default:
+				fmt.Fprintln(out, "Unknown: the server did not report a formal version")
+				return ErrUnknown
+			}
 		},
 	}
+	cmd.Flags().BoolVar(&check, "check", false, "query the remote server and check compatibility (exit 0 compatible, 1 incompatible, 2 unknown)")
+	addSshFlags(cmd, &sshConf)
 	return cmd
 }
 

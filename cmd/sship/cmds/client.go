@@ -95,7 +95,8 @@ func CmdClient() *cobra.Command {
 				cfg.InstallServer = installServer
 			}
 			applyPeerFlags(cmd, cfg, peerSharing, resetPeerLease)
-			cfg.Version = Version // for --install-server release asset selection
+			cfg.Version = Version                   // for --install-server release asset selection
+			cfg.ClientVersion = fullClientVersion() // full version for compatibility reporting
 			if err := cfg.Apply(); err != nil {
 				return err
 			}

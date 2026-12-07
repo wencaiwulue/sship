@@ -16,6 +16,7 @@ import (
 	"github.com/wencaiwulue/sship/pkg/netstack"
 	"github.com/wencaiwulue/sship/pkg/peer"
 	"github.com/wencaiwulue/sship/pkg/ssh"
+	"github.com/wencaiwulue/sship/pkg/update"
 )
 
 // Config is the engine-level config: everything the data plane needs,
@@ -32,6 +33,9 @@ type Config struct {
 	// Version is the client version used to pick the matching server release
 	// ("latest" resolves to the newest tag). Only used with InstallServer.
 	Version string
+	// ClientVersion is the full client version (vX.Y.Z+YYYYMMDDhhmm) used only
+	// for compatibility reporting. It never selects a release to install.
+	ClientVersion string
 }
 
 // ErrTunnelClosed marks an established transport interruption. The CLI treats
@@ -58,10 +62,16 @@ var (
 	newRouter  = NewRouter
 	// probeV6 is a test seam for the IPv6 connectivity probe.
 	probeV6 = probeRemoteIPv6
+	// serverVersionProbe is a test seam for the informational server version
+	// check run on the startup SSH connection.
+	serverVersionProbe serverVersionProbeFunc = update.CheckServerVersion
 	// startE2EDataFaultWatcher is nil in ordinary builds. The e2e build attaches
 	// its signal watcher to this Engine actor so Close cancels and joins it.
 	startE2EDataFaultWatcher func(*lifecycle.Actor) bool
 )
+
+// serverVersionProbeFunc is the signature of update.CheckServerVersion.
+type serverVersionProbeFunc func(context.Context, *gossh.Client, string) (update.ServerStatus, error)
 
 type prepareCommand struct {
 	ctx       context.Context
@@ -140,9 +150,9 @@ func (e *Engine) Prepare(ctx context.Context, cfg Config, protector SocketProtec
 		e.prepareMu.Unlock()
 		select {
 		case <-e.actor.Done():
-			return Info{}, net.ErrClosed
+			return Info{ServerCompatibility: update.Unknown}, net.ErrClosed
 		default:
-			return Info{}, ErrAlreadyPrepared
+			return Info{ServerCompatibility: update.Unknown}, ErrAlreadyPrepared
 		}
 	}
 	e.prepareUsed = true
@@ -157,9 +167,9 @@ func (e *Engine) Prepare(ctx context.Context, cfg Config, protector SocketProtec
 		e.actor.Cancel()
 		closeErr := e.actor.Wait()
 		if ctx.Err() != nil {
-			return Info{}, errors.Join(ctx.Err(), closeErr)
+			return Info{ServerCompatibility: update.Unknown}, errors.Join(ctx.Err(), closeErr)
 		}
-		return Info{}, errors.Join(net.ErrClosed, closeErr)
+		return Info{ServerCompatibility: update.Unknown}, errors.Join(net.ErrClosed, closeErr)
 	}
 	select {
 	case result := <-command.result:
@@ -176,7 +186,7 @@ func (e *Engine) Prepare(ctx context.Context, cfg Config, protector SocketProtec
 			if err == nil {
 				err = net.ErrClosed
 			}
-			return Info{}, err
+			return Info{ServerCompatibility: update.Unknown}, err
 		}
 	}
 }

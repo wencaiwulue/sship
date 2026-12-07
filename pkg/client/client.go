@@ -64,6 +64,7 @@ func connectSession(ctx context.Context, cfg *config.ClientConfig) (result error
 	engineConfig := engine.Config{
 		SSH: cfg.SSH, Mode: cfg.Mode, PAC: cfg.PAC, Port: cfg.Port,
 		MTU: config.DefaultMTU, InstallServer: cfg.InstallServer, Version: cfg.Version,
+		ClientVersion: cfg.ClientVersion,
 	}
 	info, err := e.Prepare(ctx, engineConfig, nil)
 	if err != nil {

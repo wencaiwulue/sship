@@ -31,6 +31,9 @@ type ClientConfig struct {
 	// Version is the CLI's own version, injected by the command layer to pick
 	// the matching server release for --install-server. Not a config-file key.
 	Version string `yaml:"-"`
+	// ClientVersion is the CLI's full version (vX.Y.Z+YYYYMMDDhhmm), used only
+	// for compatibility reporting. It never selects a release. Not a config-file key.
+	ClientVersion string `yaml:"-"`
 }
 
 func DefaultClientConfig() *ClientConfig {

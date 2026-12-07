@@ -10,12 +10,14 @@ import (
 
 	"github.com/hashicorp/yamux"
 	"github.com/miekg/dns"
+	log "github.com/sirupsen/logrus"
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/config"
 	"github.com/wencaiwulue/sship/pkg/netstack"
 	"github.com/wencaiwulue/sship/pkg/serverinstall"
+	"github.com/wencaiwulue/sship/pkg/update"
 )
 
 type transportActor struct {
@@ -50,6 +52,9 @@ func newPanicError(worker string, value any) error {
 }
 
 func prepareTransport(ctx context.Context, cfg Config, protector SocketProtector) (result preparedTransport, err error) {
+	// The zero value of update.Compatibility is Compatible; an Info that was
+	// never classified must read as Unknown.
+	result.info.ServerCompatibility = update.Unknown
 	var client *gossh.Client
 	var session *yamux.Session
 	defer func() {
@@ -97,6 +102,16 @@ func prepareTransport(ctx context.Context, cfg Config, protector SocketProtector
 			return result, fmt.Errorf("install server: %w", err)
 		}
 	}
+	// Informational only: an unknown or incompatible server version is logged
+	// and never blocks ordinary VPN. The probe is bounded and downloads nothing.
+	serverStatus, statusErr := serverVersionProbe(ctx, client, cfg.ClientVersion)
+	if statusErr != nil {
+		// A failed query is unknown whatever else the probe returned.
+		serverStatus = update.ServerStatus{ClientVersion: cfg.ClientVersion, Compatibility: update.Unknown}
+		log.WithError(statusErr).Warn("could not determine server version")
+	} else if serverStatus.Compatibility == update.Incompatible {
+		log.Warnf("client/server versions are incompatible: client=%s server=%s", serverStatus.ClientVersion, serverStatus.ServerVersion)
+	}
 	stdout, errout, err := remoteRun(ctx, client, "cat /etc/resolv.conf", nil)
 	if err != nil {
 		return result, fmt.Errorf("read remote resolv.conf: %w: %s", err, errout)
@@ -122,8 +137,11 @@ func prepareTransport(ctx context.Context, cfg Config, protector SocketProtector
 	}
 	result = preparedTransport{
 		transport: &transportActor{sshClient: client, session: session},
-		info:      Info{DNSServers: append([]string(nil), resolvConf.Servers...), RemoteIPv6: remoteV6},
-		router:    router, direct: protectedDirectDialer(protector), mtu: uint32(cfg.MTU),
+		info: Info{
+			DNSServers: append([]string(nil), resolvConf.Servers...), RemoteIPv6: remoteV6,
+			ServerVersion: serverStatus.ServerVersion, ServerCompatibility: serverStatus.Compatibility,
+		},
+		router: router, direct: protectedDirectDialer(protector), mtu: uint32(cfg.MTU),
 	}
 	return result, nil
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	_ "net/http/pprof"
 	"os"
 
@@ -21,7 +22,23 @@ func main() {
 	)
 	if err := cmd.ExecuteContext(context.Background()); err != nil {
 		logrus.Error(err)
-		os.Exit(1) // non-zero exit feeds systemd Restart=on-failure
+		os.Exit(exitCode(err)) // non-zero exit feeds systemd Restart=on-failure
+	}
+}
+
+// exitCode maps `sship version --check` outcomes to 1 for a known
+// incompatibility and 2 for an unknown version or failed query. Every other
+// command failure exits 1.
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, cmds.ErrIncompatible):
+		return 1
+	case errors.Is(err, cmds.ErrUnknown):
+		return 2
+	default:
+		return 1
 	}
 }
 
