@@ -29,6 +29,11 @@ const maxArchiveBytes = 128 << 20
 // follow, matching the default client policy that doValidated replaces.
 const maxRedirects = 10
 
+// downloadTimeout bounds a whole archive download: long enough for a
+// multi-megabyte CLI or APK download on a slow link, finite so a stalled
+// transfer still ends.
+const downloadTimeout = 10 * time.Minute
+
 var tagPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // Metadata is the release-metadata.json published with each official release.
@@ -196,8 +201,17 @@ func doValidated(ctx context.Context, client *http.Client, rawURL string, valida
 // of the written file. The content is streamed to a temporary file next to
 // destination and renamed into place, so a failed download leaves an
 // existing destination untouched and removes the temporary file.
+// The download ignores client.Timeout, which is sized for metadata requests,
+// and runs under its own downloadTimeout deadline instead; an earlier caller
+// deadline or cancellation still applies and client is left unmodified.
 func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination string) (string, error) {
-	resp, err := doValidated(ctx, client, rawURL, validateDownloadURL)
+	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
+	defer cancel()
+	// The copy keeps the caller's transport and redirect policy but drops
+	// its overall timeout, which would cut off a large download.
+	sender := *client
+	sender.Timeout = 0
+	resp, err := doValidated(ctx, &sender, rawURL, validateDownloadURL)
 	if err != nil {
 		return "", err
 	}

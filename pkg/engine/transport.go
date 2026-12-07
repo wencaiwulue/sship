@@ -103,13 +103,21 @@ func prepareTransport(ctx context.Context, cfg Config, protector SocketProtector
 	}
 	// Informational only: an unknown or incompatible server version is logged
 	// and never blocks ordinary VPN. The probe is bounded and downloads nothing.
-	serverStatus, statusErr := serverVersionProbe(ctx, client, cfg.ClientVersion)
-	if statusErr != nil {
+	serverStatus := update.ServerStatus{ClientVersion: cfg.ClientVersion}
+	if _, err := update.ParseVersion(cfg.ClientVersion); err != nil {
+		// A build without a formal version cannot be compared with any
+		// server, so the server is not queried. That is expected for a
+		// development build, hence debug rather than a warning; the
+		// compatibility stays Unknown.
+		log.WithError(err).Debug("skipping the server version check for an informal client version")
+	} else if status, statusErr := serverVersionProbe(ctx, client, cfg.ClientVersion); statusErr != nil {
 		// A failed query is unknown whatever else the probe returned.
-		serverStatus = update.ServerStatus{ClientVersion: cfg.ClientVersion}
 		log.WithError(statusErr).Warn("could not determine server version")
-	} else if serverStatus.Compatibility == update.Incompatible {
-		log.Warnf("client/server versions are incompatible: client=%s server=%s", serverStatus.ClientVersion, serverStatus.ServerVersion)
+	} else {
+		serverStatus = status
+		if status.Compatibility == update.Incompatible {
+			log.Warnf("client/server versions are incompatible: client=%s server=%s", status.ClientVersion, status.ServerVersion)
+		}
 	}
 	stdout, errout, err := remoteRun(ctx, client, "cat /etc/resolv.conf", nil)
 	if err != nil {

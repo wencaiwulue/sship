@@ -34,7 +34,9 @@ type Config struct {
 	// ("latest" resolves to the newest tag). Only used with InstallServer.
 	Version string
 	// ClientVersion is the full client version (vX.Y.Z+YYYYMMDDhhmm) used only
-	// for compatibility reporting. It never selects a release to install.
+	// for compatibility reporting. It never selects a release to install. An
+	// empty or informal value ("latest", "dev") skips the server version
+	// check and leaves the compatibility unknown.
 	ClientVersion string
 }
 

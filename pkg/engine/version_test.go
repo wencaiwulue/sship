@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/yamux"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/wencaiwulue/sship/pkg/ssh"
@@ -109,5 +112,64 @@ func TestPrepareProbesWithClientVersionNotReleaseTag(t *testing.T) {
 	}
 	if info.ServerCompatibility != update.Compatible {
 		t.Fatalf("server compatibility=%v", info.ServerCompatibility)
+	}
+}
+
+// captureLogs routes the global logger into a hook for one test at debug
+// level, so a reason that is only logged at debug is still visible.
+func captureLogs(t *testing.T) *logtest.Hook {
+	t.Helper()
+	logger := log.StandardLogger()
+	originalLevel := logger.GetLevel()
+	originalHooks := make(log.LevelHooks, len(logger.Hooks))
+	for level, hooks := range logger.Hooks {
+		originalHooks[level] = append([]log.Hook(nil), hooks...)
+	}
+	logger.SetLevel(log.DebugLevel)
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() {
+		logger.ReplaceHooks(originalHooks)
+		logger.SetLevel(originalLevel)
+	})
+	return hook
+}
+
+// A build without a formal client version cannot be compared with any
+// server, so startup skips the server version query instead of warning.
+func TestPrepareSkipsVersionProbeForInformalClientVersion(t *testing.T) {
+	for _, clientVersion := range []string{"", "latest", "dev"} {
+		t.Run(clientVersion, func(t *testing.T) {
+			hook := captureLogs(t)
+			probed := false
+			stubVersionProbeRoute(t, func(context.Context, *gossh.Client, string) (update.ServerStatus, error) {
+				probed = true
+				return update.ServerStatus{}, errors.New("query failed")
+			})
+			engine := New()
+			defer engine.Close()
+			info, err := engine.Prepare(context.Background(), Config{ClientVersion: clientVersion}, nil)
+			if err != nil {
+				t.Fatalf("an informal client version must not fail Prepare: %v", err)
+			}
+			if probed {
+				t.Fatal("an informal client version must not query the server version")
+			}
+			if info.ServerCompatibility != update.Unknown || info.ServerVersion != "" {
+				t.Fatalf("server compatibility=%v version=%q, want unknown and empty", info.ServerCompatibility, info.ServerVersion)
+			}
+			var skipLogged bool
+			for _, entry := range hook.AllEntries() {
+				// logrus levels count down: a warning or worse is <= WarnLevel.
+				if entry.Level <= log.WarnLevel {
+					t.Errorf("unexpected %s log: %s", entry.Level, entry.Message)
+				}
+				if entry.Level == log.DebugLevel && strings.Contains(entry.Message, "skipping the server version check") {
+					skipLogged = true
+				}
+			}
+			if !skipLogged {
+				t.Error("the skipped server version check must be logged at debug level")
+			}
+		})
 	}
 }

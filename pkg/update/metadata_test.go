@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const assetHash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -472,6 +473,89 @@ func TestDownloadFileVerifiesAndCleansUp(t *testing.T) {
 		t.Fatal("cancelled download must fail")
 	}
 	if err := VerifySHA256(destination, digest); err != nil {
+		t.Fatal("cancelled download must keep the previous file")
+	}
+}
+
+// deadlineRecorder records the deadline of the request context a download is
+// actually issued with, which is what cancels a stalled transfer.
+type deadlineRecorder struct {
+	base        http.RoundTripper
+	deadline    time.Time
+	hasDeadline bool
+}
+
+func (d *deadlineRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	d.deadline, d.hasDeadline = req.Context().Deadline()
+	return d.base.RoundTrip(req)
+}
+
+// A multi-megabyte archive cannot complete within the 30s timeout sized for
+// metadata requests: the download must run under its own 10-minute deadline
+// and the caller's client timeout must neither apply to it nor be modified.
+func TestDownloadFileUsesTenMinuteDeadlineNotClientTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("sship archive"))
+	}))
+	defer server.Close()
+	allowFixtureURL(t, server.URL)
+	recorder := &deadlineRecorder{base: server.Client().Transport}
+	client := &http.Client{Transport: recorder, Timeout: 30 * time.Second}
+
+	started := time.Now()
+	if _, err := DownloadFile(context.Background(), client, server.URL+"/a.zip", filepath.Join(t.TempDir(), "a.zip")); err != nil {
+		t.Fatal(err)
+	}
+	if client.Timeout != 30*time.Second {
+		t.Fatalf("download changed the caller's client timeout to %s", client.Timeout)
+	}
+	if !recorder.hasDeadline {
+		t.Fatal("download request has no context deadline")
+	}
+	// The deadline is taken after the test clock, so allow a little slack.
+	remaining := recorder.deadline.Sub(started)
+	if remaining > downloadTimeout+time.Second || remaining < downloadTimeout-time.Minute {
+		t.Fatalf("download deadline is %s after the request, want about %s", remaining, downloadTimeout)
+	}
+}
+
+// Cancelling mid-transfer must still fail the download and remove the
+// partially written temporary file.
+func TestDownloadFileCancellationMidTransferRemovesPartFile(t *testing.T) {
+	firstChunk := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		close(firstChunk)
+		// Hold the response open until the cancelled client goes away.
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	allowFixtureURL(t, server.URL)
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "a.zip")
+	if err := os.WriteFile(destination, []byte("previous"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-firstChunk
+		cancel()
+	}()
+
+	if _, err := DownloadFile(ctx, server.Client(), server.URL+"/a.zip", destination); err == nil {
+		t.Fatal("cancelled download must fail")
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 || entries[0].Name() != "a.zip" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("cancelled download must remove its temporary file, got %v", names)
+	}
+	if previous, _ := os.ReadFile(destination); string(previous) != "previous" {
 		t.Fatal("cancelled download must keep the previous file")
 	}
 }

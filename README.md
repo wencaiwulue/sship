@@ -103,7 +103,9 @@ their major and minor versions match; the patch level and the build time may
 differ. `v1.3.0` and `v1.3.9` are compatible, `v1.3.0` and `v1.4.0` are not.
 Each connect compares the client with the server it reaches and logs a
 warning when they are incompatible. It never blocks the connection and never
-downloads or installs anything.
+downloads or installs anything. A build without a formal version (such as a
+development build) cannot be compared, so it skips the comparison and reports
+the server as unknown instead of logging a warning.
 
 To ask for the verdict explicitly, pass the same SSH flags as `sship client`:
 
