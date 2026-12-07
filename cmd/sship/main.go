@@ -19,6 +19,7 @@ func main() {
 		cmds.CmdServer(),
 		cmds.CmdClient(),
 		cmds.CmdVersion(),
+		cmds.CmdUpgrade(),
 	)
 	if err := cmd.ExecuteContext(context.Background()); err != nil {
 		logrus.Error(err)

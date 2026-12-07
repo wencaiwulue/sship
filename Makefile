@@ -15,8 +15,14 @@ OUTPUT_DIR := ./bin
 
 # Setup the -ldflags option for go build here, interpolate the variable values
 LD_VERSION = $(VERSION)
+# Full version (vX.Y.Z+YYYYMMDDhhmm, UTC) for compatibility checks and
+# `sship upgrade`. Empty without a release tag so the binary falls back to
+# Version; Version itself stays the release tag that --install-server uses.
+BUILD_TIMESTAMP := $(shell date -u +"%Y%m%d%H%M")
+FULL_VERSION = $(if $(strip $(LD_VERSION)),${LD_VERSION}+${BUILD_TIMESTAMP},)
 LDFLAGS=--ldflags "\
  -X ${FOLDER}/cmds.Version=${LD_VERSION} \
+ -X ${FOLDER}/cmds.FullVersion=${FULL_VERSION} \
  -X ${FOLDER}/cmds.GitCommit=${GIT_COMMIT} \
  -X ${FOLDER}/cmds.BuildTime=${BUILD_TIME} \
  -X ${FOLDER}/cmds.Branch=${BRANCH} \
