@@ -368,7 +368,7 @@ Expected: FAIL because the server probe is undefined.
 
 - [ ] **Step 3: Implement the bounded probe**
 
-```go
+```
 package update
 
 import (
@@ -425,7 +425,7 @@ func CheckServerVersion(ctx context.Context, client *gossh.Client, clientVersion
 
 - [ ] **Step 4: Write failing engine integration tests**
 
-```go
+```
 func TestPrepareReportsServerCompatibilityWithoutBlocking(t *testing.T) {
 	oldDial, oldRun, oldTunnel, oldProbe := dialSSHRemote, remoteRun, openTunnel, probeV6
 	oldVersionProbe := serverVersionProbe
@@ -469,13 +469,13 @@ Expected: FAIL because `Info.ServerCompatibility` does not exist.
 
 In `pkg/engine/engine.go`, add to `Config`:
 
-```go
+```
 ClientVersion string // full client version used only for compatibility reporting
 ```
 
 In `pkg/engine/runtime.go`, extend `Info`:
 
-```go
+```
 ServerVersion string
 ServerCompatibility update.Compatibility
 ```
@@ -484,13 +484,13 @@ Add the `pkg/update` import and initialize `ServerCompatibility: update.Unknown`
 
 In `prepareTransport`, after the optional `serverinstall.Ensure` call and before reading `/etc/resolv.conf`, add:
 
-```go
+```
 var serverVersionProbe = update.CheckServerVersion
 ```
 
 Then call:
 
-```go
+```
 serverStatus, statusErr := serverVersionProbe(ctx, client, cfg.ClientVersion)
 if statusErr != nil {
 	log.WithError(statusErr).Warn("could not determine server version")
@@ -505,7 +505,7 @@ Add the logrus import and include `ServerVersion: serverStatus.ServerVersion, Se
 
 Add `FullVersion string` to the linker variables in `cmd/sship/cmds/version.go` and make the local command print it. Add a `check` flag and use the existing SSH flags:
 
-```go
+```
 func CmdVersion() *cobra.Command {
 	var check bool
 	var sshConf ssh.SshConfig
@@ -544,25 +544,25 @@ func CmdVersion() *cobra.Command {
 
 Add `ClientVersion string `yaml:"-"`` to `config.ClientConfig`. In `CmdClient`, set both values:
 
-```go
+```
 cfg.Version = Version // release tag for auto-install
 cfg.ClientVersion = FullVersion // full version for compatibility
 ```
 
 In `connectSession`, copy it into the engine config:
 
-```go
+```
 ClientVersion: cfg.ClientVersion,
 ```
 
 Define exported sentinel errors and map them in `main.go`:
 
-```go
+```
 var ErrIncompatible = errors.New("client and server versions are incompatible")
 var ErrUnknown = errors.New("server version is unknown")
 ```
 
-```go
+```
 if errors.Is(err, cmds.ErrIncompatible) { os.Exit(1) }
 if errors.Is(err, cmds.ErrUnknown) { os.Exit(2) }
 ```
@@ -574,9 +574,11 @@ Use the same version probe in startup without changing the client's `Version` au
 Run: `go test ./pkg/update ./pkg/engine ./cmd/sship/cmds -count=1`
 Expected: PASS.
 
-```bash
+```
 git add pkg/update/server.go pkg/update/server_test.go pkg/engine cmd/sship/cmds/version.go cmd/sship/cmds/client.go pkg/config/client.go pkg/client/client.go cmd/sship/main.go
 git commit -m "feat: check client and server compatibility" -m "Co-Authored-By: Kimi <noreply@moonshot.cn>" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+```
+
 ```
 
 ---
@@ -596,7 +598,7 @@ git commit -m "feat: check client and server compatibility" -m "Co-Authored-By: 
 
 - [ ] **Step 1: Write failing installer tests**
 
-```go
+```
 func TestInstallerRejectsWrongBinaryVersion(t *testing.T) {
 	archive := testArchive(t)
 	installer := &Installer{Executable: t.TempDir()+"/sship", GOOS: "linux", GOARCH: "amd64", RunVersion: func(string)(string,error){ return "Version: v9.9.9\n", nil }}
@@ -631,7 +633,7 @@ func TestInstallerRestoresOldExecutable(t *testing.T) {
 
 Add this shared archive helper to `install_test.go`:
 
-```go
+```
 func testArchive(t *testing.T) string {
 	t.Helper()
 	var buffer bytes.Buffer
@@ -650,7 +652,7 @@ func testArchive(t *testing.T) string {
 
 Add table-driven negative tests using small zip-builder helpers:
 
-```go
+```
 func TestInstallerRejectsUnsafeArchive(t *testing.T) {
 	for _, name := range []string{"../escape", "unexpected.txt"} {
 		archive := archiveWithExtraEntry(t, name, []byte("x"), 0)
@@ -676,7 +678,7 @@ Expected: FAIL because `Installer` is undefined.
 
 - [ ] **Step 3: Implement safe archive installation**
 
-```go
+```
 package update
 
 import (
@@ -774,7 +776,7 @@ func readChecksum(path string) (string, error) {
 
 - [ ] **Step 4: Add the upgrade command**
 
-```go
+```
 package cmds
 
 import (
@@ -832,7 +834,7 @@ func CmdUpgrade() *cobra.Command {
 
 Register `cmds.CmdUpgrade()` in `main.go`. Add `FullVersion` to `Makefile` linker flags:
 
-```make
+```
 FULL_VERSION = ${VERSION}+${BUILD_TIME}
 LDFLAGS=--ldflags "\
  -X ${FOLDER}/cmds.Version=${VERSION} \
@@ -846,7 +848,7 @@ LDFLAGS=--ldflags "\
 Run: `go test ./pkg/update ./cmd/sship/cmds -count=1`
 Expected: PASS.
 
-```bash
+```
 git add pkg/update/install.go pkg/update/install_test.go cmd/sship/cmds/upgrade.go cmd/sship/main.go Makefile
 git commit -m "feat: add verified CLI self-update" -m "Co-Authored-By: Kimi <noreply@moonshot.cn>" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
 ```
@@ -868,7 +870,7 @@ git commit -m "feat: add verified CLI self-update" -m "Co-Authored-By: Kimi <nor
 
 - [ ] **Step 1: Write failing mobile tests**
 
-```go
+```
 func TestPrepareExposesServerCompatibility(t *testing.T) {
 	coreEngine := &fakeCoreEngine{info: &core.Info{
 		DNSServers: []string{"1.1.1.1"}, ServerVersion: "v1.2.3", ServerCompatibility: update.Incompatible,
@@ -895,13 +897,13 @@ Add an `info *core.Info` field to the test `fakeCoreEngine` in `mobile_test.go`.
 
 Add to `MobileConfig`:
 
-```go
+```
 AppVersion string // full versionName, including build timestamp
 ```
 
 Set `Version: cfg.Version` and `ClientVersion: cfg.AppVersion` in the engine config so auto-install keeps the release tag while compatibility uses the full version. In `mobileConfig`, set both values explicitly:
 
-```kotlin
+```
 setAppVersion(BuildConfig.VERSION_NAME)
 setVersion(BuildConfig.VERSION_NAME.substringBefore('+'))
 ```
@@ -910,7 +912,7 @@ Enable `buildFeatures { buildConfig = true }` in `android/app/build.gradle.kts` 
 
 Store `info.ServerVersion` and `info.ServerCompatibility` in the existing fingerprint mutex and add:
 
-```go
+```
 func (e *Engine) ServerVersion() string {
 	e.fingerprintMu.RLock()
 	defer e.fingerprintMu.RUnlock()
@@ -930,7 +932,7 @@ func (e *Engine) ServerCompatibility() string {
 
 - [ ] **Step 4: Write failing Kotlin tests**
 
-```kotlin
+```
 @Test fun `reset is offered only for allocation errors`() {
     assertFalse(resettablePeerError("registration_failed: EOF"))
     assertTrue(resettablePeerError("duplicate_client: already registered"))
@@ -953,7 +955,7 @@ Expected: FAIL because the new helpers and state fields do not exist.
 
 Add to `VpnState.Connected`:
 
-```kotlin
+```
 val compatibilityWarning: String? = null,
 val peerErrorResettable: Boolean = false,
 ```
@@ -962,7 +964,7 @@ In `connectOnce`, after `prepare`, read `eng.serverVersion()` and `eng.serverCom
 
 In `handlePeerUpdate`, set `peerErrorResettable = resettablePeerError(errorMessage)` and change EOF text to:
 
-```text
+```
 Peer registration failed: the server closed the control stream.
 Check client/server compatibility with `sship version --check`.
 An older server may not support peer sharing.
@@ -975,7 +977,7 @@ In `ConnectScreen`, always display `compatibilityWarning`, but display Reset onl
 Run: `go test ./pkg/mobile -count=1 && cd android && gradle testDebugUnitTest`
 Expected: PASS.
 
-```bash
+```
 git add pkg/mobile android/app/src/main/java/dev/sship/app/SshipVpnService.kt android/app/src/main/java/dev/sship/app/ui/ConnectScreen.kt android/app/build.gradle.kts android/app/src/test/java/dev/sship/app/SshipVpnServiceTest.kt
 git commit -m "feat(android): report server compatibility" -m "Co-Authored-By: Kimi <noreply@moonshot.cn>" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
 ```
@@ -999,7 +1001,7 @@ git commit -m "feat(android): report server compatibility" -m "Co-Authored-By: K
 
 - [ ] **Step 1: Write failing update tests**
 
-```kotlin
+```
 @Test fun `signature mismatch is rejected`() {
     val apk = File(context.cacheDir, "update.apk").apply { writeBytes("apk".toByteArray()) }
     val expectedHash = sha256(apk.readBytes())
@@ -1019,7 +1021,7 @@ Expected: FAIL because `ApkVerifier` does not exist.
 
 - [ ] **Step 3: Add mobile update wrappers**
 
-```go
+```
 type AppUpdate struct {
 	CurrentVersion, TargetVersion, APKURL, APKSHA256 string
 	UpdateAvailable bool
@@ -1062,7 +1064,7 @@ func DownloadAppUpdate(appUpdate *AppUpdate, cacheDir string) (string, error) {
 
 Add `REQUEST_INSTALL_PACKAGES`, an `androidx.core.content.FileProvider` declaration and a private-cache `update_paths.xml` containing only:
 
-```xml
+```
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="updates" path="updates/" />
 </paths>
@@ -1075,7 +1077,7 @@ Add a manual “Check for app updates” button. It calls `CheckAppUpdate(BuildC
 Run: `cd android && gradle testDebugUnitTest lintDebug assembleDebug`
 Expected: PASS.
 
-```bash
+```
 git add pkg/mobile/update.go android/app/src/main android/app/src/test/java/dev/sship/app/AppUpdaterTest.kt
 git commit -m "feat(android): add verified in-app updates" -m "Co-Authored-By: Kimi <noreply@moonshot.cn>" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
 ```
@@ -1106,20 +1108,20 @@ Expected: FAIL because the metadata generator does not exist.
 
 In `release.yml`, before Release Note:
 
-```yaml
+```
 - name: Set build timestamp
   run: echo "BUILD_TIMESTAMP=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_ENV"
 ```
 
 Add `buildTimestamp` to the repository-dispatch inputs. In `upload_release.yml`, pass it into each `make` invocation as `BUILD_TIME`. Change Android to:
 
-```bash
+```
 -PversionNameOverride="${{ github.event.inputs.tag }}+${{ github.event.inputs.buildTimestamp }}"
 ```
 
 Each asset job writes `<asset>.sha256` and uploads it as a workflow artifact. Add a `metadata` job with `needs: [build, android-apk]` that downloads all hash artifacts and creates `release-metadata.json`:
 
-```json
+```
 {
   "tag": "${{ github.event.inputs.tag }}",
   "version": "${{ github.event.inputs.tag }}+${{ github.event.inputs.buildTimestamp }}",
@@ -1138,7 +1140,7 @@ Document `sship version`, `sship version --check`, `sship upgrade`, `--dry-run`,
 
 - [ ] **Step 5: Run final gates**
 
-```bash
+```
 go test -race ./... -count=1
 go vet ./...
 make test-e2e
@@ -1153,7 +1155,11 @@ Expected: all executed commands PASS. Real-device installation remains separatel
 
 - [ ] **Step 6: Commit and finish**
 
-```bash
+```
 git add .github/workflows/release.yml .github/workflows/upload_release.yml scripts/release-metadata-test.sh README.md README_ZH.md
 git commit -m "feat: publish update metadata and document self-update" -m "Co-Authored-By: Kimi <noreply@moonshot.cn>" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+```
+
+```
+
 ```
