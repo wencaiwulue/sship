@@ -117,6 +117,15 @@ fun ConnectScreen() {
         connected?.let {
             val minutes = (now - it.since).coerceAtLeast(0) / 60_000
             Text("$minutes min", fontSize = 14.sp)
+            // Advisory: shown for the whole session, independent of peer state.
+            it.compatibilityWarning?.let { warning ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    warning,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
             it.peerAddress?.let { address ->
                 Spacer(Modifier.height(8.dp))
                 Text("Local peer address: $address", style = MaterialTheme.typography.bodyMedium)
@@ -129,7 +138,10 @@ fun ConnectScreen() {
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
-            if (it.peerAddress != null || it.peerError != null) {
+            // Reset is offered for a working lease (release/rotate the address)
+            // or an allocation error the server can resolve — not for an
+            // unexplained registration failure, which a reset would not fix.
+            if (it.peerAddress != null || it.peerErrorResettable) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     it.peerAddress?.let { address ->
                         TextButton(onClick = { clipboard.setText(AnnotatedString(address)) }) {

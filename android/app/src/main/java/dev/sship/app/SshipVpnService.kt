@@ -51,6 +51,7 @@ internal fun applyPeerStatus(
     callback: PeerCallbackIdentity,
     address: String,
     error: String,
+    resettable: Boolean = false,
 ): VpnState {
     if (!isCurrentPeerCallback(current, callback)) {
         return state
@@ -59,7 +60,42 @@ internal fun applyPeerStatus(
     return connected.copy(
         peerAddress = address.ifEmpty { null },
         peerError = error.ifEmpty { null },
+        peerErrorResettable = error.isNotEmpty() && resettable,
     )
+}
+
+/**
+ * Forgetting the local lease only helps when the server rejected the address
+ * allocation itself. A closed control stream or an unknown error would recur
+ * on the next registration, so Reset is not offered for them.
+ */
+internal fun resettablePeerError(errorMessage: String): Boolean =
+    errorMessage.contains("duplicate_client:", ignoreCase = true) ||
+        errorMessage.contains("address_conflict:", ignoreCase = true)
+
+/**
+ * Rewords the one peer error the raw message cannot explain: the server
+ * accepted the session but closed the registration stream, which is what an
+ * older server without peer sharing does. Every other reason is shown as is.
+ */
+internal fun peerErrorGuidance(errorMessage: String): String =
+    if (errorMessage.contains("EOF", ignoreCase = true)) {
+        "Peer registration failed: the server closed the control stream.\n" +
+            "Check client/server compatibility with `sship version --check`.\n" +
+            "An older server may not support peer sharing."
+    } else {
+        errorMessage
+    }
+
+/**
+ * Describes an incompatible server in user terms. Empty for a compatible or
+ * unknown server: the result is advisory and never blocks the connection.
+ */
+internal fun compatibilityWarning(serverVersion: String, compatibility: String): String {
+    if (compatibility != "incompatible") return ""
+    val version = serverVersion.ifEmpty { "unknown version" }
+    return "Server $version is not compatible with this app version. " +
+        "Upgrade the server (`sship upgrade` on the server host) or install a matching app release."
 }
 
 class SshipVpnService : VpnService() {
@@ -363,6 +399,10 @@ class SshipVpnService : VpnService() {
             if (engine !== eng || !isCurrentCycle(p, generation)) {
                 throw CancellationException("VPN connect cycle superseded")
             }
+            // Advisory only: an incompatible or unknown server version is
+            // reported on the Connected screen and never fails the tunnel.
+            val compatibility = compatibilityWarning(eng.serverVersion(), eng.serverCompatibility())
+                .ifEmpty { null }
             VpnController.update(VpnState.Connecting(activeProfile.displayName))
             // IP-version selection (per profile) + server capability fallback:
             // a server without IPv6 (common on IPv4-only VPSes) cannot reach
@@ -425,6 +465,7 @@ class SshipVpnService : VpnService() {
             VpnController.update(
                 VpnState.Connected(
                     activeProfile.displayName, System.currentTimeMillis(), peerAddress, peerError,
+                    compatibilityWarning = compatibility,
                 ),
             )
             Mobile.addLog("app: VPN connected")
@@ -472,11 +513,16 @@ class SshipVpnService : VpnService() {
         transitionMutex.withLock {
             if (!isCurrentPeerCallback(currentPeerIdentity(), callback)) return
             if (errorMessage.isNotEmpty() || address.isEmpty()) {
-                val reason = errorMessage.ifEmpty { "Peer registration returned no address" }
+                val reason = peerErrorGuidance(
+                    errorMessage.ifEmpty { "Peer registration returned no address" },
+                )
+                val resettable = resettablePeerError(errorMessage)
                 peerAddress = null
                 peerError = reason
                 VpnController.update(
-                    applyPeerStatus(VpnController.state.value, currentPeerIdentity(), callback, "", reason),
+                    applyPeerStatus(
+                        VpnController.state.value, currentPeerIdentity(), callback, "", reason, resettable,
+                    ),
                 )
                 Mobile.addLog("app: peer registration failed: $reason")
                 return
@@ -594,8 +640,10 @@ class SshipVpnService : VpnService() {
         setClientID(p.id)
         setDisplayName(p.displayName)
         setPreferredAddress(if (p.peerSharing) p.preferredPeerAddress else "")
-        // dev builds use "latest" → the newest release tag is resolved.
-        setVersion("latest")
+        // Compatibility reporting needs the full versionName (including any
+        // "+build" suffix); auto-install selects the release tag before it.
+        setAppVersion(BuildConfig.VERSION_NAME)
+        setVersion(BuildConfig.VERSION_NAME.substringBefore('+'))
         // Same value the Builder got: the gVisor link MTU must match the
         // system interface MTU.
         setMTU(MTU)

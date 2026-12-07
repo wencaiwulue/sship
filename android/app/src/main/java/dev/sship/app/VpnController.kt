@@ -17,6 +17,12 @@ sealed interface VpnState {
         val since: Long,
         val peerAddress: String? = null,
         val peerError: String? = null,
+        // Informational: the server release is incompatible with this app.
+        // The VPN stays connected; null when compatible or unknown.
+        val compatibilityWarning: String? = null,
+        // True only when forgetting the local peer lease can resolve peerError
+        // (the server rejected the allocation).
+        val peerErrorResettable: Boolean = false,
     ) : VpnState
     data class Reconnecting(val profileName: String, val attempt: Int) : VpnState
     data class Failed(val reason: String) : VpnState

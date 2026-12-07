@@ -88,6 +88,54 @@ class SshipVpnServiceTest {
         assertEquals(connected.since, peerState.since)
         assertEquals(null, peerState.peerAddress)
         assertEquals("duplicate_client: already active", peerState.peerError)
+        assertFalse(peerState.peerErrorResettable)
+    }
+
+    @Test
+    fun `reset is offered only for allocation errors`() {
+        assertFalse(resettablePeerError("registration_failed: EOF"))
+        assertTrue(resettablePeerError("duplicate_client: already registered"))
+        assertTrue(resettablePeerError("address_conflict: preferred address taken"))
+    }
+
+    @Test
+    fun `closed control stream explains compatibility instead of offering reset`() {
+        val reason = peerErrorGuidance("decode control message: EOF")
+
+        assertFalse(resettablePeerError(reason))
+        assertTrue(reason.contains("the server closed the control stream"))
+        assertTrue(reason.contains("sship version --check"))
+        assertTrue(reason.contains("older server may not support peer sharing"))
+        // Allocation rejections keep the server's reason; only EOF is reworded.
+        assertTrue(peerErrorGuidance("address_conflict: taken").startsWith("address_conflict: taken"))
+    }
+
+    @Test
+    fun `peer error carries resettable flag without replacing VPN lifecycle`() {
+        val owner = Any()
+        val identity = PeerCallbackIdentity(owner, "profile-id", generation = 1)
+        val connected = VpnState.Connected("Phone", since = 20, peerAddress = "198.18.0.20")
+
+        val updated = applyPeerStatus(
+            connected, identity, identity, address = "", error = "duplicate_client: already active",
+            resettable = true,
+        ) as VpnState.Connected
+
+        assertEquals(connected.since, updated.since)
+        assertTrue(updated.peerErrorResettable)
+    }
+
+    @Test
+    fun `compatibility warning is visible without blocking connection`() {
+        val warning = compatibilityWarning("v1.2.3", "incompatible")
+        assertTrue(warning.contains("1.2.3"))
+        assertTrue(warning.contains("Upgrade the server"))
+    }
+
+    @Test
+    fun `compatible or unknown server produces no warning`() {
+        assertEquals("", compatibilityWarning("v1.2.3", "compatible"))
+        assertEquals("", compatibilityWarning("", "unknown"))
     }
 
 }
