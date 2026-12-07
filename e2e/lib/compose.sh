@@ -68,7 +68,7 @@ compose_pull() {
 
 compose_up() {
     compose_pull || return $?
-    compose up -d --build
+    compose up -d --build "$@"
 }
 
 compose_teardown() {

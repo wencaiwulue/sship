@@ -131,7 +131,7 @@ for scenario in "${SCENARIOS[@]}"; do
         collect_failure_diagnostics
     fi
 
-    cleanup_name="cleanup_$group"
+    cleanup_name="cleanup_${group//-/_}"
     if declare -F "$cleanup_name" >/dev/null; then
         if "$cleanup_name" >>"$raw_dir/scenario.log" 2>&1; then
             :

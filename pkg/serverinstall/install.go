@@ -27,6 +27,9 @@ var (
 		return client.DialContext(ctx, "tcp", addr)
 	}
 	latestTag = fetchLatestTag
+	// releaseBaseURL is replaced only by e2e-tagged code to use a pinned,
+	// local release fixture. Ordinary builds always use the GitHub release.
+	releaseBaseURL = "https://github.com/" + releaseRepo + "/releases/download"
 )
 
 const (
@@ -70,7 +73,7 @@ func Ensure(ctx context.Context, client *gossh.Client, port int, version string)
 	}
 
 	asset := fmt.Sprintf("sship_%s_%s_%s.zip", tag, osName, arch)
-	url := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", releaseRepo, tag, asset)
+	url := fmt.Sprintf("%s/%s/%s", strings.TrimRight(releaseBaseURL, "/"), tag, asset)
 	stdout, stderr, err := remoteRun(client, fmt.Sprintf(startScript, url, port), nil)
 	if err != nil {
 		return fmt.Errorf("install server on remote: %w: %s%s", err, stdout, stderr)

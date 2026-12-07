@@ -118,7 +118,7 @@ build-e2e:
 		echo "error: docker daemon not reachable; needed for build-e2e" >&2; \
 		exit 1; \
 	fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(DOCKER_GOARCH) go build -tags=e2e -o $(OUTPUT_DIR)/sship-e2e ${FOLDER}
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(DOCKER_GOARCH) go build -tags=e2e ${LDFLAGS} -o $(OUTPUT_DIR)/sship-e2e ${FOLDER}
 
 .PHONY: test-e2e
 test-e2e:

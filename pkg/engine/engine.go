@@ -34,6 +34,11 @@ type Config struct {
 	Version string
 }
 
+// ErrTunnelClosed marks an established transport interruption. The CLI treats
+// it as transient and creates a fresh session; permanent startup errors do not
+// enter that reconnect path.
+var ErrTunnelClosed = errors.New("tunnel closed")
+
 // ErrAlreadyPrepared reports a rejected Prepare on an engine whose one
 // preparation attempt is still active or has succeeded.
 var ErrAlreadyPrepared = errors.New("engine already prepared")
@@ -343,7 +348,7 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 			// Ordinary registration rejection is a nonfatal, stable nil result.
 			// The nilled channel above prevents a closed Done from spinning.
 		case <-tunnelDead:
-			return state.shutdownChild(ctx, errors.New("tunnel closed"))
+			return state.shutdownChild(ctx, ErrTunnelClosed)
 		case <-linkDead:
 			return state.shutdownLink(ctx)
 		case <-flowsDone:

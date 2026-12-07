@@ -28,6 +28,10 @@ var ErrPeerSubscription = errors.New("peer snapshot subscription interrupted")
 // the linearization point between Open returning and its outcome publication.
 var openOutcomePublicationHook func()
 
+// controlStreamHook is nil in ordinary builds. The e2e-tagged implementation
+// registers the established control stream for a signal-triggered fault.
+var controlStreamHook func(net.Conn)
+
 // Options configures the peer snapshot subscription and optional localhost
 // reverse flows. A nonempty RouteDevice creates a Client-owned route manager.
 type Options struct {
@@ -276,6 +280,9 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 	}
 	keepControl = true
 	registered = true
+	if controlStreamHook != nil {
+		controlStreamHook(control)
+	}
 }
 
 func registrationStatusError(err error) error {

@@ -193,7 +193,15 @@ PY
 }
 
 start_client() {
-    local service=$1 stack=$2 output pid attempt rc require_address=1 argument
+    local service=$1 stack=$2 output pid attempt rc require_address=1 argument name
+    local hook_env=()
+    for name in SSHIP_E2E_CLOSE_CONTROL SSHIP_E2E_CLOSE_DATA SSHIP_E2E_RELEASE_BASE_URL; do
+        if [ -n "${!name:-}" ]; then
+            hook_env+=(-e "$name=${!name}")
+        fi
+    done
+    # Bash 3.2 treats an empty array expansion as unbound under `set -u`.
+    hook_env+=(-e SSHIP_E2E_RUNNER=1)
     shift 2
     for argument in "$@"; do
         if [ "$argument" = --peer-sharing=false ]; then
@@ -204,7 +212,7 @@ start_client() {
         umount /etc/resolv.conf 2>/dev/null || true
         printf "nameserver 127.0.0.11\n" > /etc/resolv.conf
         rm -f /tmp/sship.log /tmp/e2e-client.pid' || return $?
-    compose exec -T -d "$service" sh -c '
+    compose exec -T -d "${hook_env[@]}" "$service" sh -c '
         echo $$ > /tmp/e2e-client.pid
         stack=$1
         shift

@@ -85,6 +85,41 @@ func TestEnsureInstallsOnIPv4LinuxAmd64(t *testing.T) {
 	}
 }
 
+func TestEnsureUsesE2EReleaseBaseURL(t *testing.T) {
+	origProbe, origRun, origBase := probeDial, remoteRun, releaseBaseURL
+	t.Cleanup(func() { probeDial, remoteRun, releaseBaseURL = origProbe, origRun, origBase })
+	releaseBaseURL = "http://client:18090"
+
+	probes := 0
+	probeDial = func(context.Context, *gossh.Client, string) (net.Conn, error) {
+		probes++
+		if probes == 1 {
+			return nil, errors.New("refused")
+		}
+		left, right := net.Pipe()
+		t.Cleanup(func() { _ = right.Close() })
+		return left, nil
+	}
+	var installScript string
+	remoteRun = func(_ *gossh.Client, command string, _ map[string]string) ([]byte, []byte, error) {
+		if strings.Contains(command, "uname") {
+			return []byte("Linux\naarch64\n"), nil, nil
+		}
+		installScript = command
+		return nil, nil, nil
+	}
+	if err := Ensure(context.Background(), &gossh.Client{}, 56788, "v1.2.3"); err != nil {
+		t.Fatal(err)
+	}
+	want := "http://client:18090/v1.2.3/sship_v1.2.3_linux_arm64.zip"
+	if !strings.Contains(installScript, want) {
+		t.Fatalf("install script does not contain local release URL %q: %s", want, installScript)
+	}
+	if strings.Contains(installScript, "github.com") {
+		t.Fatalf("local install still references GitHub: %s", installScript)
+	}
+}
+
 func TestEnsureResolvesLatestTag(t *testing.T) {
 	origProbe, origRun, origTag := probeDial, remoteRun, latestTag
 	t.Cleanup(func() { probeDial, remoteRun, latestTag = origProbe, origRun, origTag })

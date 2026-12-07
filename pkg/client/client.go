@@ -23,16 +23,22 @@ var (
 	peerSubscriptionReconnectDelay = time.Second
 )
 
-// Connect runs CLI sessions until ordinary success/failure or cancellation. A
-// post-registration subscription failure gets a fresh Engine, registration and
-// full snapshot; all other failures retain the existing terminal behavior.
+// Connect runs CLI sessions until ordinary success/failure or cancellation.
+// Peer-subscription and established-transport interruptions get a fresh Engine,
+// registration and full snapshot. Permanent configuration and authentication
+// errors retain the existing terminal behavior.
 func Connect(ctx context.Context, cfg *config.ClientConfig) error {
 	for {
 		err := runClientSession(ctx, cfg)
-		if !errors.Is(err, peer.ErrPeerSubscription) {
+		peerInterrupted := errors.Is(err, peer.ErrPeerSubscription)
+		if !peerInterrupted && !errors.Is(err, engine.ErrTunnelClosed) {
 			return err
 		}
-		log.Warnf("peer subscription interrupted; reconnecting: %v", err)
+		if peerInterrupted {
+			log.Warnf("peer subscription interrupted; reconnecting: %v", err)
+		} else {
+			log.Warnf("session interrupted; reconnecting: %v", err)
+		}
 		timer := time.NewTimer(peerSubscriptionReconnectDelay)
 		select {
 		case <-ctx.Done():
