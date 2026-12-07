@@ -512,7 +512,9 @@ For CI signing, configure these four repository secrets: `ANDROID_KEYSTORE`
 and `ANDROID_KEY_PASSWORD`. The Android workflow signs when the keystore secret
 is present. The release-upload workflow names a signed APK
 `sship-app_<tag>.apk`; if signing secrets are absent, it logs a notice and skips
-the upload rather than shipping an unsigned, non-installable artifact.
+the upload rather than shipping an unsigned, non-installable artifact. Because
+`release-metadata.json` must list the APK and every CLI archive, that release
+then gets no `release-metadata.json` and the updaters report it as unavailable.
 
 ## Security
 

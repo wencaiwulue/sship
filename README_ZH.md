@@ -451,7 +451,9 @@ CI 签名需要配置以下四个仓库 secrets：`ANDROID_KEYSTORE`（base64 �
 密钥库）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和
 `ANDROID_KEY_PASSWORD`。存在密钥库 secret 时，Android workflow 会签名。
 发布上传 workflow 将已签名的 APK 命名为 `sship-app_<tag>.apk`；未配置签名
-secrets 时，它会记录提示并跳过上传，不会发布无法安装的未签名产物。
+secrets 时，它会记录提示并跳过上传，不会发布无法安装的未签名产物。由于
+`release-metadata.json` 必须包含该 APK 和全部 CLI 压缩包，这样的 release 不会
+有 `release-metadata.json`，更新端会将其报告为不可用。
 
 ## 安全性
 

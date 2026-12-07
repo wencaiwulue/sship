@@ -4,8 +4,9 @@
 The file is generated from the `<asset>.sha256` files the asset jobs of
 upload_release.yml produced, so every digest is the hash of an uploaded
 asset. Input that would yield metadata the updaters cannot trust (a
-non-release tag, a malformed build timestamp, no or malformed hashes) is
-rejected and nothing is written: updaters must never see partial metadata.
+non-release tag, a malformed build timestamp, no or malformed hashes, or a
+missing `--require`d asset) is rejected and nothing is written: updaters
+must never see partial metadata.
 """
 import argparse
 import json
@@ -19,7 +20,7 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 SUFFIX = ".sha256"
 
 
-def build_metadata(tag, build_timestamp, hashes_dir):
+def build_metadata(tag, build_timestamp, hashes_dir, required=()):
     if not TAG.match(tag):
         raise ValueError(f"not an official release tag: {tag!r}")
     if not BUILD_TIMESTAMP.match(build_timestamp):
@@ -32,6 +33,9 @@ def build_metadata(tag, build_timestamp, hashes_dir):
         assets[path.name[: -len(SUFFIX)]] = "sha256:" + digest
     if not assets:
         raise ValueError(f"no <asset>.sha256 files in {hashes_dir}")
+    missing = [name for name in required if name not in assets]
+    if missing:
+        raise ValueError("missing required assets: " + ", ".join(missing))
     return {
         "tag": tag,
         "version": f"{tag}+{build_timestamp}",
@@ -45,9 +49,11 @@ def main(argv):
     parser.add_argument("--build-timestamp", required=True, help="UTC build timestamp, YYYYMMDDhhmm")
     parser.add_argument("--hashes-dir", required=True, type=pathlib.Path, help="directory of <asset>.sha256 files")
     parser.add_argument("--output", required=True, type=pathlib.Path, help="release-metadata.json to write")
+    parser.add_argument("--require", action="append", default=[], metavar="ASSET",
+                        help="asset name that must have a .sha256 file; repeatable, any gap rejects the metadata")
     args = parser.parse_args(argv)
     try:
-        metadata = build_metadata(args.tag, args.build_timestamp, args.hashes_dir)
+        metadata = build_metadata(args.tag, args.build_timestamp, args.hashes_dir, args.require)
     except (OSError, ValueError) as err:
         print(f"release metadata: {err}", file=sys.stderr)
         return 1
