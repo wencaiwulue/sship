@@ -212,7 +212,7 @@ jobs:
             --clobber
 
   # Runs only after every asset job succeeded, and only when the signed APK
-  # and all eight CLI archives have a hash, so release-metadata.json is never
+  # and all nine CLI archives have a hash, so release-metadata.json is never
   # published from partial state.
   metadata:
     name: Publish release metadata
@@ -250,6 +250,7 @@ jobs:
             --require "sship_${{ github.event.inputs.tag }}_linux_amd64.zip" \
             --require "sship_${{ github.event.inputs.tag }}_linux_386.zip" \
             --require "sship_${{ github.event.inputs.tag }}_linux_arm64.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_android_arm64.zip" \
             --output release-metadata.json
           cat release-metadata.json
 

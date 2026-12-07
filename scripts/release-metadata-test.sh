@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verifies release-metadata.json generation: the signed APK and the eight CLI
+# Verifies release-metadata.json generation: the signed APK and the nine CLI
 # matrix assets must produce the tag, full version and asset digests the
 # updaters expect, and incomplete input must fail without writing anything.
 # Also checks the release workflows are wired to the generator and the shared
@@ -16,7 +16,7 @@ fail() {
   exit 1
 }
 
-# Every asset upload_release.yml publishes: the eight CLI matrix legs and the
+# Every asset upload_release.yml publishes: the nine CLI matrix legs and the
 # signed APK. The metadata job requires all of them.
 CLI_ASSETS=(
   sship_v1.3.0_darwin_amd64.zip
@@ -27,6 +27,7 @@ CLI_ASSETS=(
   sship_v1.3.0_linux_amd64.zip
   sship_v1.3.0_linux_386.zip
   sship_v1.3.0_linux_arm64.zip
+  sship_v1.3.0_android_arm64.zip
 )
 APK_ASSET=sship-app_v1.3.0.apk
 REQUIRE=()
@@ -74,7 +75,7 @@ assert eval(sys.argv[2]), m
 PY
 }
 
-echo "# complete metadata from the APK and all eight CLI assets"
+echo "# complete metadata from the APK and all nine CLI assets"
 make_hashes
 python3 "$GENERATOR" --tag v1.3.0 --build-timestamp 202612071530 \
   --hashes-dir "$WORK/hashes" --output "$WORK/release-metadata.json" "${REQUIRE[@]}"
@@ -129,7 +130,7 @@ grep -q -- '--clobber' "$UPLOAD" || fail "upload_release.yml lost --clobber"
 # it writes anything.
 grep -q -- '--require "sship-app_${{ github.event.inputs.tag }}.apk"' "$UPLOAD" \
   || fail "upload_release.yml metadata job does not require the signed APK"
-for pair in darwin_amd64 darwin_arm64 windows_amd64 windows_arm64 windows_386 linux_amd64 linux_386 linux_arm64; do
+for pair in darwin_amd64 darwin_arm64 windows_amd64 windows_arm64 windows_386 linux_amd64 linux_386 linux_arm64 android_arm64; do
   grep -q -- "--require \"sship_\${{ github.event.inputs.tag }}_${pair}.zip\"" "$UPLOAD" \
     || fail "upload_release.yml metadata job does not require sship_<tag>_${pair}.zip"
 done
