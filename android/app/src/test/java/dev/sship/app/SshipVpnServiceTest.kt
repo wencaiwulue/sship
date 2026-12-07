@@ -150,4 +150,10 @@ class SshipVpnServiceTest {
         assertEquals("latest", autoInstallReleaseTag(""))
     }
 
+    @Test
+    fun `pre-release tags fall back to latest for auto-install`() {
+        assertEquals("latest", autoInstallReleaseTag("v1.3.0-rc1"))
+        assertEquals("latest", autoInstallReleaseTag("v1.3.0-rc1+202612071530"))
+    }
+
 }

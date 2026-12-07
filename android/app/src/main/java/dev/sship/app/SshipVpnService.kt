@@ -105,10 +105,12 @@ private val releaseTagPattern = Regex("^v[0-9]+\\.[0-9]+\\.[0-9]+")
  * tag; any other versionName (debug and CI builds use "0.0.0-dev") is not a
  * tag the release assets are published under, so auto-install resolves the
  * newest release instead, as it did before the tag came from the version.
+ * Only an exact vX.Y.Z tag counts: pre-release tags such as v1.3.0-rc1 fall
+ * back to "latest", matching the stable-only release policy of auto-install.
  */
 internal fun autoInstallReleaseTag(appVersion: String): String {
     val tag = appVersion.substringBefore('+')
-    return if (releaseTagPattern.containsMatchIn(tag)) tag else "latest"
+    return if (releaseTagPattern.matches(tag)) tag else "latest"
 }
 
 class SshipVpnService : VpnService() {
