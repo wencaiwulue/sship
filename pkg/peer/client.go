@@ -32,6 +32,10 @@ var openOutcomePublicationHook func()
 // registers the established control stream for a signal-triggered fault.
 var controlStreamHook func(net.Conn)
 
+// registerRequestHook is nil in production. The e2e build uses it to force
+// deterministic client identity and preferred-address registration attempts.
+var registerRequestHook func(*RegisterRequest)
+
 // Options configures the peer snapshot subscription and optional localhost
 // reverse flows. A nonempty RouteDevice creates a Client-owned route manager.
 type Options struct {
@@ -162,6 +166,9 @@ func (c *Client) register(ctx context.Context, actor *lifecycle.Actor) {
 		Version: ControlProtocolVersion, ClientID: c.options.ClientID,
 		DisplayName: c.options.DisplayName, PreferredAddress: c.options.PreferredAddress,
 		Share: c.options.Enabled,
+	}
+	if registerRequestHook != nil {
+		registerRequestHook(&request)
 	}
 	if err := request.Validate(); err != nil {
 		status.Err = err

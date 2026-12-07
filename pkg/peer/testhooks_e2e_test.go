@@ -11,6 +11,22 @@ import (
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
+func TestE2ERegistrationOverridesForcedIdentityAndAddress(t *testing.T) {
+	oldHook := registerRequestHook
+	t.Cleanup(func() { registerRequestHook = oldHook })
+	t.Setenv("SSHIP_E2E_CLIENT_ID", "forced-client")
+	t.Setenv("SSHIP_E2E_PREFERRED_ADDRESS", "198.18.0.77")
+	installE2ERegistrationOverrides()
+	if registerRequestHook == nil {
+		t.Fatal("registration override was not installed")
+	}
+	request := RegisterRequest{ClientID: "stored-client", PreferredAddress: "198.18.0.2", Share: true}
+	registerRequestHook(&request)
+	if request.ClientID != "forced-client" || request.PreferredAddress != "198.18.0.77" {
+		t.Fatalf("overridden request = %+v", request)
+	}
+}
+
 func TestE2EReconcileTraceReportsDesiredSetAndCompletion(t *testing.T) {
 	oldHook := peerRouteReconcileHook
 	t.Cleanup(func() { peerRouteReconcileHook = oldHook })
