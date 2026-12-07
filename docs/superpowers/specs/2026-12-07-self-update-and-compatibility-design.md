@@ -66,7 +66,7 @@ The check is informational:
 
 - A mismatch produces a prominent warning but does not block ordinary VPN.
 - A timeout, missing command or invalid output produces “server version unknown” and does not block connection.
-- No GitHub request or download occurs during startup.
+- The compatibility probe makes no GitHub request and downloads no update. Existing `--install-server` behavior remains independent and unchanged.
 - Credentials are never logged.
 - No peer-sharing setting is changed automatically.
 
