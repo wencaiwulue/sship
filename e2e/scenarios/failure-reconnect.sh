@@ -225,9 +225,12 @@ make_release_fixture() {
         printf 'could not query e2e binary version (exit %d): %s\n' "$rc" "$output" >&2
         return 1
     fi
+    # Auto-install downloads by release tag, which `sship version` reports on
+    # the Release line. The Version line carries the full build version
+    # (tag + build timestamp), which is not a release name.
     version=''
     while IFS= read -r line; do
-        if [[ "$line" =~ Version:[[:space:]]*(v[^[:space:]]+) ]]; then version=${BASH_REMATCH[1]}; fi
+        if [[ "$line" =~ Release:[[:space:]]*(v[^[:space:]]+) ]]; then version=${BASH_REMATCH[1]}; fi
     done <<<"$output"
     [ -n "$version" ] || { printf 'e2e binary has no released version: %s\n' "$output" >&2; return 1; }
     SSHIP_E2E_RELEASE_TAG=$version

@@ -6,11 +6,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -21,6 +23,19 @@ import java.io.File
 @Config(sdk = [35])
 class AppUpdaterTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
+
+    @Before
+    fun resetFileProviderCache() {
+        // FileProvider keeps the path strategy per authority in a static cache,
+        // while Robolectric gives every test method its own cache directory. A
+        // strategy built by an earlier test points at that test's directory, so
+        // the provider would reject this test's APK as outside its roots.
+        val cache = FileProvider::class.java.getDeclaredField("sCache")
+        cache.isAccessible = true
+        val strategies = cache.get(null)
+        assertTrue("FileProvider cache layout changed: ${strategies?.javaClass?.name}", strategies is MutableMap<*, *>)
+        (strategies as MutableMap<*, *>).clear()
+    }
 
     @After
     fun tearDown() {
