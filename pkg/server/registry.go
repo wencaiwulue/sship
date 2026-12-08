@@ -377,6 +377,10 @@ func (r *PeerRegistry) serve() (err error) {
 		case command := <-r.commands:
 			switch command.kind {
 			case registryRegister:
+				if r.beginProbe(state, command) {
+					// The reply is sent by resolveProbe.
+					continue
+				}
 				response, registerErr := r.register(state, command.registration, watcherFatal)
 				command.reply <- registryReply{response: response, err: registerErr}
 				if state.fatalErr != nil {
@@ -460,21 +464,8 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 		}
 	}()
 
-	request := peer.RegisterRequest{
-		Version:          registration.version,
-		ClientID:         registration.clientID,
-		DisplayName:      registration.displayName,
-		PreferredAddress: registration.preferredAddress,
-		Share:            registration.share,
-	}
-	if validateErr := request.Validate(); validateErr != nil {
-		return RegisterResponse{}, fmt.Errorf("invalid_request: %w", validateErr)
-	}
-	if registration.sessionID == "" {
-		return RegisterResponse{}, errors.New("invalid_request: session_id must not be empty")
-	}
-	if registration.control == nil {
-		return RegisterResponse{}, errors.New("invalid_request: registration control stream is nil")
+	if err := validateRegistrationRequest(registration); err != nil {
+		return RegisterResponse{}, err
 	}
 	if _, exists := state.byClient[registration.clientID]; exists {
 		return RegisterResponse{}, fmt.Errorf("%w: client_id %q is already registered", errDuplicateClient, registration.clientID)
@@ -531,6 +522,29 @@ func (r *PeerRegistry) register(state *registryState, registration peerRegistrat
 	broadcastRegistrySnapshot(state, snapshot, entry)
 	registrationDone = true
 	return response, nil
+}
+
+// validateRegistrationRequest checks a registration before any state is
+// touched. The event loop uses it to decide whether a duplicate needs a
+// probe; register reports the same error for an invalid request.
+func validateRegistrationRequest(registration peerRegistration) error {
+	request := peer.RegisterRequest{
+		Version:          registration.version,
+		ClientID:         registration.clientID,
+		DisplayName:      registration.displayName,
+		PreferredAddress: registration.preferredAddress,
+		Share:            registration.share,
+	}
+	if validateErr := request.Validate(); validateErr != nil {
+		return fmt.Errorf("invalid_request: %w", validateErr)
+	}
+	if registration.sessionID == "" {
+		return errors.New("invalid_request: session_id must not be empty")
+	}
+	if registration.control == nil {
+		return errors.New("invalid_request: registration control stream is nil")
+	}
+	return nil
 }
 
 func (r *PeerRegistry) subscribe(state *registryState, registration peerRegistration, watcherFatal chan<- error) (err error) {
@@ -794,8 +808,64 @@ func (r *PeerRegistry) armExpiry(state *registryState) {
 	state.expiryTimer = time.NewTimer(leaseExpiryDelay(*next))
 }
 
-// resolveProbe is a temporary stub; Task 4 replaces it with the probe reply.
-func (r *PeerRegistry) resolveProbe(state *registryState, alive bool) {}
+// beginProbe starts a liveness probe when a registration's client ID already
+// has a lease-capable record. It reports whether the registration is now
+// waiting; resolveProbe sends its reply. The event loop keeps serving other
+// commands meanwhile.
+func (r *PeerRegistry) beginProbe(state *registryState, command registryCommand) bool {
+	entry := state.byClient[command.registration.clientID]
+	if entry == nil || !entry.lease.supported || state.pendingProbe != nil {
+		return false
+	}
+	if err := validateRegistrationRequest(command.registration); err != nil {
+		return false
+	}
+	state.nextProbeID++
+	state.pendingProbe = &pendingProbe{command: command, entry: entry, probeID: state.nextProbeID}
+	if state.probeTimer != nil {
+		state.probeTimer.Stop()
+	}
+	state.probeTimer = time.NewTimer(probeTimeout)
+	// Through the entry's writer, so the probe is serialized with its
+	// snapshots. A failed write ends that writer, which unregisters the
+	// entry and resolves the probe.
+	entry.writer.OfferMessage(peer.LeaseMessage{Type: peer.LeaseProbe, ProbeID: state.nextProbeID})
+	return true
+}
+
+// resolveProbe finishes a registration that waited for a liveness probe.
+// An answered probe keeps the existing registration and rejects the new one.
+func (r *PeerRegistry) resolveProbe(state *registryState, alive bool) {
+	pending := state.pendingProbe
+	if pending == nil {
+		return
+	}
+	state.pendingProbe = nil
+	if state.probeTimer != nil {
+		state.probeTimer.Stop()
+		state.probeTimer = nil
+	}
+	registration := pending.command.registration
+	if r.ctx.Err() != nil {
+		pending.command.reply <- registryReply{err: net.ErrClosed}
+		return
+	}
+	if alive && state.byClient[registration.clientID] == pending.entry {
+		pending.command.reply <- registryReply{
+			err: errors.Join(
+				fmt.Errorf("%w: client_id %q is already registered", errDuplicateClient, registration.clientID),
+				closeRegistryControl(registration.control),
+			),
+		}
+		return
+	}
+	// The probe was not answered, or the old record disappeared meanwhile.
+	if state.bySession[pending.entry.record.sessionID] == pending.entry {
+		state.backgroundErr = errors.Join(state.backgroundErr, r.unregister(state, pending.entry))
+	}
+	response, registerErr := r.register(state, registration, state.watcherFatal)
+	pending.command.reply <- registryReply{response: response, err: registerErr}
+}
 
 // unregister removes only the exact published entry, so a late watcher event
 // cannot revoke a replacement that reused the same session or client ID.
@@ -820,6 +890,10 @@ func (r *PeerRegistry) unregister(state *registryState, entry *registryEntry) er
 		r.pool.Release(entry.record.address)
 	}
 	r.queueRevocation(entry.record.sessionID)
+	if state.pendingProbe != nil && state.pendingProbe.entry == entry {
+		r.resolveProbe(state, false)
+	}
+	r.armExpiry(state)
 	return closeErr
 }
 

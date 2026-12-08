@@ -31,11 +31,13 @@ type snapshotWriter struct {
 	actor   *lifecycle.Actor
 	mu      sync.Mutex
 	pending *PeerSnapshot
-	// pendingMessage is one queued lease message, written before the pending snapshot.
-	pendingMessage *peer.LeaseMessage
-	closed         bool
-	wake           chan struct{}
-	control        net.Conn
+	// pendingMessages queues lease messages, written before the pending
+	// snapshot. A queue, not one slot: a probe offered behind a renew_ack
+	// must not be dropped, or the server would take over a live client.
+	pendingMessages []peer.LeaseMessage
+	closed          bool
+	wake            chan struct{}
+	control         net.Conn
 
 	closeOnce sync.Once
 	closeErr  error
@@ -73,17 +75,16 @@ func (w *snapshotWriter) Offer(snapshot PeerSnapshot) bool {
 	return true
 }
 
-// OfferMessage queues one lease message, to be written before the next
-// snapshot. Lease messages and snapshots share the writer so that frames on
-// the control stream never interleave.
+// OfferMessage appends one lease message to the queue, to be written in offer
+// order before the next snapshot. Lease messages and snapshots share the
+// writer so that frames on the control stream never interleave.
 func (w *snapshotWriter) OfferMessage(message peer.LeaseMessage) bool {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
 		return false
 	}
-	stored := message
-	w.pendingMessage = &stored
+	w.pendingMessages = append(w.pendingMessages, message)
 	w.mu.Unlock()
 	w.wakeWriter()
 	return true
@@ -96,15 +97,18 @@ func (w *snapshotWriter) wakeWriter() {
 	}
 }
 
+// takeMessage removes and returns the oldest queued lease message, or nil when
+// none is queued.
 func (w *snapshotWriter) takeMessage() *peer.LeaseMessage {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed {
+	if w.closed || len(w.pendingMessages) == 0 {
 		return nil
 	}
-	current := w.pendingMessage
-	w.pendingMessage = nil
-	return current
+	current := w.pendingMessages[0]
+	w.pendingMessages[0] = peer.LeaseMessage{}
+	w.pendingMessages = w.pendingMessages[1:]
+	return &current
 }
 
 func (w *snapshotWriter) run(ctx context.Context, _ *lifecycle.Actor) error {
@@ -167,6 +171,7 @@ func (w *snapshotWriter) Close() error {
 		w.mu.Lock()
 		w.closed = true
 		w.pending = nil
+		w.pendingMessages = nil
 		w.mu.Unlock()
 		w.actor.Cancel()
 
