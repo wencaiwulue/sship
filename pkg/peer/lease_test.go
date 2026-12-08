@@ -26,6 +26,11 @@ type leaseServerFixture struct {
 
 func newLeaseClientFixture(t *testing.T) *leaseServerFixture {
 	t.Helper()
+	return newLeaseClientFixtureWithDevice(t, "")
+}
+
+func newLeaseClientFixtureWithDevice(t *testing.T, device string) *leaseServerFixture {
+	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	newSession := func(conn net.Conn, server bool) *yamux.Session {
 		cfg := yamux.DefaultConfig()
@@ -54,7 +59,7 @@ func newLeaseClientFixture(t *testing.T) *leaseServerFixture {
 		serverDone:    make(chan struct{}),
 	}
 	fixture.client = newClient(context.Background(), fixture.clientSession, Options{
-		Enabled: true, ClientID: "client-1",
+		Enabled: true, ClientID: "client-1", RouteDevice: device,
 		OnUpdate: func(status Status) { fixture.statuses <- status },
 	})
 	go func() {
@@ -244,6 +249,39 @@ func TestPeerClientReportsExpiredLeaseWithoutEndingSession(t *testing.T) {
 	}
 }
 
+func TestPeerClientKeepsPeerRoutesRevokedAfterLeaseExpiry(t *testing.T) {
+	shortenClientLeaseTimings(t)
+	const device = "tun-lease-expiry"
+	recorder := installPeerClientRouteRecorder(t, device)
+	fixture := newLeaseClientFixtureWithDevice(t, device)
+	if status := waitLeaseStatus(t, fixture); status.Err != nil {
+		t.Fatalf("registration status = %+v; want success", status)
+	}
+	if hello := waitLeaseMessage(t, fixture); hello.Type != LeaseHello {
+		t.Fatalf("first lease message = %#v, want lease_hello", hello)
+	}
+	writeLease(t, fixture.stream, LeaseMessage{Type: LeaseAck, LeaseTTLSeconds: 60})
+	// The server confirms the lease and then never answers a renewal.
+	if status := waitLeaseStatus(t, fixture); status.Err == nil {
+		t.Fatalf("status after unanswered renewals = %+v; want lease_expired", status)
+	}
+
+	// A snapshot that arrives after the expiry must not bring peer routes back.
+	// The probe answer is written by the snapshot reader after that snapshot,
+	// so it proves the reader has processed the snapshot.
+	snapshot := PeerSnapshot{
+		Version: ControlProtocolVersion, Revision: 1, Addresses: []string{"198.19.0.2"}, Complete: true,
+	}
+	if err := WriteControlMessage(fixture.stream, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	waitProbeAck(t, fixture)
+	added, deleted, _ := recorder.snapshot()
+	if len(added) != len(deleted) {
+		t.Fatalf("peer routes after the lease expired: added %v, deleted %v", added, deleted)
+	}
+}
+
 func TestPeerClientCloseDuringUnansweredRenewalReportsNoExpiredLease(t *testing.T) {
 	shortenClientLeaseTimings(t)
 	// A reply wait that outlasts the lease leaves the client waiting for the
@@ -301,5 +339,30 @@ func TestPeerClientStaysQuietWithServerWithoutLeaseSupport(t *testing.T) {
 	case err := <-fixture.serverErrors:
 		t.Fatalf("fake lease server: %v", err)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// waitProbeAck sends a probe and waits for its answer. Renewal messages that
+// the lease worker wrote earlier may still be in flight and are skipped.
+func waitProbeAck(t *testing.T, fixture *leaseServerFixture) {
+	t.Helper()
+	writeLease(t, fixture.stream, LeaseMessage{Type: LeaseProbe, ProbeID: 7})
+	deadline := time.After(peerClientTestTimeout)
+	for {
+		var message LeaseMessage
+		select {
+		case message = <-fixture.messages:
+		case err := <-fixture.serverErrors:
+			t.Fatalf("fake lease server: %v", err)
+		case <-deadline:
+			t.Fatal("timed out waiting for probe_ack")
+		}
+		if message.Type == LeaseRenew {
+			continue
+		}
+		if message.Type != LeaseProbeAck || message.ProbeID != 7 {
+			t.Fatalf("probe reply = %#v, want probe_ack 7", message)
+		}
+		return
 	}
 }

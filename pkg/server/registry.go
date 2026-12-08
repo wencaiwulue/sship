@@ -361,6 +361,12 @@ func (r *PeerRegistry) serve() (err error) {
 		if r.ctx.Err() != nil {
 			return nil
 		}
+		// A probe resolved by the probe timer or by an unregister path registers
+		// its client outside the command cases below; a panic captured there is
+		// the terminal cause, not the next command's result.
+		if state.fatalErr != nil {
+			return state.fatalErr
+		}
 		select {
 		case <-r.ctx.Done():
 			return nil
@@ -822,9 +828,6 @@ func (r *PeerRegistry) beginProbe(state *registryState, command registryCommand)
 	}
 	state.nextProbeID++
 	state.pendingProbe = &pendingProbe{command: command, entry: entry, probeID: state.nextProbeID}
-	if state.probeTimer != nil {
-		state.probeTimer.Stop()
-	}
 	state.probeTimer = time.NewTimer(probeTimeout)
 	// Through the entry's writer, so the probe is serialized with its
 	// snapshots. A failed write ends that writer, which unregisters the

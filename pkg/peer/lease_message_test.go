@@ -42,6 +42,23 @@ func TestReadLeaseOrSnapshotRejectsUnknownFields(t *testing.T) {
 	}
 }
 
+func TestReadLeaseOrSnapshotRejectsSnapshotWithUnknownField(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+	// No "type" field: the frame must take the snapshot branch and still be
+	// decoded strictly.
+	payload := []byte(`{"version":1,"revision":3,"addresses":["198.19.0.2"],"complete":true,"surprise":true}`)
+	go func() {
+		_, _ = server.Write(append([]byte{0, byte(len(payload))}, payload...))
+	}()
+
+	var lease LeaseMessage
+	var snapshot PeerSnapshot
+	if isLease, err := ReadLeaseOrSnapshot(client, &lease, &snapshot); err == nil || isLease {
+		t.Fatalf("a snapshot with an unknown field was accepted: isLease %v, err %v", isLease, err)
+	}
+}
+
 func TestReadControlMessageKeepsRejectingUnknownFields(t *testing.T) {
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })

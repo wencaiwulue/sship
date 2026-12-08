@@ -397,15 +397,33 @@ func (c *Client) readSnapshots(ctx context.Context, control net.Conn) (result er
 			// The route manager retains its own copy; do not expose the accumulator
 			// that the next snapshot will reuse. Ordinary add/delete errors are
 			// logged by the manager and retried without interrupting the VPN.
-			if err := c.routes.Reconcile(append([]string(nil), previous.Addresses...)); err != nil {
-				var panicErr *lifecycle.PanicError
-				if errors.As(err, &panicErr) {
+			if err := c.reconcileRoutes(previous.Addresses); err != nil {
+				return err
+			}
+			// The lease can expire between the check above and the Reconcile
+			// call, and the lease worker's revocation can then be applied first.
+			// Revoke once more so no peer route outlives the lease.
+			if c.leaseLost.Load() {
+				if err := c.reconcileRoutes(nil); err != nil {
 					return err
 				}
 			}
 		}
 		previous = nil
 	}
+}
+
+// reconcileRoutes applies one complete snapshot. Ordinary add/delete errors
+// are logged and retried by the route manager; only a route actor panic is
+// returned, as the peer terminal cause.
+func (c *Client) reconcileRoutes(addresses []string) error {
+	if err := c.routes.Reconcile(append([]string(nil), addresses...)); err != nil {
+		var panicErr *lifecycle.PanicError
+		if errors.As(err, &panicErr) {
+			return err
+		}
+	}
+	return nil
 }
 
 // handleLeaseMessage is called by the snapshot reader for each typed message.

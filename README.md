@@ -284,19 +284,6 @@ and receives one unique virtual IPv4 address. The default server pool is
 setting. The CLI logs the assigned address; Android shows it as **Local peer
 address** with a copy action.
 
-Peer addresses are managed like DHCP leases. A client asks for the address it
-used last and normally gets it back. If another peer holds that address, or it
-is outside the pool, the server allocates a different free address and the
-client keeps using the new one. When a client reconnects before the server has
-released its previous session, the server checks whether the old session still
-answers; if it does not, the address is handed over within a few seconds
-instead of rejecting the client as a duplicate.
-
-Each lease lasts five minutes and is renewed by the client halfway through. If
-the server never confirms a renewal before the lease expires, the app reports
-“peer address lease expired” and stops using the address. The VPN connection
-itself is not affected. Reconnect, or reset the peer address, to recover.
-
 Other clients connected to the same sship server can then reach any TCP or UDP
 service on that client's loopback interface at `<peer-IP>:<port>`. Ports are not
 mapped or rewritten: a service on `127.0.0.1:8080` is accessed as
@@ -304,6 +291,21 @@ mapped or rewritten: a service on `127.0.0.1:8080` is accessed as
 no per-service or per-port registration. Only that client's own
 `127.0.0.1` services are exposed—this feature does **not** provide access to its
 LAN, and it opens no public listening port.
+
+Peer addresses are managed like DHCP leases. A client asks for the address it
+used last and normally gets it back. If another peer holds that address, or it
+is outside the pool, the server allocates a different free address and the
+client keeps using the new one. When a client reconnects before the server has
+released its previous session, the server checks whether the old session still
+answers; if it does not, the address is handed over within a few seconds
+instead of rejecting the client as a duplicate. If the old session still
+answers, the reconnecting client is rejected with `duplicate_client` and can
+use the reset peer address action to request a different one.
+
+Each lease lasts five minutes and is renewed by the client halfway through. If
+the server never confirms a renewal before the lease expires, the app reports
+“peer address lease expired” and stops using the address. The VPN connection
+itself is not affected. Reconnect, or reset the peer address, to recover.
 
 **Trust model:** clients connected to the same server trust one another. Every
 such client can access every TCP/UDP loopback port on a client with sharing

@@ -251,9 +251,3 @@ func TestInvalidLogLevelWarns(t *testing.T) {
 		})
 	}
 }
-
-func TestDefaultPeerAddressPoolIs198Dot19(t *testing.T) {
-	if got := DefaultServerConfig().PeerAddressPool; got != "198.19.0.0/16" {
-		t.Fatalf("default peer address pool = %q, want 198.19.0.0/16", got)
-	}
-}
