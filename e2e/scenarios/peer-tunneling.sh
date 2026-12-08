@@ -2,11 +2,11 @@
 # Compose project and exports the prebuilt e2e binary for every smoke entrypoint.
 source e2e/lib/network.sh || return 1
 
-SCENARIOS=("dynamic_tcp_udp" "frequent_churn" "lease_recovery" "duplicate_client" "address_conflict" "slow_writer" "writer_failure" "pool_exhausted" "invalid_snapshot" "outbound_only" "unregistered_no_fallback" "external_route_preserved")
+SCENARIOS=("dynamic_tcp_udp" "frequent_churn" "lease_recovery" "duplicate_client" "address_fallback" "slow_writer" "writer_failure" "pool_exhausted" "invalid_snapshot" "outbound_only" "unregistered_no_fallback" "external_route_preserved")
 
 COMPOSE_FILE=e2e/smoke-compose.yml
 export COMPOSE_FILE
-PEER_POOL=198.18.0.0/16
+PEER_POOL=198.19.0.0/16
 TARGET_HTTP=172.28.2.100
 
 start_peer_stack() {
@@ -160,29 +160,29 @@ scenario_duplicate_client() {
     printf 'duplicate_client: second registration rejected; first lease and ordinary VPN remained usable\n'
 }
 
-scenario_address_conflict() {
+# A client asks for an address that another peer already holds. The server
+# allocates a different address; the first peer keeps its own.
+scenario_address_fallback() {
     start_peer_stack sshd httpbin client client-b || return $?
-    export SSHIP_E2E_PREFERRED_ADDRESS=198.18.0.40
+    export SSHIP_E2E_PREFERRED_ADDRESS=198.19.0.40
     export SSHIP_E2E_CLIENT_ID=address-a
     start_client client ipv4 --peer-sharing=true || return $?
-    local a a_device b_device original_pid
+    local a a_device b b_device original_pid
     a=$(assigned_address client) || return $?
-    [ "$a" = 198.18.0.40 ] || { printf 'A address %s, want forced 198.18.0.40\n' "$a" >&2; return 1; }
+    [ "$a" = 198.19.0.40 ] || { printf 'A address %s, want forced 198.19.0.40\n' "$a" >&2; return 1; }
     a_device=$(tun_device client) || return $?
     original_pid=$(compose exec -T client cat /tmp/e2e-client.pid) || return $?
     export SSHIP_E2E_CLIENT_ID=address-b
-    if start_client client-b ipv4 --peer-sharing=true --extra-cidr 172.28.2.0/24; then
-        printf 'conflicting preferred address unexpectedly acquired a lease\n' >&2
-        return 1
-    fi
-    assert_registration_rejected client-b address_conflict || return $?
-    [ "$(compose exec -T client cat /tmp/e2e-client.pid)" = "$original_pid" ] || { printf 'address conflict replaced A\n' >&2; return 1; }
-    [ "$(assigned_address client)" = 198.18.0.40 ] || { printf 'A address silently changed\n' >&2; return 1; }
+    start_client client-b ipv4 --peer-sharing=true --extra-cidr 172.28.2.0/24 || return $?
+    b=$(assigned_address client-b) || return $?
+    [ "$b" != "$a" ] || { printf 'B kept the address held by A: %s\n' "$b" >&2; return 1; }
+    [ "$(compose exec -T client cat /tmp/e2e-client.pid)" = "$original_pid" ] || { printf 'address fallback replaced A\n' >&2; return 1; }
+    [ "$(assigned_address client)" = "$a" ] || { printf 'A address silently changed from %s\n' "$a" >&2; return 1; }
     b_device=$(tun_device client-b) || return $?
-    wait_peer_routes client "$a_device" "$PEER_POOL" '' || return $?
-    wait_peer_routes client-b "$b_device" "$PEER_POOL" '' || return $?
+    wait_peer_routes client "$a_device" "$PEER_POOL" "$b" || return $?
+    wait_peer_routes client-b "$b_device" "$PEER_POOL" "$a" || return $?
     wait_http client-b "http://$TARGET_HTTP/get" '"url":' || return $?
-    printf 'address_conflict: explicit rejection left A on 198.18.0.40 and issued no replacement address\n'
+    printf 'address_fallback: A kept %s; B requested it and received %s instead\n' "$a" "$b"
 }
 
 scenario_slow_writer() {

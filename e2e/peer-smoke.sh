@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 . e2e/lib/peer-smoke.sh || exit 1
 
 compose="docker compose -f e2e/smoke-compose.yml"
-PEER_POOL=198.18.0.0/16
+PEER_POOL=198.19.0.0/16
 PEER_POOL_HOST_PREFIX=$(printf '%s\n' "${PEER_POOL%/*}" | awk -F. '{print $1 "." $2 "."}')
 HTTP_PORT=18080
 UDP_PORT=18081
