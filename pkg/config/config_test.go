@@ -147,8 +147,8 @@ func TestLoadServerConfig(t *testing.T) {
 
 func TestServerConfigPeerAddressPoolDefault(t *testing.T) {
 	cfg := DefaultServerConfig()
-	if cfg.PeerAddressPool != "198.18.0.0/16" {
-		t.Errorf("default peer-address-pool = %q, want %q", cfg.PeerAddressPool, "198.18.0.0/16")
+	if cfg.PeerAddressPool != "198.19.0.0/16" {
+		t.Errorf("default peer-address-pool = %q, want %q", cfg.PeerAddressPool, "198.19.0.0/16")
 	}
 	if err := cfg.Apply(); err != nil {
 		t.Fatalf("Apply() error = %v", err)
@@ -249,5 +249,11 @@ func TestInvalidLogLevelWarns(t *testing.T) {
 				t.Errorf("effective log level = %s, want info", got)
 			}
 		})
+	}
+}
+
+func TestDefaultPeerAddressPoolIs198Dot19(t *testing.T) {
+	if got := DefaultServerConfig().PeerAddressPool; got != "198.19.0.0/16" {
+		t.Fatalf("default peer address pool = %q, want 198.19.0.0/16", got)
 	}
 }
