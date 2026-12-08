@@ -65,13 +65,15 @@ internal fun applyPeerStatus(
 }
 
 /**
- * Forgetting the local lease only helps when the server rejected the address
- * allocation itself. A closed control stream or an unknown error would recur
- * on the next registration, so Reset is not offered for them.
+ * Forgetting the local lease helps when the server rejected the address
+ * allocation, and after a lease expired: reconnecting with a fresh request
+ * recovers both. A closed control stream or an unknown error would recur on
+ * the next registration, so Reset is not offered for them.
  */
 internal fun resettablePeerError(errorMessage: String): Boolean =
     errorMessage.contains("duplicate_client:", ignoreCase = true) ||
-        errorMessage.contains("address_conflict:", ignoreCase = true)
+        errorMessage.contains("address_conflict:", ignoreCase = true) ||
+        errorMessage.contains("lease_expired:", ignoreCase = true)
 
 /**
  * Rewords the one peer error the raw message cannot explain: the server
