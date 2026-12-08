@@ -300,7 +300,7 @@ released its previous session, the server checks whether the old session still
 answers; if it does not, the address is handed over within a few seconds
 instead of rejecting the client as a duplicate. If the old session still
 answers, the reconnecting client is rejected with `duplicate_client` and can
-use the reset peer address action to request a different one.
+use the reset peer address action to register again.
 
 Each lease lasts five minutes and is renewed by the client halfway through. If
 the server never confirms a renewal before the lease expires, the app reports
