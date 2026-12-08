@@ -542,9 +542,8 @@ scenario_peer_stale_lease() {
     compose_up sshd client client-b || return $?
     start_client client ipv4 --ssh-addr 172.28.1.2:22 --peer-sharing=true || return $?
     start_client client-b ipv4 --peer-sharing=true || return $?
-    local a b b_device pid
+    local a b_device pid
     a=$(assigned_address client) || return $?
-    b=$(assigned_address client-b) || return $?
     b_device=$(tun_device client-b) || return $?
     pid=$(client_pid client) || return $?
 
@@ -554,14 +553,12 @@ scenario_peer_stale_lease() {
     wait_log_count client 'reconnecting:' 1 120 || return $?
     fault_network_reconnect sshd tunnelnet || return $?
 
-    local attempt address
-    for ((attempt = 1; attempt <= 120; attempt++)); do
-        address=$(assigned_address client)
-        if [ "$address" = "$a" ]; then
-            break
-        fi
-        sleep 0.5
-    done
+    # assigned_address returns the last address line in the log. Until the
+    # reconnected client has registered again, that is still the line written
+    # before the disconnect, so wait for a second one before reading it.
+    wait_log_count client '本机虚拟内网地址' 2 240 || return $?
+    local address
+    address=$(assigned_address client) || return $?
     [ "$address" = "$a" ] || { printf 'reconnected peer got %s, want its previous address %s\n' "$address" "$a" >&2; return 1; }
     if compose exec -T client grep -q 'duplicate_client' /tmp/sship.log 2>/dev/null; then
         printf 'reconnected peer was rejected as duplicate_client\n' >&2

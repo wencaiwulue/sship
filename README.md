@@ -347,9 +347,10 @@ peer host routes. The profile's sharing switch still controls only whether local
 loopback services are exposed.
 
 The client saves its stable identity and preferred address per SSH server and
-requests the same address after reconnecting or a server restart. An address
-that is occupied or outside the configured pool is rejected rather than silently
-changed. Use `--reset-peer-lease` on the CLI to reset that server's client
+requests the same address after reconnecting or a server restart. If that
+address is already held by another peer or is outside the configured pool, the
+server assigns a different free address instead. The pool itself is still
+validated when the server starts. Use `--reset-peer-lease` on the CLI to reset that server's client
 identity and request a fresh address. On Android, **Reset peer address** clears
 the profile's preferred address and reconnects to request a new one. The server
 itself does not persist leases.

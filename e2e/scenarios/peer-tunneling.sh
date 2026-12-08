@@ -353,12 +353,12 @@ scenario_outbound_only() {
 scenario_unregistered_no_fallback() {
     start_peer_stack sshd httpbin client || return $?
     start_client client ipv4 --peer-sharing=true --extra-cidr 172.28.2.0/24 || return $?
-    local device unregistered=198.18.255.254 output rc curl_rc hits attempt
+    local device unregistered=198.19.255.254 output rc curl_rc hits attempt
     device=$(tun_device client) || return $?
     compose exec -T client ip route add "$unregistered/32" dev "$device" || return $?
     assert_routes client "$device" "$PEER_POOL" "$unregistered" || return $?
     compose exec -T sshd sh -c '
-        ip addr add 198.18.255.254/32 dev lo
+        ip addr add 198.19.255.254/32 dev lo
         cat > /tmp/unregistered-response.sh <<"SH"
 #!/bin/sh
 printf "HTTP/1.1 200 OK\\r\\nContent-Length: 12\\r\\nConnection: close\\r\\n\\r\\nBAD-FALLBACK"
@@ -369,7 +369,7 @@ SH
     ' || return $?
     compose exec -T -d sshd sh -c '
         echo $$ > /tmp/unregistered-socat.pid
-        exec socat TCP4-LISTEN:18090,bind=198.18.255.254,reuseaddr,fork EXEC:/tmp/unregistered-response.sh \
+        exec socat TCP4-LISTEN:18090,bind=198.19.255.254,reuseaddr,fork EXEC:/tmp/unregistered-response.sh \
             > /tmp/unregistered-socat.log 2>&1
     ' || return $?
     wait_http sshd "http://$unregistered:18090/" BAD-FALLBACK 20 || return $?
