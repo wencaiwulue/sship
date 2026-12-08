@@ -183,8 +183,21 @@ func TestPeerClientAnswersServerProbe(t *testing.T) {
 	}
 }
 
+// longLease keeps renewals frequent while making the lease itself long, for
+// tests that leave a renewal unanswered on purpose.
+func longLease(t *testing.T) {
+	t.Helper()
+	old := leaseDuration
+	leaseDuration = func(int) time.Duration { return 10 * time.Second }
+	t.Cleanup(func() { leaseDuration = old })
+}
+
 func TestPeerClientRenewsLeaseAfterHello(t *testing.T) {
 	shortenClientLeaseTimings(t)
+	// The second renewal below is not answered. With the shortened lease it
+	// would expire during the final wait and publish lease_expired, so the
+	// lease is long here and only the renewal timing is short.
+	longLease(t)
 	fixture := newLeaseClientFixture(t)
 	if status := waitLeaseStatus(t, fixture); status.Err != nil || status.Address != "198.19.0.23" {
 		t.Fatalf("registration status = %+v; want address 198.19.0.23", status)
