@@ -319,10 +319,6 @@ func registrationError(err error) RegisterResponse {
 	switch {
 	case errors.Is(err, errDuplicateClient):
 		code = "duplicate_client"
-	case errors.Is(err, errAddressConflict):
-		code = "address_conflict"
-	case errors.Is(err, errAddressOutOfPool):
-		code = "address_out_of_pool"
 	case errors.Is(err, errPoolExhausted):
 		code = "pool_exhausted"
 	}

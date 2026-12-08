@@ -613,7 +613,7 @@ func TestRegistryRejectsDuplicateActiveClientID(t *testing.T) {
 	}
 }
 
-func TestRegistryPreferredConflictDoesNotDisturbLease(t *testing.T) {
+func TestRegistryPreferredConflictAllocatesAnotherAddress(t *testing.T) {
 	registry := newPeerRegistry(context.Background(), newTestPool(t))
 	t.Cleanup(func() { _ = registry.Close() })
 	first, firstPeer := net.Pipe()
@@ -625,14 +625,18 @@ func TestRegistryPreferredConflictDoesNotDisturbLease(t *testing.T) {
 	t.Cleanup(func() { _ = secondPeer.Close() })
 
 	response, err := registry.Register(testRegistration("session-2", "client-2", "198.18.0.2", second))
-	if !errors.Is(err, errAddressConflict) {
-		t.Fatalf("conflicting Register = %#v, %v; want address_conflict", response, err)
+	if err != nil || response.VirtualAddress != "198.18.0.3" {
+		t.Fatalf("conflicting Register = %#v, %v; want address 198.18.0.3", response, err)
 	}
-	assertPeerClosed(t, secondPeer)
 	record, ok := registry.Lookup("198.18.0.2")
 	if !ok || record.clientID != "client-1" {
-		t.Fatalf("preferred conflict changed original record: %#v, %v", record, ok)
+		t.Fatalf("preferred conflict changed the original record: %#v, %v", record, ok)
 	}
+	record, ok = registry.Lookup("198.18.0.3")
+	if !ok || record.clientID != "client-2" {
+		t.Fatalf("fallback address was not published for client-2: %#v, %v", record, ok)
+	}
+	assertCurrentSnapshot(t, registry, 2, "198.18.0.2", "198.18.0.3")
 }
 
 func TestRegistryPoolExhaustionClosesStreamWithoutPartialRecord(t *testing.T) {
