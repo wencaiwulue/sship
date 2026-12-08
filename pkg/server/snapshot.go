@@ -31,9 +31,11 @@ type snapshotWriter struct {
 	actor   *lifecycle.Actor
 	mu      sync.Mutex
 	pending *PeerSnapshot
-	closed  bool
-	wake    chan struct{}
-	control net.Conn
+	// pendingMessage is one queued lease message, written before the pending snapshot.
+	pendingMessage *peer.LeaseMessage
+	closed         bool
+	wake           chan struct{}
+	control        net.Conn
 
 	closeOnce sync.Once
 	closeErr  error
@@ -67,17 +69,57 @@ func (w *snapshotWriter) Offer(snapshot PeerSnapshot) bool {
 	}
 	w.pending = &snapshot
 	w.mu.Unlock()
+	w.wakeWriter()
+	return true
+}
+
+// OfferMessage queues one lease message, to be written before the next
+// snapshot. Lease messages and snapshots share the writer so that frames on
+// the control stream never interleave.
+func (w *snapshotWriter) OfferMessage(message peer.LeaseMessage) bool {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return false
+	}
+	stored := message
+	w.pendingMessage = &stored
+	w.mu.Unlock()
+	w.wakeWriter()
+	return true
+}
+
+func (w *snapshotWriter) wakeWriter() {
 	select {
 	case w.wake <- struct{}{}:
 	default:
 	}
-	return true
+}
+
+func (w *snapshotWriter) takeMessage() *peer.LeaseMessage {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	current := w.pendingMessage
+	w.pendingMessage = nil
+	return current
 }
 
 func (w *snapshotWriter) run(ctx context.Context, _ *lifecycle.Actor) error {
 	for {
 		if ctx.Err() != nil {
 			return nil
+		}
+		if message := w.takeMessage(); message != nil {
+			if err := peer.WriteControlMessage(w.control, *message); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			continue
 		}
 		current := w.takePending()
 		if current == nil {

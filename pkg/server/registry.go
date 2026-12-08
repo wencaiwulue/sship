@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"runtime/debug"
 	"sort"
@@ -18,6 +17,17 @@ import (
 )
 
 var errDuplicateClient = errors.New("duplicate_client")
+
+// Lease timings. Variables so tests can shorten them.
+var (
+	leaseTTL = 5 * time.Minute
+	// probeTimeout bounds the wait for an existing client's answer to a
+	// liveness probe before its registration is treated as stale.
+	probeTimeout = 3 * time.Second
+	// leaseExpiryDelay and registryNow are seams for the expiry timer.
+	leaseExpiryDelay = time.Until
+	registryNow      = time.Now
+)
 
 // RegisterResponse is the control protocol response produced by registration.
 type RegisterResponse = peer.RegisterResponse
@@ -41,10 +51,27 @@ type peerRegistration struct {
 	control          net.Conn
 }
 
+// leaseState is the time-bounded part of a registration. It is used only
+// after the client sent lease_hello; older clients keep a registration that
+// is bound to the SSH session alone, as before.
+type leaseState struct {
+	supported bool
+	expiresAt time.Time
+}
+
 type registryEntry struct {
 	record  peerRecord
 	control net.Conn
 	writer  *snapshotWriter
+	lease   leaseState
+}
+
+// pendingProbe is a registration waiting for an existing client's answer to a
+// liveness probe. Its reply is sent when the probe is answered or times out.
+type pendingProbe struct {
+	command registryCommand
+	entry   *registryEntry
+	probeID uint64
 }
 
 type registryCommandKind uint8
@@ -57,6 +84,7 @@ const (
 	registryWriterUnregister
 	registryLookup
 	registryCurrentSnapshot
+	registryControlMessage
 )
 
 type registryCommand struct {
@@ -66,6 +94,7 @@ type registryCommand struct {
 	address      string
 	entry        *registryEntry
 	cause        error
+	message      peer.LeaseMessage
 	reply        chan registryReply
 }
 
@@ -88,6 +117,12 @@ type registryState struct {
 	backgroundErr error
 	fatalErr      error
 	revision      uint64
+
+	watcherFatal chan error
+	pendingProbe *pendingProbe
+	probeTimer   *time.Timer
+	expiryTimer  *time.Timer
+	nextProbeID  uint64
 }
 
 // PeerRegistry serializes registration state in its event loop. Register takes
@@ -306,7 +341,9 @@ func (r *PeerRegistry) serve() (err error) {
 		byClient:  make(map[string]*registryEntry),
 	}
 	watcherFatal := make(chan error, 1)
+	state.watcherFatal = watcherFatal
 	defer func() {
+		state.stopTimers()
 		if value := recover(); value != nil {
 			err = errors.Join(err, newRegistryPanic("peer-registry", value))
 		}
@@ -332,6 +369,11 @@ func (r *PeerRegistry) serve() (err error) {
 				return nil
 			}
 			return watcherErr
+		case <-probeWait(state):
+			r.resolveProbe(state, false)
+		case <-expiryWait(state):
+			r.releaseExpired(state)
+			r.armExpiry(state)
 		case command := <-r.commands:
 			switch command.kind {
 			case registryRegister:
@@ -365,6 +407,11 @@ func (r *PeerRegistry) serve() (err error) {
 				command.reply <- registryReply{record: record, ok: ok}
 			case registryCurrentSnapshot:
 				command.reply <- registryReply{snapshot: currentRegistrySnapshot(state)}
+			case registryControlMessage:
+				r.handleControlMessage(state, command.entry, command.message)
+				if state.fatalErr != nil {
+					return state.fatalErr
+				}
 			}
 		}
 	}
@@ -623,6 +670,10 @@ func (r *PeerRegistry) watchSnapshotWriter(entry *registryEntry, watchers *sync.
 	}
 }
 
+// watchControl reads the client side of a control stream until it closes.
+// Data without a recognised type is discarded, as it was before lease
+// messages existed: only a client that sent lease_hello sends any. Typed
+// messages are handed to the event loop, which owns the registration state.
 func (r *PeerRegistry) watchControl(entry *registryEntry, watchers *sync.WaitGroup, fatal chan<- error) {
 	defer watchers.Done()
 	defer func() {
@@ -634,12 +685,117 @@ func (r *PeerRegistry) watchControl(entry *registryEntry, watchers *sync.WaitGro
 		}
 	}()
 
-	_, _ = io.Copy(io.Discard, entry.control)
+	for {
+		payload, err := peer.ReadControlFrame(entry.control)
+		if err != nil {
+			break
+		}
+		var message peer.LeaseMessage
+		if peer.DecodeControlMessage(payload, &message) != nil || message.Type == "" {
+			continue
+		}
+		select {
+		case r.commands <- registryCommand{kind: registryControlMessage, entry: entry, message: message}:
+		case <-r.ctx.Done():
+			return
+		}
+	}
 	select {
 	case r.commands <- registryCommand{kind: registryWatcherUnregister, entry: entry}:
 	case <-r.ctx.Done():
 	}
 }
+
+// probeWait exposes the pending probe's timeout. A nil channel blocks forever,
+// so a registry without a pending probe never selects that case.
+func probeWait(state *registryState) <-chan time.Time {
+	if state.probeTimer == nil {
+		return nil
+	}
+	return state.probeTimer.C
+}
+
+// expiryWait exposes the next lease expiry check.
+func expiryWait(state *registryState) <-chan time.Time {
+	if state.expiryTimer == nil {
+		return nil
+	}
+	return state.expiryTimer.C
+}
+
+func (state *registryState) stopTimers() {
+	if state.probeTimer != nil {
+		state.probeTimer.Stop()
+	}
+	if state.expiryTimer != nil {
+		state.expiryTimer.Stop()
+	}
+}
+
+// handleControlMessage applies one typed message read from a registration's
+// control stream. Messages for an entry that is no longer current are ignored.
+func (r *PeerRegistry) handleControlMessage(state *registryState, entry *registryEntry, message peer.LeaseMessage) {
+	if state.bySession[entry.record.sessionID] != entry {
+		return
+	}
+	switch message.Type {
+	case peer.LeaseProbeAck:
+		if pending := state.pendingProbe; pending != nil && pending.entry == entry && pending.probeID == message.ProbeID {
+			r.resolveProbe(state, true)
+		}
+	case peer.LeaseHello:
+		if entry.record.address == "" || entry.lease.supported {
+			return
+		}
+		entry.lease = leaseState{supported: true, expiresAt: registryNow().Add(leaseTTL)}
+		entry.writer.OfferMessage(peer.LeaseMessage{Type: peer.LeaseAck, LeaseTTLSeconds: int(leaseTTL / time.Second)})
+		r.armExpiry(state)
+	case peer.LeaseRenew:
+		if !entry.lease.supported {
+			return
+		}
+		entry.lease.expiresAt = registryNow().Add(leaseTTL)
+		entry.writer.OfferMessage(peer.LeaseMessage{Type: peer.LeaseRenewAck, RenewID: message.RenewID, LeaseTTLSeconds: int(leaseTTL / time.Second)})
+		r.armExpiry(state)
+	}
+}
+
+// releaseExpired unregisters every lease-capable record whose renewal
+// deadline has passed. Records without lease_hello are bound to the session
+// and never expire.
+func (r *PeerRegistry) releaseExpired(state *registryState) {
+	now := registryNow()
+	for _, entry := range state.bySession {
+		if entry.lease.supported && !now.Before(entry.lease.expiresAt) {
+			state.backgroundErr = errors.Join(state.backgroundErr, r.unregister(state, entry))
+		}
+	}
+}
+
+// armExpiry schedules the next expiry check at the earliest renewal deadline.
+func (r *PeerRegistry) armExpiry(state *registryState) {
+	if state.expiryTimer != nil {
+		state.expiryTimer.Stop()
+		state.expiryTimer = nil
+	}
+	var next *time.Time
+	for _, entry := range state.bySession {
+		if !entry.lease.supported {
+			continue
+		}
+		if next == nil || entry.lease.expiresAt.Before(*next) {
+			at := entry.lease.expiresAt
+			next = &at
+		}
+	}
+	if next == nil {
+		return
+	}
+	state.expiryTimer = time.NewTimer(leaseExpiryDelay(*next))
+}
+
+// resolveProbe is a temporary stub; Task 4 replaces it with the probe reply.
+func (r *PeerRegistry) resolveProbe(state *registryState, alive bool) {}
 
 // unregister removes only the exact published entry, so a late watcher event
 // cannot revoke a replacement that reused the same session or client ID.
