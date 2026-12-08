@@ -35,6 +35,24 @@ func TestRingBuffer(t *testing.T) {
 	}
 }
 
+func TestRingEntriesAreTimestampedInUTC(t *testing.T) {
+	addLogToRing("utc probe")
+	lines := strings.Split(strings.TrimRight(GetLogs(), "\n"), "\n")
+	fields := strings.Fields(lines[len(lines)-1])
+	stamp, err := time.Parse(time.RFC3339, fields[0])
+	if err != nil {
+		t.Fatalf("ring entry must start with an RFC 3339 UTC timestamp, got %q", lines[len(lines)-1])
+	}
+	if stamp.Location() != time.UTC {
+		t.Fatalf("ring entry timestamp must be UTC, got %s", stamp.Location())
+	}
+	// The timestamp stays the first field: the Logs page reads the level
+	// from the second one.
+	if fields[1] != "utc" {
+		t.Fatalf("log line must follow the timestamp, got %q", lines[len(lines)-1])
+	}
+}
+
 func TestRingBufferMemoryBounded(t *testing.T) {
 	for i := 0; i < 10_000; i++ {
 		addLogToRing("bounded-memory probe")
