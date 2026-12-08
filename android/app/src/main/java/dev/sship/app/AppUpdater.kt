@@ -1,6 +1,6 @@
 package dev.sship.app
 
-import android.ActivityNotFoundException
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
