@@ -60,48 +60,47 @@ func TestAddressPoolRestoresPreferredLease(t *testing.T) {
 	}
 }
 
-func TestAddressPoolRejectsPreferredConflict(t *testing.T) {
-	pool, err := newAddressPool("198.18.0.0/30")
-	if err != nil {
-		t.Fatal(err)
+func TestAddressPoolFallsBackWhenPreferredIsUnavailable(t *testing.T) {
+	pool := newAddressPoolOrFail(t, "198.18.0.0/16")
+	first, err := pool.Allocate("198.18.0.2")
+	if err != nil || first != "198.18.0.2" {
+		t.Fatalf("first Allocate = %q, %v; want the preferred address", first, err)
 	}
-	address, err := pool.Allocate("")
-	if err != nil {
-		t.Fatal(err)
+	// Already allocated to another peer: the next free address is used.
+	second, err := pool.Allocate("198.18.0.2")
+	if err != nil || second != "198.18.0.3" {
+		t.Fatalf("conflicting Allocate = %q, %v; want 198.18.0.3", second, err)
 	}
-	got, err := pool.Allocate(address)
-	if got != "" {
-		t.Errorf("conflicting Allocate address = %q, want empty", got)
+	// Outside the pool: the next free address is used.
+	third, err := pool.Allocate("203.0.113.9")
+	if err != nil || third != "198.18.0.4" {
+		t.Fatalf("out-of-pool Allocate = %q, %v; want 198.18.0.4", third, err)
 	}
-	if !errors.Is(err, errAddressConflict) {
-		t.Fatalf("conflicting Allocate error = %v, want address_conflict", err)
+	// Not an IP address at all: still the next free address.
+	fourth, err := pool.Allocate("not-an-address")
+	if err != nil || fourth != "198.18.0.5" {
+		t.Fatalf("invalid Allocate = %q, %v; want 198.18.0.5", fourth, err)
+	}
+	pool.Release("198.18.0.2")
+	if again, err := pool.Allocate("198.18.0.2"); err != nil || again != "198.18.0.2" {
+		t.Fatalf("released preferred Allocate = %q, %v; want 198.18.0.2", again, err)
 	}
 }
 
-func TestAddressPoolRejectsOutOfPoolPreferred(t *testing.T) {
-	for _, preferred := range []string{
-		"not-an-ip",
-		"2001:db8::2",
-		"::ffff:198.18.0.2",
-		"198.19.0.2",
-		"198.18.0.0", // Network address.
-		"198.18.0.1", // Reserved gateway address.
-		"198.18.0.3", // Broadcast address for the /30 pool.
-	} {
-		t.Run(preferred, func(t *testing.T) {
-			pool, err := newAddressPool("198.18.0.0/30")
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := pool.Allocate(preferred)
-			if got != "" {
-				t.Errorf("Allocate address = %q, want empty", got)
-			}
-			if !errors.Is(err, errAddressOutOfPool) {
-				t.Fatalf("Allocate error = %v, want address_out_of_pool", err)
-			}
-		})
+func TestAddressPoolFallbackReportsExhaustion(t *testing.T) {
+	pool := newAddressPoolOrFail(t, "198.18.0.0/31") // no usable host addresses
+	if address, err := pool.Allocate("203.0.113.9"); !errors.Is(err, errPoolExhausted) || address != "" {
+		t.Fatalf("exhausted Allocate = %q, %v; want pool_exhausted", address, err)
 	}
+}
+
+func newAddressPoolOrFail(t *testing.T, cidr string) *addressPool {
+	t.Helper()
+	pool, err := newAddressPool(cidr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pool
 }
 
 func TestAddressPoolExhaustionAndReleaseReuse(t *testing.T) {
@@ -184,40 +183,58 @@ func TestAddressPoolConcurrentAllocationIsAtomic(t *testing.T) {
 	}
 }
 
-func TestAddressPoolConcurrentPreferredConflict(t *testing.T) {
-	pool, err := newAddressPool("10.0.0.0/30")
+func TestAddressPoolConcurrentPreferredFallback(t *testing.T) {
+	pool, err := newAddressPool("10.0.0.0/24")
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	// Every contender asks for the same preferred address: exactly one gets it and
+	// the others each receive a different free address.
 	const contenders = 32
 	start := make(chan struct{})
-	var wg sync.WaitGroup
+	results := make(chan string, contenders)
 	errs := make(chan error, contenders)
+	var wg sync.WaitGroup
 	for i := 0; i < contenders; i++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
 			<-start
 			address, err := pool.Allocate("10.0.0.2")
-			if err == nil {
-				if address != "10.0.0.2" {
-					errs <- fmt.Errorf("contender %d address = %q", id, address)
-				}
+			if err != nil {
+				errs <- fmt.Errorf("contender %d error = %w", id, err)
 				return
 			}
-			if !errors.Is(err, errAddressConflict) {
-				errs <- fmt.Errorf("contender %d error = %v", id, err)
-			}
+			results <- address
 		}(i)
 	}
 	close(start)
 	wg.Wait()
+	close(results)
 	close(errs)
+
 	for err := range errs {
 		t.Error(err)
 	}
-	if got := len(pool.active); got != 1 {
-		t.Errorf("active addresses = %d, want exactly one successful allocation", got)
+	preferred := 0
+	seen := make(map[string]struct{}, contenders)
+	for address := range results {
+		if _, ok := seen[address]; ok {
+			t.Errorf("duplicate concurrent allocation %q", address)
+		}
+		seen[address] = struct{}{}
+		if address == "10.0.0.2" {
+			preferred++
+		}
+	}
+	if preferred != 1 {
+		t.Errorf("allocations of the preferred address = %d, want exactly one", preferred)
+	}
+	if len(seen) != contenders {
+		t.Errorf("unique allocations = %d, want %d", len(seen), contenders)
+	}
+	if got := len(pool.active); got != contenders {
+		t.Errorf("active addresses = %d, want %d", got, contenders)
 	}
 }

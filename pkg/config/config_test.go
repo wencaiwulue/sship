@@ -147,8 +147,8 @@ func TestLoadServerConfig(t *testing.T) {
 
 func TestServerConfigPeerAddressPoolDefault(t *testing.T) {
 	cfg := DefaultServerConfig()
-	if cfg.PeerAddressPool != "198.18.0.0/16" {
-		t.Errorf("default peer-address-pool = %q, want %q", cfg.PeerAddressPool, "198.18.0.0/16")
+	if cfg.PeerAddressPool != "198.19.0.0/16" {
+		t.Errorf("default peer-address-pool = %q, want %q", cfg.PeerAddressPool, "198.19.0.0/16")
 	}
 	if err := cfg.Apply(); err != nil {
 		t.Fatalf("Apply() error = %v", err)

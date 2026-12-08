@@ -16,7 +16,7 @@ type ServerConfig struct {
 	PeerAddressPool string `yaml:"peer-address-pool"`
 }
 
-const defaultPeerAddressPool = "198.18.0.0/16"
+const defaultPeerAddressPool = "198.19.0.0/16"
 
 func DefaultServerConfig() *ServerConfig {
 	return &ServerConfig{

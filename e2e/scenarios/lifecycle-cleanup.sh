@@ -9,7 +9,7 @@ COMPOSE_FILE=e2e/smoke-compose.yml
 export COMPOSE_FILE
 TARGET_HTTP=172.28.2.100
 TARGET_UDP=172.28.2.101
-PEER_POOL=198.18.0.0/16
+PEER_POOL=198.19.0.0/16
 
 lifecycle_pid() {
     local service=$1 output rc

@@ -121,8 +121,8 @@ func TestServeRevocationClosesRelayForInitiatorOrTarget(t *testing.T) {
 			cancel, serveErrors := startTestServer(t, cfg)
 			targetClient := dialTestServer(t, cfg.ListenAddr, serveErrors)
 			initiatorClient := dialTestServer(t, cfg.ListenAddr, serveErrors)
-			targetControl, targetRegistration := registerTestClient(t, targetClient, "target-client", "198.18.0.2")
-			initiatorControl, _ := registerTestClient(t, initiatorClient, "initiator-client", "198.18.0.3")
+			targetControl, targetRegistration := registerTestClient(t, targetClient, "target-client", "198.19.0.2")
+			initiatorControl, _ := registerTestClient(t, initiatorClient, "initiator-client", "198.19.0.3")
 			_, reverseDone := acceptOneReverseFlow(t, targetClient)
 
 			stream, err := initiatorClient.Open()

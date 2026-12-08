@@ -11,11 +11,7 @@ import (
 	"github.com/wencaiwulue/sship/pkg/config"
 )
 
-var (
-	errAddressConflict  = errors.New("address_conflict")
-	errAddressOutOfPool = errors.New("address_out_of_pool")
-	errPoolExhausted    = errors.New("pool_exhausted")
-)
+var errPoolExhausted = errors.New("pool_exhausted")
 
 type addressPool struct {
 	network *net.IPNet
@@ -55,11 +51,42 @@ func (p *addressPool) CIDR() string {
 	return p.network.String()
 }
 
+// Allocate returns preferred when it is an unused address of this pool, and
+// otherwise the next free address. A preferred address that is malformed,
+// outside the pool, or already allocated to another peer is not an error: the
+// caller receives a different address and keeps using it.
 func (p *addressPool) Allocate(preferred string) (string, error) {
-	if preferred != "" {
-		return p.allocatePreferred(preferred)
+	if address, ok := p.takePreferred(preferred); ok {
+		return address, nil
 	}
+	return p.allocateAny()
+}
 
+// takePreferred marks preferred as allocated when it is an unused host
+// address of this pool.
+func (p *addressPool) takePreferred(preferred string) (string, bool) {
+	if preferred == "" {
+		return "", false
+	}
+	parsed, err := netip.ParseAddr(preferred)
+	if err != nil || !parsed.Is4() {
+		return "", false
+	}
+	raw := parsed.As4()
+	if !p.usable(binary.BigEndian.Uint32(raw[:])) {
+		return "", false
+	}
+	address := parsed.String()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.active[address]; ok {
+		return "", false
+	}
+	p.active[address] = struct{}{}
+	return address, true
+}
+
+func (p *addressPool) allocateAny() (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -80,27 +107,6 @@ func (p *addressPool) Allocate(preferred string) (string, error) {
 		return address, nil
 	}
 	return "", fmt.Errorf("%w: no available addresses in %s", errPoolExhausted, p.CIDR())
-}
-
-func (p *addressPool) allocatePreferred(preferred string) (string, error) {
-	parsed, err := netip.ParseAddr(preferred)
-	if err != nil || !parsed.Is4() {
-		return "", fmt.Errorf("%w: preferred address %q is not IPv4", errAddressOutOfPool, preferred)
-	}
-	raw := parsed.As4()
-	value := binary.BigEndian.Uint32(raw[:])
-	if !p.network.Contains(net.IP(raw[:])) || !p.usable(value) {
-		return "", fmt.Errorf("%w: preferred address %q is not an allocatable host in %s", errAddressOutOfPool, preferred, p.CIDR())
-	}
-
-	address := parsed.String()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if _, ok := p.active[address]; ok {
-		return "", fmt.Errorf("%w: preferred address %s is already allocated", errAddressConflict, address)
-	}
-	p.active[address] = struct{}{}
-	return address, nil
 }
 
 func (p *addressPool) usable(value uint32) bool {

@@ -184,7 +184,7 @@ log-level: info
 
 ```yaml
 listen-addr: 127.0.0.1:56788  # 只监听环回，经由 sshd 认证的转发连接可达
-peer-address-pool: 198.18.0.0/16 # 客户端虚拟 IPv4 地址池
+peer-address-pool: 198.19.0.0/16 # 客户端虚拟 IPv4 地址池
 log-level: info
 ```
 
@@ -280,7 +280,7 @@ a warning.
 Peer sharing is **enabled by default** (`peer-sharing: true`). After the normal
 VPN connection starts, each participating client automatically registers once
 and receives one unique virtual IPv4 address. The default server pool is
-`198.18.0.0/16` and can be changed with the server's `peer-address-pool`
+`198.19.0.0/16` and can be changed with the server's `peer-address-pool`
 setting. The CLI logs the assigned address; Android shows it as **Local peer
 address** with a copy action.
 
@@ -291,6 +291,21 @@ mapped or rewritten: a service on `127.0.0.1:8080` is accessed as
 no per-service or per-port registration. Only that client's own
 `127.0.0.1` services are exposed—this feature does **not** provide access to its
 LAN, and it opens no public listening port.
+
+Peer addresses are managed like DHCP leases. A client asks for the address it
+used last and normally gets it back. If another peer holds that address, or it
+is outside the pool, the server allocates a different free address and the
+client keeps using the new one. When a client reconnects before the server has
+released its previous session, the server checks whether the old session still
+answers; if it does not, the address is handed over within a few seconds
+instead of rejecting the client as a duplicate. If the old session still
+answers, the reconnecting client is rejected with `duplicate_client` and can
+use the reset peer address action to register again.
+
+Each lease lasts five minutes and is renewed by the client halfway through. If
+the server never confirms a renewal before the lease expires, the app reports
+“peer address lease expired” and stops using the address. The VPN connection
+itself is not affected. Reconnect, or reset the peer address, to recover.
 
 **Trust model:** clients connected to the same server trust one another. Every
 such client can access every TCP/UDP loopback port on a client with sharing
@@ -311,7 +326,7 @@ but still receives the same snapshots and can access sharing peers.
 The CLI applies only complete, validated snapshots. It installs one exact `/32`
 host route for each online peer, excludes its own address, and removes that
 peer's route when the next snapshot omits it. It never installs
-`198.18.0.0/16` (or another whole-pool route), and `--extra-cidr` is not needed.
+`198.19.0.0/16` (or another whole-pool route), and `--extra-cidr` is not needed.
 The client-side `peer-address-pool` YAML key and `--peer-address-pool` flag have
 been removed; only the server's setting remains, for address allocation. Custom
 server pools therefore need no duplicate client configuration, including on
@@ -334,9 +349,10 @@ peer host routes. The profile's sharing switch still controls only whether local
 loopback services are exposed.
 
 The client saves its stable identity and preferred address per SSH server and
-requests the same address after reconnecting or a server restart. An address
-that is occupied or outside the configured pool is rejected rather than silently
-changed. Use `--reset-peer-lease` on the CLI to reset that server's client
+requests the same address after reconnecting or a server restart. If that
+address is already held by another peer or is outside the configured pool, the
+server assigns a different free address instead. The pool itself is still
+validated when the server starts. Use `--reset-peer-lease` on the CLI to reset that server's client
 identity and request a fresh address. On Android, **Reset peer address** clears
 the profile's preferred address and reconnects to request a new one. The server
 itself does not persist leases.
@@ -345,7 +361,7 @@ Peer addresses are IPv4-only in this version. A client accessing a peer must use
 `stack: ipv4` or `stack: dual`; IPv6-only mode cannot access peer services. The
 built-in PAC proxies the default pool. A custom PAC, on both CLI and Android,
 must return `PROXY` for the server's configured peer pool (for example, an
-`isInNet` rule for `198.18.0.0/255.255.0.0`); a `DIRECT` rule for that pool
+`isInNet` rule for `198.19.0.0/255.255.0.0`); a `DIRECT` rule for that pool
 bypasses the tunnel and breaks peer access even though the CLI's exact `/32`
 route is present.
 

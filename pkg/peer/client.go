@@ -8,6 +8,7 @@ import (
 	"net"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -36,6 +37,19 @@ var controlStreamHook func(*lifecycle.Actor, net.Conn) error
 // deterministic client identity and preferred-address registration attempts.
 var registerRequestHook func(*RegisterRequest)
 
+// Lease timings. Variables so tests can shorten them.
+var (
+	// leaseHelloTimeout bounds the wait for a server's lease_ack. An older
+	// server discards lease_hello and never answers.
+	leaseHelloTimeout = 5 * time.Second
+	leaseRenewTimeout = 10 * time.Second
+	leaseRenewRetry   = 30 * time.Second
+	// leaseDuration converts the server's whole-second lease time.
+	leaseDuration = func(seconds int) time.Duration { return time.Duration(seconds) * time.Second }
+	// leaseRenewDelay is the wait before the first renewal of a lease.
+	leaseRenewDelay = func(ttl time.Duration) time.Duration { return ttl / 2 }
+)
+
 // Options configures the peer snapshot subscription and optional localhost
 // reverse flows. A nonempty RouteDevice creates a Client-owned route manager.
 type Options struct {
@@ -47,15 +61,19 @@ type Options struct {
 	OnUpdate         func(Status)
 }
 
-// Status reports the single terminal result of a registration attempt.
+// Status reports the result of a registration attempt. A client publishes it
+// once per registration, and once more if the registration's lease later
+// expires: Err is then a *PeerError with Code "lease_expired". Closing the
+// client publishes nothing.
 type Status struct {
 	Address string
 	Pool    string
 	Err     error
 }
 
-// Client supervises one registration, its snapshot reader, optional reverse
-// Accept, and all reverse flows. The Engine owns session. Client closes it only
+// Client supervises one registration, its snapshot reader, the lease worker
+// that keeps the registration's lease renewed, optional reverse Accept, and all
+// reverse flows. The Engine owns session. Client closes it only
 // to interrupt an actually pending Open when registration is canceled or times
 // out. Client exclusively owns its PeerRouteManager, when configured.
 type Client struct {
@@ -67,6 +85,16 @@ type Client struct {
 	registrationResult chan registrationResult
 	acceptDone         chan struct{}
 	snapshotDone       chan error
+
+	// controlWriteMu serializes writes to the control stream: the snapshot
+	// reader answers probes while the lease worker sends hello and renew.
+	controlWriteMu sync.Mutex
+	// leaseMessages carries the server's lease replies from the snapshot
+	// reader to the lease worker.
+	leaseMessages chan LeaseMessage
+	// leaseLost stops route updates once the lease expired: the server
+	// releases the address and no later snapshot may re-add peer routes.
+	leaseLost atomic.Bool
 
 	mu        sync.Mutex
 	closing   bool
@@ -86,6 +114,7 @@ func newClient(ctx context.Context, session *yamux.Session, options Options) *Cl
 		session: session, options: options,
 		registrationResult: make(chan registrationResult, 1), acceptDone: make(chan struct{}),
 		snapshotDone: make(chan error, 1), streams: make(map[net.Conn]struct{}),
+		leaseMessages: make(chan LeaseMessage, 8),
 	}
 	if options.RouteDevice != "" {
 		client.routes = newPeerRouteManager(options.RouteDevice)
@@ -128,6 +157,9 @@ func (c *Client) run(ctx context.Context, actor *lifecycle.Actor) error {
 			}
 			snapshotDone = c.snapshotDone
 			if c.options.Enabled {
+				if !actor.Go("peer-lease", func(ctx context.Context) { c.runLease(ctx, result.control) }) {
+					return net.ErrClosed
+				}
 				if !actor.Go("peer-accept", func(ctx context.Context) { c.accept(ctx, actor) }) {
 					return net.ErrClosed
 				}
@@ -332,11 +364,17 @@ func (c *Client) readSnapshots(ctx context.Context, control net.Conn) (result er
 	var previous *PeerSnapshot
 	for {
 		var chunk PeerSnapshot
-		if err := ReadControlMessage(control, &chunk); err != nil {
+		var lease LeaseMessage
+		isLease, err := ReadLeaseOrSnapshot(control, &lease, &chunk)
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return fmt.Errorf("%w: %w", ErrPeerSubscription, err)
+		}
+		if isLease {
+			c.handleLeaseMessage(control, lease)
+			continue
 		}
 		if err := ValidateSnapshotChunk(previous, chunk); err != nil {
 			if ctx.Err() != nil {
@@ -355,19 +393,158 @@ func (c *Client) readSnapshots(ctx context.Context, control net.Conn) (result er
 		if !chunk.Complete {
 			continue
 		}
-		if c.routes != nil {
+		if c.routes != nil && !c.leaseLost.Load() {
 			// The route manager retains its own copy; do not expose the accumulator
 			// that the next snapshot will reuse. Ordinary add/delete errors are
 			// logged by the manager and retried without interrupting the VPN.
-			if err := c.routes.Reconcile(append([]string(nil), previous.Addresses...)); err != nil {
-				var panicErr *lifecycle.PanicError
-				if errors.As(err, &panicErr) {
+			if err := c.reconcileRoutes(previous.Addresses); err != nil {
+				return err
+			}
+			// The lease can expire between the check above and the Reconcile
+			// call, and the lease worker's revocation can then be applied first.
+			// Revoke once more so no peer route outlives the lease.
+			if c.leaseLost.Load() {
+				if err := c.reconcileRoutes(nil); err != nil {
 					return err
 				}
 			}
 		}
 		previous = nil
 	}
+}
+
+// reconcileRoutes applies one complete snapshot. Ordinary add/delete errors
+// are logged and retried by the route manager; only a route actor panic is
+// returned, as the peer terminal cause.
+func (c *Client) reconcileRoutes(addresses []string) error {
+	if err := c.routes.Reconcile(append([]string(nil), addresses...)); err != nil {
+		var panicErr *lifecycle.PanicError
+		if errors.As(err, &panicErr) {
+			return err
+		}
+	}
+	return nil
+}
+
+// handleLeaseMessage is called by the snapshot reader for each typed message.
+// Probes are answered at once, from the goroutine that is already reading the
+// stream. Replies for the lease worker are passed on without blocking the
+// reader: a worker that has given up never waits for another reply.
+func (c *Client) handleLeaseMessage(control net.Conn, message LeaseMessage) {
+	switch message.Type {
+	case LeaseProbe:
+		message.Type = LeaseProbeAck
+		// A failed write means the stream is broken; the reader fails on its own.
+		_ = c.writeControl(control, message)
+	case LeaseAck, LeaseRenewAck:
+		select {
+		case c.leaseMessages <- message:
+		default:
+		}
+	}
+}
+
+// writeControl serializes writes to the control stream.
+func (c *Client) writeControl(control net.Conn, message LeaseMessage) error {
+	c.controlWriteMu.Lock()
+	defer c.controlWriteMu.Unlock()
+	return WriteControlMessage(control, message)
+}
+
+// runLease negotiates lease support and then keeps the registration's lease
+// alive. A server that does not answer lease_hello is an older server and
+// nothing more is sent. A lease that expires without a renewal is reported as
+// a peer failure; the VPN session is left running. Cancelling the worker is not
+// a lease failure and reports nothing.
+func (c *Client) runLease(ctx context.Context, control net.Conn) {
+	if err := c.writeControl(control, LeaseMessage{Type: LeaseHello}); err != nil {
+		return
+	}
+	ack, ok := c.awaitLease(ctx, leaseHelloTimeout)
+	if !ok || ack.Type != LeaseAck {
+		return
+	}
+	for {
+		ttl := leaseDuration(ack.LeaseTTLSeconds)
+		if ttl <= 0 {
+			return
+		}
+		expiresAt := time.Now().Add(ttl)
+		if !c.sleepUntil(ctx, leaseRenewDelay(ttl)) {
+			return
+		}
+		renewID := ack.RenewID + 1
+		renewed := false
+		for !renewed {
+			if err := c.writeControl(control, LeaseMessage{Type: LeaseRenew, RenewID: renewID}); err != nil {
+				return
+			}
+			reply, ok := c.awaitLease(ctx, leaseRenewTimeout)
+			if ctx.Err() != nil {
+				// The worker was cancelled because the client is closing. That is
+				// administrative, not a renewal the server failed to confirm.
+				return
+			}
+			if ok && reply.Type == LeaseRenewAck && reply.RenewID == renewID {
+				ack, renewed = reply, true
+				continue
+			}
+			// No answer is not a failure yet: retry until the lease expires.
+			if !time.Now().Add(leaseRenewRetry).Before(expiresAt) {
+				c.expireLease()
+				return
+			}
+			if !c.sleepUntil(ctx, leaseRenewRetry) {
+				return
+			}
+		}
+	}
+}
+
+// awaitLease waits for the worker's next lease reply.
+func (c *Client) awaitLease(ctx context.Context, timeout time.Duration) (LeaseMessage, bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case message := <-c.leaseMessages:
+		return message, true
+	case <-timer.C:
+		return LeaseMessage{}, false
+	case <-ctx.Done():
+		return LeaseMessage{}, false
+	}
+}
+
+func (c *Client) sleepUntil(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// expireLease reports a lease that was never renewed and revokes the routes
+// derived from the peer snapshots. The session is untouched: this is a peer
+// failure, like a rejected registration, not a tunnel failure.
+func (c *Client) expireLease() {
+	c.leaseLost.Store(true)
+	leaseErr := &PeerError{
+		Code: "lease_expired", Message: "peer address lease expired: the server did not confirm a renewal",
+	}
+	if c.routes != nil {
+		// Ordinary route errors are logged by the route manager. A route
+		// actor panic is reported together with the lease failure.
+		if err := c.routes.Reconcile(nil); err != nil {
+			var panicErr *lifecycle.PanicError
+			if errors.As(err, &panicErr) {
+				leaseErr.Message = err.Error()
+			}
+		}
+	}
+	c.update(Status{Err: leaseErr})
 }
 
 func (c *Client) accept(ctx context.Context, actor *lifecycle.Actor) {
@@ -456,7 +633,7 @@ func (c *Client) Done() <-chan struct{} { return c.actor.Done() }
 func (c *Client) Wait() error { return c.actor.Wait() }
 
 // Close synchronously closes owned streams, joins registration, snapshot,
-// Accept and reverse workers, then closes the route manager. It is idempotent
+// lease, Accept and reverse workers, then closes the route manager. It is idempotent
 // and safe for concurrent callers. If Open is still pending, Close also closes
 // session to release that operation; otherwise session remains open and usable
 // by its owner.

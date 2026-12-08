@@ -68,6 +68,26 @@ type PeerSnapshot struct {
 	Complete  bool     `json:"complete"`
 }
 
+// LeaseMessage is a typed message exchanged on the registration control
+// stream after a successful registration. Address snapshots carry no Type;
+// every lease message does, which is how a reader tells the two kinds apart.
+type LeaseMessage struct {
+	Type            string `json:"type"`
+	ProbeID         uint64 `json:"probe_id,omitempty"`
+	RenewID         uint64 `json:"renew_id,omitempty"`
+	LeaseTTLSeconds int    `json:"lease_ttl_seconds,omitempty"`
+}
+
+// Lease message types.
+const (
+	LeaseHello    = "lease_hello"
+	LeaseAck      = "lease_ack"
+	LeaseProbe    = "probe"
+	LeaseProbeAck = "probe_ack"
+	LeaseRenew    = "renew"
+	LeaseRenewAck = "renew_ack"
+)
+
 // SplitSnapshot validates and sorts a defensive copy of addresses, then splits
 // it into ordered chunks. An empty snapshot produces one complete empty chunk.
 func SplitSnapshot(revision uint64, addresses []string) ([]PeerSnapshot, error) {
@@ -174,24 +194,30 @@ func WriteControlMessage(w io.Writer, message any) error {
 	return nil
 }
 
-// ReadControlMessage reads one bounded length-prefixed JSON value. Unknown
-// fields and trailing JSON values are rejected.
-func ReadControlMessage(r io.Reader, message any) error {
+// ReadControlFrame reads one bounded length-prefixed control message payload
+// without decoding it.
+func ReadControlFrame(r io.Reader) ([]byte, error) {
 	var length [2]byte
 	if _, err := io.ReadFull(r, length[:]); err != nil {
-		return fmt.Errorf("read control message length: %w", err)
+		return nil, fmt.Errorf("read control message length: %w", err)
 	}
 	size := int(binary.BigEndian.Uint16(length[:]))
 	if size == 0 {
-		return fmt.Errorf("control message must not be empty")
+		return nil, fmt.Errorf("control message must not be empty")
 	}
 	if size > MaxControlMessage {
-		return fmt.Errorf("control message length %d exceeds maximum %d", size, MaxControlMessage)
+		return nil, fmt.Errorf("control message length %d exceeds maximum %d", size, MaxControlMessage)
 	}
 	payload := make([]byte, size)
 	if _, err := io.ReadFull(r, payload); err != nil {
-		return fmt.Errorf("read control message body: %w", err)
+		return nil, fmt.Errorf("read control message body: %w", err)
 	}
+	return payload, nil
+}
+
+// DecodeControlMessage strictly decodes one control message payload. Unknown
+// fields and trailing JSON values are rejected.
+func DecodeControlMessage(payload []byte, message any) error {
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(message); err != nil {
@@ -205,4 +231,31 @@ func ReadControlMessage(r io.Reader, message any) error {
 		return fmt.Errorf("decode control message trailing data: %w", err)
 	}
 	return nil
+}
+
+// ReadControlMessage reads one bounded length-prefixed JSON value. Unknown
+// fields and trailing JSON values are rejected.
+func ReadControlMessage(r io.Reader, message any) error {
+	payload, err := ReadControlFrame(r)
+	if err != nil {
+		return err
+	}
+	return DecodeControlMessage(payload, message)
+}
+
+// ReadLeaseOrSnapshot reads one control message. A message with a "type"
+// field is decoded as a lease message and reported with isLease true. Any
+// other message is decoded strictly as an address snapshot.
+func ReadLeaseOrSnapshot(r io.Reader, lease *LeaseMessage, snapshot *PeerSnapshot) (isLease bool, err error) {
+	payload, err := ReadControlFrame(r)
+	if err != nil {
+		return false, err
+	}
+	var header struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(payload, &header) == nil && header.Type != "" {
+		return true, DecodeControlMessage(payload, lease)
+	}
+	return false, DecodeControlMessage(payload, snapshot)
 }

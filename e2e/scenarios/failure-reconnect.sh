@@ -4,14 +4,14 @@
 source e2e/lib/network.sh || return 1
 source e2e/lib/faults.sh || return 1
 
-SCENARIOS=("bad_auth" "host_key_change" "auto_install" "sshd_restart" "network_disconnect" "netem_delay_loss" "control_interruption" "data_interruption" "peer_restart" "permanent_no_retry")
+SCENARIOS=("bad_auth" "host_key_change" "auto_install" "sshd_restart" "network_disconnect" "netem_delay_loss" "control_interruption" "data_interruption" "peer_restart" "peer_stale_lease" "permanent_no_retry")
 
 COMPOSE_FILE=e2e/smoke-compose.yml
 export COMPOSE_FILE
 TARGET_HTTP=172.28.2.100
 TARGET_UDP=172.28.2.101
 TARGET_HALF_CLOSE=172.28.2.102
-PEER_POOL=198.18.0.0/16
+PEER_POOL=198.19.0.0/16
 
 client_pid() {
     local service=$1 output rc
@@ -533,6 +533,43 @@ scenario_peer_restart() {
     stop_client client || return $?
     stop_client client-b || return $?
     printf 'peer_restart: restarted peer reused %s; routes and existing HTTP/UDP services recovered\n' "$a"
+}
+
+# A client reconnects while the server still holds its previous session. The
+# server probes the old session, gets no answer, and hands the lease over, so
+# the client keeps its address instead of being rejected as a duplicate.
+scenario_peer_stale_lease() {
+    compose_up sshd client client-b || return $?
+    start_client client ipv4 --ssh-addr 172.28.1.2:22 --peer-sharing=true || return $?
+    start_client client-b ipv4 --peer-sharing=true || return $?
+    local a b_device pid
+    a=$(assigned_address client) || return $?
+    b_device=$(tun_device client-b) || return $?
+    pid=$(client_pid client) || return $?
+
+    # Same fault as network_disconnect: the client's session is black-holed
+    # on the server side and the client reconnects over a new one.
+    fault_network_disconnect sshd tunnelnet 172.28.1.2 || return $?
+    wait_log_count client 'reconnecting:' 1 120 || return $?
+    fault_network_reconnect sshd tunnelnet || return $?
+
+    # assigned_address returns the last address line in the log. Until the
+    # reconnected client has registered again, that is still the line written
+    # before the disconnect, so wait for a second one before reading it.
+    wait_log_count client '本机虚拟内网地址' 2 240 || return $?
+    local address
+    address=$(assigned_address client) || return $?
+    [ "$address" = "$a" ] || { printf 'reconnected peer got %s, want its previous address %s\n' "$address" "$a" >&2; return 1; }
+    if compose exec -T client grep -q 'duplicate_client' /tmp/sship.log 2>/dev/null; then
+        printf 'reconnected peer was rejected as duplicate_client\n' >&2
+        return 1
+    fi
+    assert_client_pid client "$pid" || return $?
+    wait_peer_routes client-b "$b_device" "$a" 80 || return $?
+    fault_network_connected sshd tunnelnet 172.28.1.2 || return $?
+    stop_client client || return $?
+    stop_client client-b || return $?
+    printf 'peer_stale_lease: reconnected peer kept %s while its old session was stale\n' "$a"
 }
 
 scenario_permanent_no_retry() {

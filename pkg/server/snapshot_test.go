@@ -156,6 +156,53 @@ func TestSnapshotWriterCoalescesPendingSnapshots(t *testing.T) {
 	}
 }
 
+func TestSnapshotWriterWritesQueuedMessagesOldestFirst(t *testing.T) {
+	conn := newGatedWriteConn()
+	writer := newSnapshotWriter(context.Background(), conn)
+	// The last two are offered back to back while the first write is blocked.
+	messages := []peer.LeaseMessage{
+		{Type: peer.LeaseProbe, ProbeID: 1},
+		{Type: peer.LeaseRenewAck, RenewID: 4, LeaseTTLSeconds: 60},
+		{Type: peer.LeaseProbe, ProbeID: 2},
+	}
+	if !writer.OfferMessage(messages[0]) {
+		t.Fatal("first OfferMessage rejected")
+	}
+	conn.waitWriteStarted(t)
+	for _, message := range messages[1:] {
+		if !writer.OfferMessage(message) {
+			t.Fatal("OfferMessage rejected while a write was blocked")
+		}
+	}
+
+	conn.releaseWrite()
+	conn.waitWrites(t, len(messages))
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+
+	conn.mu.Lock()
+	stream := bytes.Join(conn.writes, nil)
+	conn.mu.Unlock()
+	reader := bytes.NewReader(stream)
+	var written []peer.LeaseMessage
+	for reader.Len() > 0 {
+		var lease peer.LeaseMessage
+		if err := peer.ReadControlMessage(reader, &lease); err != nil {
+			t.Fatalf("decode lease message %d: %v", len(written), err)
+		}
+		written = append(written, lease)
+	}
+	if len(written) != len(messages) {
+		t.Fatalf("written messages = %v, want all %d in offer order", written, len(messages))
+	}
+	for i, message := range messages {
+		if written[i] != message {
+			t.Fatalf("message %d = %#v, want %#v", i, written[i], message)
+		}
+	}
+}
+
 func TestSnapshotWriterPropagatesFailures(t *testing.T) {
 	t.Run("malformed snapshot", func(t *testing.T) {
 		conn := newSnapshotTestConn()

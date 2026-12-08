@@ -99,6 +99,11 @@ class SshipVpnServiceTest {
     }
 
     @Test
+    fun `an expired lease offers reset`() {
+        assertTrue(resettablePeerError("lease_expired: peer address lease expired: the server did not confirm a renewal"))
+    }
+
+    @Test
     fun `closed control stream explains compatibility instead of offering reset`() {
         val reason = peerErrorGuidance("decode control message: EOF")
 

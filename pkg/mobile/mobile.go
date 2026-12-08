@@ -316,8 +316,10 @@ func (e *Engine) Start(fd int32, mtu int32, l EventListener) error {
 				e.peerAddress.Store(status.Address)
 				log.Infof("local peer address: %s", status.Address)
 			}
-			// peer.Client publishes exactly one terminal registration result. The
-			// buffered handoff never holds up its supervised worker.
+			// peer.Client publishes the registration result here and, if the
+			// registration's lease later expires, one more status. The events
+			// actor drains this channel while the engine runs, so the buffered
+			// handoff does not hold up its supervised worker.
 			peerUpdates <- status
 		}
 	}
