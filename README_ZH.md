@@ -78,14 +78,73 @@ Android App 则通过每个配置的 **"Auto-install server if absent"** 开关�
 
 ```shell
 ➜  sship version
-SSHIP: CLI
-    Version: v1.1.0
+SSHVPN: CLI
+    Version: v1.3.0+202612071530
+    Release: v1.3.0
     Branch: HEAD
     Git commit: 459082458113b828a5d73c718be42631699b44b2
-    Built time: 2026-11-30 15:25:26
+    Built time: 2026-12-07 15:30:00
     Built OS/Arch: linux/amd64
     Built Go version: go1.26
 ```
+
+`Version` 是完整构建版本：release tag 加上该 release 的 UTC 构建时间
+（`vX.Y.Z+YYYYMMDDhhmm`）。同一个 release 的所有产物（CLI 压缩包与
+Android APK）携带相同的完整版本。`Release` 是单独的 tag，
+`--install-server` 用它选择要安装的 server 版本。
+
+### 检查兼容性并升级客户端
+
+**兼容性以 `X.Y` 为准。** 客户端与服务端的主、次版本号相同即兼容，修订号和
+构建时间可以不同。`v1.3.0` 与 `v1.3.9` 兼容，`v1.3.0` 与 `v1.4.0` 不兼容。
+每次连接时客户端都会与所连的服务端比较版本，不兼容时记录一条警告日志；
+该检查不会阻断连接，也不会下载或安装任何东西。没有正式版本号的构建（例如
+开发构建）无法比较，因此会跳过比较并报告服务端版本未知，而不会记录警告。
+
+要显式查看结论，传入与 `sship client` 相同的 SSH 参数：
+
+```shell
+➜  sship version --check --ssh-addr root@203.0.113.10:22 --ssh-keyfile ~/.ssh/id_rsa
+Client: v1.3.0+202612071530
+Server: v1.3.2+202612051000
+Compatible
+```
+
+服务端不兼容时会给出双方的 `X.Y` 版本：
+
+```text
+Incompatible: major/minor versions differ (1.3 vs 1.2)
+Upgrade the client and server to compatible versions.
+```
+
+`--check` 只是通过 SSH 在服务端执行 `sship version`：不建立隧道，也不会
+安装、修改或重启服务端。退出码为 `0` 表示兼容，`1` 表示明确不兼容，`2` 表示
+无法判断（SSH 连接失败，或任一端没有正式版本，例如开发构建）。
+
+升级客户端请在本地电脑上执行 `sship upgrade`：
+
+```shell
+➜  sship upgrade --dry-run
+Current: v1.3.0+202612071530
+Target: v1.3.1+202612081000
+Asset: sship_v1.3.1_linux_amd64.zip
+
+➜  sship upgrade
+Upgraded v1.3.0+202612071530 to v1.3.1+202612081000
+```
+
+- 目标默认是最新的官方稳定版，也可以用 `--version vX.Y.Z` 指定；预发布版
+  永远不会被选中。
+- `--dry-run` 只打印升级计划，不下载任何文件。
+- `upgrade` 读取该 release 的 `release-metadata.json`，下载对应
+  操作系统/架构的压缩包，只有当其 SHA-256 与元数据一致时才会安装。缺少
+  版本号、或缺少所需产物哈希的元数据被视为不完整，会被拒绝。
+- 目标版本不比当前版本新时什么也不做，因此 `upgrade` 永远不会降级。安装
+  失败时会恢复原来的可执行文件并报告错误。升级后需重启 `sship` 才会运行
+  新版本。
+- 升级只替换本地可执行文件：**`sship upgrade` 不会修改远端服务端。** 要升级
+  服务端，请在服务端主机上执行 `sship upgrade`，然后重启 `sship server`。
+  次版本升级（`X.Y` 中的 `Y` 变化）后，两端都需要升级。
 
 ## 配置文件
 
@@ -136,6 +195,9 @@ log-level: info
 只需 `--port`（默认 `56788`），即 server 的环回监听端口，两端必须一致。
 v1.1.0 起隧道协议也发生变化（yamux + 协议字节 + 显式 UDP 分帧），因此
 **客户端与服务端必须同版本**；旧版客户端配旧版服务端仍可用，但不能与新版混用。
+"同版本"指 `X.Y` 相同：任意 `v1.3.z` 客户端都可与任意 `v1.3.z` 服务端配合
+使用。可用 `sship version --check` 比较客户端与其服务端（见
+[检查兼容性并升级客户端](#检查兼容性并升级客户端)）。
 
 ### CLI 故障行为
 
@@ -337,6 +399,28 @@ SSH 密码和导入的私钥保存在 App 私有存储中，而不是硬件支�
 真机发布验证请按
 [Android 冒烟检查清单](docs/android-smoke-checklist.md)执行。
 
+### 手动更新 App
+
+在 **Connect** 页面点击 **Check for app updates**。App 会把自身版本与最新的
+官方稳定版比较：已是最新时提示 "You are up to date"，否则弹出
+**Update available** 对话框，显示当前版本与目标版本。点击
+**Download and install** 继续，或点击 **Not now** 保留当前版本。
+
+更新包在交给 Android 之前会先校验：APK 下载到 App 私有缓存，其 SHA-256
+必须与 release 的 `release-metadata.json` 一致，签名证书也必须与已安装的
+App 一致。任何一项不符的文件都会被删除，绝不会交给安装器。由于签名必须
+一致，通过官方签名 release 之外的来源安装的 App 无法以这种方式自更新。
+
+安装仍然经由 Android 系统安装器：App 会提示安装会中断 VPN 连接，随后由
+Android 请求你确认。首次使用时，Android 要求你在设置中允许 **sship** 安装
+未知来源应用；允许后回到 App 点击 **Install update**。如果取消，或安装器
+无法启动，当前 App 保持不变，已下载的文件会被删除。
+
+**App 更新只替换 App 本身，绝不会升级远端服务端。** App 的版本号是
+release tag 加构建时间（`<tag>+<UTC 构建时间>`），例如
+`v1.3.0+202612071530`；服务端自动安装与之前一样只使用其中的 tag
+（`v1.3.0`）。
+
 ### 构建并签名 release APK
 
 贡献者需要 Go 1.26、Java 17、Gradle 8.12，以及带 NDK 的 Android SDK。
@@ -368,7 +452,9 @@ CI 签名需要配置以下四个仓库 secrets：`ANDROID_KEYSTORE`（base64 �
 密钥库）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和
 `ANDROID_KEY_PASSWORD`。存在密钥库 secret 时，Android workflow 会签名。
 发布上传 workflow 将已签名的 APK 命名为 `sship-app_<tag>.apk`；未配置签名
-secrets 时，它会记录提示并跳过上传，不会发布无法安装的未签名产物。
+secrets 时，它会记录提示并跳过上传，不会发布无法安装的未签名产物。由于
+`release-metadata.json` 必须包含该 APK 和全部 CLI 压缩包，这样的 release 不会
+有 `release-metadata.json`，更新端会将其报告为不可用。
 
 ## 安全性
 

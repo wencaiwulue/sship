@@ -98,3 +98,16 @@ jobs:
         with:
           name: sship-apk
           path: android/app/build/outputs/apk/**/*.apk
+
+      # The release workflow stamps versionName with <tag>+<timestamp>; build
+      # once more with such a value to prove the override reaches the APK. The
+      # APK is only inspected: it is not uploaded.
+      - name: Verify full versionName override
+        run: |
+          FULL_VERSION=v9.9.9+202612071530
+          gradle -p android assembleRelease \
+            -PversionNameOverride="$FULL_VERSION" \
+            -PversionCodeOverride="${{ github.run_number }}"
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' -print -quit)
+          AAPT=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)
+          "$AAPT" dump badging "$APK" | grep -q "versionName='$FULL_VERSION'"

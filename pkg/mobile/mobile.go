@@ -31,6 +31,7 @@ import (
 	"github.com/wencaiwulue/sship/pkg/peer"
 	"github.com/wencaiwulue/sship/pkg/ssh"
 	"github.com/wencaiwulue/sship/pkg/tun"
+	"github.com/wencaiwulue/sship/pkg/update"
 )
 
 // MobileConfig is the app-facing config (plain fields only, for gomobile).
@@ -53,6 +54,9 @@ type MobileConfig struct {
 	InstallServer bool
 	// Version selects the matching server release for InstallServer.
 	Version string
+	// AppVersion is the full client version (vX.Y.Z+YYYYMMDDhhmm), used only
+	// to report client/server compatibility. It never selects a release.
+	AppVersion string
 	// MTU is the gVisor link MTU (0 → 1500). Set it to the same value the
 	// app gave VpnService.Builder.setMtu: frames larger than the device MTU are
 	// dropped silently by the kernel. The TUN device MTU itself is the
@@ -101,9 +105,11 @@ type Engine struct {
 	eng    coreEngine
 	config engine.Config
 
-	fingerprintMu      sync.RWMutex
-	hostKeyFingerprint string
-	remoteIPv6         bool
+	fingerprintMu       sync.RWMutex
+	hostKeyFingerprint  string
+	remoteIPv6          bool
+	serverVersion       string
+	serverCompatibility update.Compatibility
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -161,6 +167,10 @@ func (e *Engine) Prepare(cfg *MobileConfig, p SocketProtector) (string, error) {
 		Port: int(cfg.Port),
 		// 0 or negative → the engine's 1500 default (engine.Prepare).
 		MTU: int(cfg.MTU),
+		// InstallServer installs the release tag; compatibility reporting
+		// compares against the full app version.
+		Version:       cfg.Version,
+		ClientVersion: cfg.AppVersion,
 	}
 	e.peerConfigMu.Lock()
 	e.peerOptions = peer.Options{
@@ -181,6 +191,8 @@ func (e *Engine) Prepare(cfg *MobileConfig, p SocketProtector) (string, error) {
 	}
 	e.fingerprintMu.Lock()
 	e.remoteIPv6 = info.RemoteIPv6
+	e.serverVersion = info.ServerVersion
+	e.serverCompatibility = info.ServerCompatibility
 	e.fingerprintMu.Unlock()
 	return androidDNSServers(info.DNSServers)
 }
@@ -214,6 +226,30 @@ func (e *Engine) RemoteIPv6() bool {
 	e.fingerprintMu.RLock()
 	defer e.fingerprintMu.RUnlock()
 	return e.remoteIPv6
+}
+
+// ServerVersion returns the server release Prepare observed ("vX.Y.Z"), or
+// "" when the server did not report one. It is informational only.
+func (e *Engine) ServerVersion() string {
+	e.fingerprintMu.RLock()
+	defer e.fingerprintMu.RUnlock()
+	return e.serverVersion
+}
+
+// ServerCompatibility reports "compatible", "incompatible" or "unknown" for
+// the server Prepare reached. The result is informational: an incompatible
+// or unknown server never blocks the VPN session.
+func (e *Engine) ServerCompatibility() string {
+	e.fingerprintMu.RLock()
+	defer e.fingerprintMu.RUnlock()
+	switch e.serverCompatibility {
+	case update.Compatible:
+		return "compatible"
+	case update.Incompatible:
+		return "incompatible"
+	default:
+		return "unknown"
+	}
 }
 
 // PeerAddress returns the latest successfully assigned peer address. It is

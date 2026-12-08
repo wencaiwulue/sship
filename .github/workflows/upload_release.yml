@@ -9,6 +9,9 @@ on:
       tag:
         description: 'latest tag'
         required: true
+      buildTimestamp:
+        description: 'UTC build timestamp (YYYYMMDDhhmm) shared by every asset; release.yml generates it'
+        required: true
 
 jobs:
   build:
@@ -45,8 +48,10 @@ jobs:
           check-latest: true
 
       - name: Build sship
+        # BUILD_TIMESTAMP overrides the Makefile's own clock so every matrix
+        # leg stamps the same full version (vX.Y.Z+YYYYMMDDhhmm).
         run: |
-          make sship-${{ matrix.os }}-${{ matrix.arch }}
+          make sship-${{ matrix.os }}-${{ matrix.arch }} BUILD_TIMESTAMP=${{ github.event.inputs.buildTimestamp }}
           SUFFIX=""
           if [ "${{ matrix.os }}" = "windows" ]; then
             SUFFIX=".exe"
@@ -54,6 +59,32 @@ jobs:
 
           shasum -a 256 ./bin/sship${SUFFIX} | awk '{print $1}' > checksums.txt
           zip -r sship_${{ github.event.inputs.tag }}_${{ matrix.os }}_${{ matrix.arch }}.zip ./bin/sship${SUFFIX} LICENSE README.md README_ZH.md checksums.txt
+          shasum -a 256 sship_${{ github.event.inputs.tag }}_${{ matrix.os }}_${{ matrix.arch }}.zip | awk '{print $1}' > sship_${{ github.event.inputs.tag }}_${{ matrix.os }}_${{ matrix.arch }}.zip.sha256
+
+      # The stamp only counts if the binary reports it: executing the built
+      # binary must print exactly `Version: <tag>+<timestamp>`. Only the linux
+      # amd64 and 386 binaries run on the ubuntu runner; the other legs are
+      # checked against the FullVersion ldflag Go embedded in the binary.
+      - name: Verify binary version
+        run: |
+          SUFFIX=""
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            SUFFIX=".exe"
+          fi
+          EXPECTED="Version: ${{ github.event.inputs.tag }}+${{ github.event.inputs.buildTimestamp }}"
+          case "${{ matrix.os }}/${{ matrix.arch }}" in
+            linux/amd64|linux/386)
+              ACTUAL=$(./bin/sship${SUFFIX} version | sed -nE 's/^[[:space:]]*Version:[[:space:]]*(.*)$/Version: \1/p')
+              ;;
+            *)
+              ACTUAL=$(go version -m ./bin/sship${SUFFIX} | sed -nE 's/^[[:space:]]*build[[:space:]].*-ldflags=.*cmds\.FullVersion=([^ "]*).*/Version: \1/p')
+              ;;
+          esac
+          echo "binary reports: $ACTUAL"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::${{ matrix.os }}/${{ matrix.arch }} binary reports '$ACTUAL', expected '$EXPECTED'"
+            exit 1
+          fi
 
       - name: Upload Release Asset
         # gh release upload replaces the archived actions/upload-release-asset@v1
@@ -65,6 +96,15 @@ jobs:
           gh release upload "${{ github.event.inputs.tag }}" \
             sship_${{ github.event.inputs.tag }}_${{ matrix.os }}_${{ matrix.arch }}.zip \
             --clobber
+
+      # The archive hash feeds release-metadata.json; the metadata job
+      # collects one artifact per asset.
+      - name: Upload asset hash
+        uses: actions/upload-artifact@v4
+        with:
+          name: hash-${{ matrix.os }}-${{ matrix.arch }}
+          path: sship_${{ github.event.inputs.tag }}_${{ matrix.os }}_${{ matrix.arch }}.zip.sha256
+          if-no-files-found: error
 
   android-apk:
     name: Build and upload Android APK
@@ -133,23 +173,34 @@ jobs:
             exit 1
           fi
           gradle -p android assembleRelease \
-            -PversionNameOverride="${{ github.event.inputs.tag }}" \
+            -PversionNameOverride="${{ github.event.inputs.tag }}+${{ github.event.inputs.buildTimestamp }}" \
             -PversionCodeOverride="${{ github.run_number }}"
           APK=$(find android/app/build/outputs/apk/release -name '*.apk' -print -quit)
           AAPT=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)
           "$AAPT" dump badging "$APK" | grep -q "versionCode='${{ github.run_number }}'"
-          "$AAPT" dump badging "$APK" | grep -q "versionName='${{ github.event.inputs.tag }}'"
+          "$AAPT" dump badging "$APK" | grep -q "versionName='${{ github.event.inputs.tag }}+${{ github.event.inputs.buildTimestamp }}'"
 
       - name: Prepare signed release asset
         if: steps.keystore.outputs.signed == 'true'
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk \
             "sship-app_${{ github.event.inputs.tag }}.apk"
+          shasum -a 256 "sship-app_${{ github.event.inputs.tag }}.apk" | awk '{print $1}' > "sship-app_${{ github.event.inputs.tag }}.apk.sha256"
+
+      # Only a signed APK is uploaded, so only its hash reaches the metadata;
+      # without it the metadata job fails and publishes nothing.
+      - name: Upload asset hash
+        if: steps.keystore.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hash-apk
+          path: sship-app_${{ github.event.inputs.tag }}.apk.sha256
+          if-no-files-found: error
 
       - name: Skip unsigned APK upload
         if: steps.keystore.outputs.signed != 'true'
         run: |
-          echo "::notice::ANDROID_KEYSTORE is not configured; app-release-unsigned.apk is not installable. Skipping Android release upload."
+          echo "::notice::ANDROID_KEYSTORE is not configured; app-release-unsigned.apk is not installable. Skipping Android release upload; the metadata job will fail and publish no release-metadata.json."
 
       - name: Upload signed APK to release
         if: steps.keystore.outputs.signed == 'true'
@@ -159,3 +210,52 @@ jobs:
           gh release upload "${{ github.event.inputs.tag }}" \
             "sship-app_${{ github.event.inputs.tag }}.apk" \
             --clobber
+
+  # Runs only after every asset job succeeded, and only when the signed APK
+  # and all nine CLI archives have a hash, so release-metadata.json is never
+  # published from partial state.
+  metadata:
+    name: Publish release metadata
+    needs: [build, android-apk]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag }}
+
+      - name: Download asset hashes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hash-*
+          merge-multiple: true
+          path: hashes
+
+      # Every asset of the release is required: metadata that lacks the APK
+      # or any CLI archive is rejected before release-metadata.json is written.
+      - name: Generate release metadata
+        run: |
+          python3 scripts/release-metadata.py \
+            --tag "${{ github.event.inputs.tag }}" \
+            --build-timestamp "${{ github.event.inputs.buildTimestamp }}" \
+            --hashes-dir hashes \
+            --require "sship-app_${{ github.event.inputs.tag }}.apk" \
+            --require "sship_${{ github.event.inputs.tag }}_darwin_amd64.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_darwin_arm64.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_windows_amd64.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_windows_arm64.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_windows_386.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_linux_amd64.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_linux_386.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_linux_arm64.zip" \
+            --require "sship_${{ github.event.inputs.tag }}_android_arm64.zip" \
+            --output release-metadata.json
+          cat release-metadata.json
+
+      - name: Upload release metadata
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.inputs.tag }}" release-metadata.json --clobber

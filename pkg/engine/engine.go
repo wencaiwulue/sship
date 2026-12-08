@@ -16,6 +16,7 @@ import (
 	"github.com/wencaiwulue/sship/pkg/netstack"
 	"github.com/wencaiwulue/sship/pkg/peer"
 	"github.com/wencaiwulue/sship/pkg/ssh"
+	"github.com/wencaiwulue/sship/pkg/update"
 )
 
 // Config is the engine-level config: everything the data plane needs,
@@ -32,6 +33,11 @@ type Config struct {
 	// Version is the client version used to pick the matching server release
 	// ("latest" resolves to the newest tag). Only used with InstallServer.
 	Version string
+	// ClientVersion is the full client version (vX.Y.Z+YYYYMMDDhhmm) used only
+	// for compatibility reporting. It never selects a release to install. An
+	// empty or informal value ("latest", "dev") skips the server version
+	// check and leaves the compatibility unknown.
+	ClientVersion string
 }
 
 // ErrTunnelClosed marks an established transport interruption. The CLI treats
@@ -58,10 +64,16 @@ var (
 	newRouter  = NewRouter
 	// probeV6 is a test seam for the IPv6 connectivity probe.
 	probeV6 = probeRemoteIPv6
+	// serverVersionProbe is a test seam for the informational server version
+	// check run on the startup SSH connection.
+	serverVersionProbe serverVersionProbeFunc = update.CheckServerVersion
 	// startE2EDataFaultWatcher is nil in ordinary builds. The e2e build attaches
 	// its signal watcher to this Engine actor so Close cancels and joins it.
 	startE2EDataFaultWatcher func(*lifecycle.Actor) bool
 )
+
+// serverVersionProbeFunc is the signature of update.CheckServerVersion.
+type serverVersionProbeFunc func(context.Context, *gossh.Client, string) (update.ServerStatus, error)
 
 type prepareCommand struct {
 	ctx       context.Context

@@ -18,6 +18,7 @@ import (
 
 	core "github.com/wencaiwulue/sship/pkg/engine"
 	"github.com/wencaiwulue/sship/pkg/peer"
+	"github.com/wencaiwulue/sship/pkg/update"
 )
 
 func TestRingBuffer(t *testing.T) {
@@ -642,7 +643,10 @@ func newMobileTestPublicKey(t *testing.T) gossh.PublicKey {
 // fakeCoreEngine isolates the mobile wrapper's lifecycle decisions from the
 // real network.
 type fakeCoreEngine struct {
-	config       core.Config
+	config core.Config
+	// info, when non-nil, is the snapshot Prepare returns; nil keeps the
+	// default IPv4+IPv6 answer the lifecycle tests were written against.
+	info         *core.Info
 	prepared     bool
 	started      bool
 	closed       bool
@@ -664,6 +668,9 @@ func (f *fakeCoreEngine) Prepare(_ context.Context, cfg core.Config, _ core.Sock
 		return core.Info{}, f.duplicateErr
 	}
 	f.prepared = true
+	if f.info != nil {
+		return *f.info, nil
+	}
 	return core.Info{DNSServers: []string{"1.1.1.1"}, RemoteIPv6: true}, nil
 }
 
@@ -706,6 +713,54 @@ func (f *fakeCoreEngine) Close() error {
 		close(f.done)
 	})
 	return nil
+}
+
+func TestPrepareExposesServerCompatibility(t *testing.T) {
+	coreEngine := &fakeCoreEngine{done: make(chan struct{}), info: &core.Info{
+		DNSServers: []string{"1.1.1.1"}, ServerVersion: "v1.2.3", ServerCompatibility: update.Incompatible,
+	}}
+	engine := NewEngine()
+	engine.eng = coreEngine
+	t.Cleanup(func() { _ = engine.Stop() })
+	if _, err := engine.Prepare(&MobileConfig{Addr: "test.invalid:22", User: "u", Password: "p", AppVersion: "v1.3.0"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if engine.ServerVersion() != "v1.2.3" || engine.ServerCompatibility() != "incompatible" {
+		t.Fatalf("server version=%q compatibility=%q", engine.ServerVersion(), engine.ServerCompatibility())
+	}
+}
+
+func TestPrepareKeepsReleaseTagAndAppVersionSeparate(t *testing.T) {
+	coreEngine := &fakeCoreEngine{done: make(chan struct{})}
+	e := NewEngine()
+	e.eng = coreEngine
+	t.Cleanup(func() { _ = e.Stop() })
+	cfg := &MobileConfig{
+		Addr: "test.invalid:22", User: "u", Password: "p",
+		Version: "v1.3.0", AppVersion: "v1.3.0+202612070900",
+	}
+	if _, err := e.Prepare(cfg, nil); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	// Auto-install keeps the release tag; compatibility reporting uses the
+	// full version. Neither value may be swapped into the other's role.
+	if got := coreEngine.config.Version; got != "v1.3.0" {
+		t.Fatalf("engine Config.Version = %q, want the release tag", got)
+	}
+	if got := coreEngine.config.ClientVersion; got != "v1.3.0+202612070900" {
+		t.Fatalf("engine Config.ClientVersion = %q, want the full app version", got)
+	}
+}
+
+func TestServerCompatibilityDefaultsToUnknown(t *testing.T) {
+	e := NewEngine()
+	t.Cleanup(func() { _ = e.Stop() })
+	if got := e.ServerVersion(); got != "" {
+		t.Fatalf("ServerVersion before Prepare = %q, want empty", got)
+	}
+	if got := e.ServerCompatibility(); got != "unknown" {
+		t.Fatalf("ServerCompatibility before Prepare = %q, want unknown", got)
+	}
 }
 
 func TestDuplicatePrepareKeepsOriginalSessionUsable(t *testing.T) {

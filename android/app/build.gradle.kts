@@ -47,7 +47,12 @@ android {
         }
     }
 
-    buildFeatures { compose = true }
+    // buildConfig: the service reads VERSION_NAME for server compatibility
+    // reporting and release selection.
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     testOptions { unitTests.isIncludeAndroidResources = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

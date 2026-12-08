@@ -81,14 +81,80 @@ Download from GitHub release
 
 ```shell
 ➜  sship version
-SSHIP: CLI
-    Version: v1.1.0
+SSHVPN: CLI
+    Version: v1.3.0+202612071530
+    Release: v1.3.0
     Branch: HEAD
     Git commit: 459082458113b828a5d73c718be42631699b44b2
-    Built time: 2026-11-30 15:25:26
+    Built time: 2026-12-07 15:30:00
     Built OS/Arch: linux/amd64
     Built Go version: go1.26
 ```
+
+`Version` is the full build version: the release tag followed by the UTC
+build time of the release (`vX.Y.Z+YYYYMMDDhhmm`). All assets of one release
+(the CLI archives and the Android APK) carry the same full version. `Release`
+is the tag alone, which `--install-server` uses to pick a server release.
+
+### Check compatibility and upgrade the client
+
+**Compatibility follows `X.Y`.** A client and a server share a protocol when
+their major and minor versions match; the patch level and the build time may
+differ. `v1.3.0` and `v1.3.9` are compatible, `v1.3.0` and `v1.4.0` are not.
+Each connect compares the client with the server it reaches and logs a
+warning when they are incompatible. It never blocks the connection and never
+downloads or installs anything. A build without a formal version (such as a
+development build) cannot be compared, so it skips the comparison and reports
+the server as unknown instead of logging a warning.
+
+To ask for the verdict explicitly, pass the same SSH flags as `sship client`:
+
+```shell
+➜  sship version --check --ssh-addr root@203.0.113.10:22 --ssh-keyfile ~/.ssh/id_rsa
+Client: v1.3.0+202612071530
+Server: v1.3.2+202612051000
+Compatible
+```
+
+An incompatible server is reported with the two `X.Y` versions:
+
+```text
+Incompatible: major/minor versions differ (1.3 vs 1.2)
+Upgrade the client and server to compatible versions.
+```
+
+`--check` only runs `sship version` on the server over SSH: no tunnel is
+created and the server is not installed, changed or restarted. Its exit code
+is `0` for compatible versions, `1` for a known incompatibility and `2` when
+the result is unknown (the SSH connection failed, or either side reports no
+formal version, such as a development build).
+
+To upgrade the client, run `sship upgrade` on the local computer:
+
+```shell
+➜  sship upgrade --dry-run
+Current: v1.3.0+202612071530
+Target: v1.3.1+202612081000
+Asset: sship_v1.3.1_linux_amd64.zip
+
+➜  sship upgrade
+Upgraded v1.3.0+202612071530 to v1.3.1+202612081000
+```
+
+- The target is the newest official stable release, or the release given by
+  `--version vX.Y.Z`. Pre-releases are never selected.
+- `--dry-run` prints the upgrade plan and downloads nothing.
+- `upgrade` reads `release-metadata.json` from the release, downloads the
+  archive for this OS/architecture and installs it only when its SHA-256
+  matches the metadata. Metadata without a version or without the hash of the
+  required asset is treated as incomplete and refused.
+- A target that is not newer than the running version changes nothing, so
+  `upgrade` never downgrades. If the install fails, the previous executable
+  is restored and the error is reported. Restart `sship` to run the new version.
+- Only the local executable is replaced: **`sship upgrade` never changes the
+  remote server.** To upgrade the server, run `sship upgrade` on the server
+  host and restart `sship server`. After a minor upgrade (the `Y` in `X.Y`
+  changes), upgrade both sides.
 
 ## Configuration
 
@@ -141,7 +207,10 @@ multiplexed channel, so there is only `--port` (default `56788`), which is the
 server's loopback listen port and must match on both ends. The tunnel protocol
 also changed with v1.1.0 (yamux + protocol byte + explicit UDP framing), so
 **the client and the server must be the same version**; an old client works
-with an old server, but not with a new one.
+with an old server, but not with a new one. "Same" means the same `X.Y`: any
+`v1.3.z` client works with any `v1.3.z` server. Use
+`sship version --check` to compare a client with its server (see
+[Check compatibility and upgrade the client](#check-compatibility-and-upgrade-the-client)).
 
 ### CLI failure behavior
 
@@ -384,6 +453,33 @@ mechanisms.
 For release validation on a real device, follow the
 [Android smoke checklist](docs/android-smoke-checklist.md).
 
+### Update the app
+
+On the **Connect** screen, tap **Check for app updates**. The app compares its
+version with the newest official stable release and reports "You are up to
+date" or opens an **Update available** dialog with the installed and target
+version. Tap **Download and install** to continue, or **Not now** to keep the
+current version.
+
+The update is verified before Android sees it: the APK is downloaded into the
+app's private cache, its SHA-256 must match the release's
+`release-metadata.json`, and its signing certificate must match the installed
+app. A file that fails either check is deleted and never offered to the
+installer. Because the signature must match, an app installed from any source
+other than the official signed release cannot update itself this way.
+
+Installing still goes through the Android system installer: the app warns
+that the install interrupts the VPN connection, and Android asks for your
+confirmation. The first time, Android requires you to allow **sship** to
+install unknown apps in Settings; tap **Install update** afterwards. If you
+cancel, or the installer cannot start, the current app is unchanged and the
+downloaded file is removed.
+
+**The app update only replaces the app. It never upgrades the remote server.**
+The app's version is the release tag plus the build time
+(`<tag>+<UTC build time>`), e.g. `v1.3.0+202612071530`; the server
+auto-install uses the tag part (`v1.3.0`) as before.
+
 ### Build and sign a release APK
 
 Contributors need Go 1.26, Java 17, Gradle 8.12, and an Android SDK with NDK.
@@ -418,7 +514,9 @@ For CI signing, configure these four repository secrets: `ANDROID_KEYSTORE`
 and `ANDROID_KEY_PASSWORD`. The Android workflow signs when the keystore secret
 is present. The release-upload workflow names a signed APK
 `sship-app_<tag>.apk`; if signing secrets are absent, it logs a notice and skips
-the upload rather than shipping an unsigned, non-installable artifact.
+the upload rather than shipping an unsigned, non-installable artifact. Because
+`release-metadata.json` must list the APK and every CLI archive, that release
+then gets no `release-metadata.json` and the updaters report it as unavailable.
 
 ## Security
 
