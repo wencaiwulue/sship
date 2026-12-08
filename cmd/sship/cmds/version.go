@@ -52,10 +52,16 @@ func fullClientVersion() string {
 	return Version
 }
 
+// printOut writes a formatted message to the command's output stream. A failed
+// write to command output is not actionable, so the error is ignored.
+func printOut(out io.Writer, format string, args ...any) {
+	_, _ = fmt.Fprintf(out, format, args...)
+}
+
 // versionUnknown prints a check that could not classify the server and
 // returns the error main maps to exit 2.
 func versionUnknown(out io.Writer, clientVersion string, err error) error {
-	fmt.Fprintf(out, "Client: %s\nServer: \nUnknown: %v\n", clientVersion, err)
+	printOut(out, "Client: %s\nServer: \nUnknown: %v\n", clientVersion, err)
 	return fmt.Errorf("%w: %w", ErrUnknown, err)
 }
 
@@ -80,7 +86,7 @@ func CmdVersion() *cobra.Command {
 			out := cmd.OutOrStdout()
 			fullVersion := fullClientVersion()
 			if !check {
-				fmt.Fprintf(out, "SSHVPN: CLI\n    Version: %s\n    Release: %s\n    Branch: %s\n    Git commit: %s\n    Built time: %s\n    Built OS/Arch: %s\n    Built Go version: %s\n", fullVersion, Version, Branch, GitCommit, reformatDate(BuildTime), OsArch, runtime.Version())
+				printOut(out, "SSHVPN: CLI\n    Version: %s\n    Release: %s\n    Branch: %s\n    Git commit: %s\n    Built time: %s\n    Built OS/Arch: %s\n    Built Go version: %s\n", fullVersion, Version, Branch, GitCommit, reformatDate(BuildTime), OsArch, runtime.Version())
 				return nil
 			}
 			// The check only queries the server over SSH: no TUN, no VPN and
@@ -105,19 +111,19 @@ func CmdVersion() *cobra.Command {
 			}
 			defer client.Close()
 			status, err := versionProbe(ctx, client, fullVersion)
-			fmt.Fprintf(out, "Client: %s\nServer: %s\n", status.ClientVersion, status.ServerVersion)
+			printOut(out, "Client: %s\nServer: %s\n", status.ClientVersion, status.ServerVersion)
 			switch {
 			case err != nil:
-				fmt.Fprintf(out, "Unknown: %v\n", err)
+				printOut(out, "Unknown: %v\n", err)
 				return fmt.Errorf("%w: %w", ErrUnknown, err)
 			case status.Compatibility == update.Compatible:
-				fmt.Fprintln(out, "Compatible")
+				printOut(out, "Compatible\n")
 				return nil
 			case status.Compatibility == update.Incompatible:
-				fmt.Fprintf(out, "Incompatible: major/minor versions differ (%s vs %s)\nUpgrade the client and server to compatible versions.\n", update.MajorMinor(status.ClientVersion), update.MajorMinor(status.ServerVersion))
+				printOut(out, "Incompatible: major/minor versions differ (%s vs %s)\nUpgrade the client and server to compatible versions.\n", update.MajorMinor(status.ClientVersion), update.MajorMinor(status.ServerVersion))
 				return ErrIncompatible
 			default:
-				fmt.Fprintln(out, "Unknown: the server did not report a formal version")
+				printOut(out, "Unknown: the server did not report a formal version\n")
 				return ErrUnknown
 			}
 		},

@@ -29,7 +29,7 @@ func TestVersionCompatibility(t *testing.T) {
 func TestVersionOrderingUsesTimestampAfterSemver(t *testing.T) {
 	a := mustVersion(t, "v1.3.0+202612071530")
 	b := mustVersion(t, "v1.3.0+202612081530")
-	if !(a.Compare(b) < 0) {
+	if a.Compare(b) >= 0 {
 		t.Fatal("later timestamp must be newer")
 	}
 }

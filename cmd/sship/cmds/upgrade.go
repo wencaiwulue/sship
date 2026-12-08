@@ -54,7 +54,7 @@ Only the local executable is replaced; the remote server is never upgraded.`,
 					return err
 				}
 				if current.Compare(targetVersion) >= 0 {
-					fmt.Fprintf(out, "Current version %s is not older than target %s\n", current.Raw, targetVersion.Raw)
+					printOut(out, "Current version %s is not older than target %s\n", current.Raw, targetVersion.Raw)
 					return nil
 				}
 			}
@@ -70,7 +70,7 @@ Only the local executable is replaced; the remote server is never upgraded.`,
 			}
 			archiveURL := fmt.Sprintf("%s/%s/%s", client.DownloadBaseURL, metadata.Tag, asset)
 			if dryRun {
-				fmt.Fprintf(out, "Current: %s\nTarget: %s\nAsset: %s\n", fullVersion, metadata.Version, asset)
+				printOut(out, "Current: %s\nTarget: %s\nAsset: %s\n", fullVersion, metadata.Version, asset)
 				return nil
 			}
 			// The archive lands next to the executable so the installer's
@@ -87,7 +87,7 @@ Only the local executable is replaced; the remote server is never upgraded.`,
 			if err := installer.Install(archive, metadata.Version); err != nil {
 				return err
 			}
-			fmt.Fprintf(out, "Upgraded %s to %s\n", fullVersion, metadata.Version)
+			printOut(out, "Upgraded %s to %s\n", fullVersion, metadata.Version)
 			return nil
 		},
 	}

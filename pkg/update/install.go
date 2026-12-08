@@ -63,7 +63,7 @@ func (i *Installer) Install(archive, expectedVersion string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(temporaryDir)
+	defer func() { _ = os.RemoveAll(temporaryDir) }()
 	binaryName := releaseBinaryName(i.GOOS)
 	binaryPath, checksumPath, err := extractRelease(archive, temporaryDir, binaryName)
 	if err != nil {
