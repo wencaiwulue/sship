@@ -222,6 +222,14 @@ func TestPeerClientReportsExpiredLeaseWithoutEndingSession(t *testing.T) {
 	if !errors.As(status.Err, &peerErr) || peerErr.Code != "lease_expired" {
 		t.Fatalf("status after unanswered renewals = %+v; want lease_expired", status)
 	}
+	// An unanswered renewal is retried, with the same RenewID, until the lease
+	// expires. Both were written before the status was published; the fake
+	// server may still be forwarding them.
+	first := waitLeaseMessage(t, fixture)
+	second := waitLeaseMessage(t, fixture)
+	if first.Type != LeaseRenew || second.Type != LeaseRenew || first.RenewID != second.RenewID {
+		t.Fatalf("renewals before expiry = %#v, %#v; want two renew messages with the same RenewID", first, second)
+	}
 	// A lost lease disables the peer function only. The peer client and the
 	// tunnel session stay up, so the VPN keeps working.
 	select {
@@ -233,6 +241,46 @@ func TestPeerClientReportsExpiredLeaseWithoutEndingSession(t *testing.T) {
 	case <-fixture.clientSession.CloseChan():
 		t.Fatal("an expired lease closed the tunnel session")
 	default:
+	}
+}
+
+func TestPeerClientCloseDuringUnansweredRenewalReportsNoExpiredLease(t *testing.T) {
+	shortenClientLeaseTimings(t)
+	// A reply wait that outlasts the lease leaves the client waiting for the
+	// answer throughout the lease's last retry interval, where an unanswered
+	// renewal does expire it. shortenClientLeaseTimings restores these too.
+	leaseRenewTimeout, leaseRenewRetry = time.Second, 300*time.Millisecond
+	leaseDuration = func(int) time.Duration { return 600 * time.Millisecond }
+	fixture := newLeaseClientFixture(t)
+	if status := waitLeaseStatus(t, fixture); status.Err != nil {
+		t.Fatalf("registration status = %+v; want success", status)
+	}
+	if hello := waitLeaseMessage(t, fixture); hello.Type != LeaseHello {
+		t.Fatalf("first lease message = %#v, want lease_hello", hello)
+	}
+	writeLease(t, fixture.stream, LeaseMessage{Type: LeaseAck, LeaseTTLSeconds: 60})
+	if renew := waitLeaseMessage(t, fixture); renew.Type != LeaseRenew {
+		t.Fatalf("lease message after lease_ack = %#v, want lease_renew", renew)
+	}
+
+	// The reply never comes. Close while the client is still waiting for it,
+	// after the lease has entered its last retry interval.
+	time.Sleep(500 * time.Millisecond)
+	_ = fixture.client.Close()
+
+	// Close joins the lease worker, so every status has been published by now.
+	// Closing is administrative: a lease that was not renewed in time because
+	// the client went away has not expired.
+	for {
+		select {
+		case status := <-fixture.statuses:
+			var peerErr *PeerError
+			if errors.As(status.Err, &peerErr) && peerErr.Code == "lease_expired" {
+				t.Fatalf("closing the client reported an expired lease: %+v", status)
+			}
+		default:
+			return
+		}
 	}
 }
 

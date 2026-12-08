@@ -61,15 +61,19 @@ type Options struct {
 	OnUpdate         func(Status)
 }
 
-// Status reports the single terminal result of a registration attempt.
+// Status reports the result of a registration attempt. A client publishes it
+// once per registration, and once more if the registration's lease later
+// expires: Err is then a *PeerError with Code "lease_expired". Closing the
+// client publishes nothing.
 type Status struct {
 	Address string
 	Pool    string
 	Err     error
 }
 
-// Client supervises one registration, its snapshot reader, optional reverse
-// Accept, and all reverse flows. The Engine owns session. Client closes it only
+// Client supervises one registration, its snapshot reader, the lease worker
+// that keeps the registration's lease renewed, optional reverse Accept, and all
+// reverse flows. The Engine owns session. Client closes it only
 // to interrupt an actually pending Open when registration is canceled or times
 // out. Client exclusively owns its PeerRouteManager, when configured.
 type Client struct {
@@ -432,7 +436,8 @@ func (c *Client) writeControl(control net.Conn, message LeaseMessage) error {
 // runLease negotiates lease support and then keeps the registration's lease
 // alive. A server that does not answer lease_hello is an older server and
 // nothing more is sent. A lease that expires without a renewal is reported as
-// a peer failure; the VPN session is left running.
+// a peer failure; the VPN session is left running. Cancelling the worker is not
+// a lease failure and reports nothing.
 func (c *Client) runLease(ctx context.Context, control net.Conn) {
 	if err := c.writeControl(control, LeaseMessage{Type: LeaseHello}); err != nil {
 		return
@@ -457,6 +462,11 @@ func (c *Client) runLease(ctx context.Context, control net.Conn) {
 				return
 			}
 			reply, ok := c.awaitLease(ctx, leaseRenewTimeout)
+			if ctx.Err() != nil {
+				// The worker was cancelled because the client is closing. That is
+				// administrative, not a renewal the server failed to confirm.
+				return
+			}
 			if ok && reply.Type == LeaseRenewAck && reply.RenewID == renewID {
 				ack, renewed = reply, true
 				continue
@@ -605,7 +615,7 @@ func (c *Client) Done() <-chan struct{} { return c.actor.Done() }
 func (c *Client) Wait() error { return c.actor.Wait() }
 
 // Close synchronously closes owned streams, joins registration, snapshot,
-// Accept and reverse workers, then closes the route manager. It is idempotent
+// lease, Accept and reverse workers, then closes the route manager. It is idempotent
 // and safe for concurrent callers. If Open is still pending, Close also closes
 // session to release that operation; otherwise session remains open and usable
 // by its owner.
