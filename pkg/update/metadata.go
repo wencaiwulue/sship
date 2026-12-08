@@ -138,17 +138,27 @@ var (
 	validateMetadataURL = checkMetadataURL
 )
 
+// releaseStorageHosts are the GitHub hosts that serve release assets. A
+// download from github.com redirects to one of the storage hosts, so every
+// one of them must pass the same validation as the initial URL.
+var releaseStorageHosts = []string{
+	"github.com",
+	"objects.githubusercontent.com",
+	"objects-origin.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+}
+
 // ValidateDownloadURL permits only HTTPS URLs on official GitHub Release
 // storage, without embedded credentials.
 func ValidateDownloadURL(rawURL string) error {
-	return validateOfficialURL(rawURL, "github.com", "objects.githubusercontent.com")
+	return validateOfficialURL(rawURL, releaseStorageHosts...)
 }
 
 // checkMetadataURL permits only HTTPS URLs on official GitHub hosts, without
 // embedded credentials: the API that resolves the latest release, and the
 // release storage that serves release metadata.
 func checkMetadataURL(rawURL string) error {
-	return validateOfficialURL(rawURL, "api.github.com", "github.com", "objects.githubusercontent.com")
+	return validateOfficialURL(rawURL, append([]string{"api.github.com"}, releaseStorageHosts...)...)
 }
 
 func validateOfficialURL(rawURL string, hosts ...string) error {

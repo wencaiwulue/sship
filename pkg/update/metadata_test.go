@@ -279,6 +279,9 @@ func TestValidateDownloadURL(t *testing.T) {
 	for _, rawURL := range []string{
 		"https://github.com/wencaiwulue/sship/releases/download/v1.3.0/sship_v1.3.0_linux_amd64.zip",
 		"https://objects.githubusercontent.com/example?sig=abc",
+		// GitHub redirects a release asset download to one of these hosts.
+		"https://release-assets.githubusercontent.com/github-production-release-asset/489345838/example?sp=r&sv=2018-11-09&sig=abc",
+		"https://objects-origin.githubusercontent.com/example?sig=abc",
 	} {
 		if err := ValidateDownloadURL(rawURL); err != nil {
 			t.Errorf("%s must be allowed: %v", rawURL, err)
@@ -288,6 +291,7 @@ func TestValidateDownloadURL(t *testing.T) {
 		"http://github.com/wencaiwulue/sship/releases/download/v1.3.0/a.zip",
 		"https://evil.example.com/a.zip",
 		"https://github.com.evil.example.com/a.zip",
+		"https://release-assets.githubusercontent.com.evil.example.com/a.zip",
 		"https://user:pass@github.com/a.zip",
 		"https://api.github.com/repos/wencaiwulue/sship/releases/latest",
 		"https://127.0.0.1/a.zip",
@@ -304,6 +308,7 @@ func TestCheckMetadataURL(t *testing.T) {
 		"https://api.github.com/repos/wencaiwulue/sship/releases/latest",
 		"https://github.com/wencaiwulue/sship/releases/download/v1.3.0/release-metadata.json",
 		"https://objects.githubusercontent.com/example",
+		"https://release-assets.githubusercontent.com/github-production-release-asset/489345838/example?sp=r&sv=2018-11-09&sig=abc",
 	} {
 		if err := checkMetadataURL(rawURL); err != nil {
 			t.Errorf("%s must be allowed: %v", rawURL, err)
