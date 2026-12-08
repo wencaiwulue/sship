@@ -29,14 +29,26 @@ type transportActor struct {
 
 func (t *transportActor) Close() error {
 	t.once.Do(func() {
-		if t.session != nil {
-			t.err = errors.Join(t.err, t.session.Close())
-		}
-		if t.sshClient != nil {
-			t.err = errors.Join(t.err, t.sshClient.Close())
-		}
+		t.err = errors.Join(t.err, closeTunnel(t.sshClient, t.session))
 	})
 	return t.err
+}
+
+// closeTunnel tears down an SSH tunnel: the SSH connection first, then the
+// yamux session. Closing the session sends a channel close, which needs the
+// channel's write lock. A write stuck on a connection whose peer stopped
+// acknowledging holds that lock, so a session-first Close would never
+// return and a user's Disconnect would wait on it forever. Closing the SSH
+// connection releases the stuck writer and ends the session with it.
+func closeTunnel(sshClient *gossh.Client, session *yamux.Session) error {
+	var err error
+	if sshClient != nil {
+		err = sshClient.Close()
+	}
+	if session != nil {
+		err = errors.Join(err, session.Close())
+	}
+	return err
 }
 
 type preparedTransport struct {
@@ -63,12 +75,7 @@ func prepareTransport(ctx context.Context, cfg Config, protector SocketProtector
 		if err == nil {
 			return
 		}
-		if session != nil {
-			err = errors.Join(err, session.Close())
-		}
-		if client != nil {
-			err = errors.Join(err, client.Close())
-		}
+		err = errors.Join(err, closeTunnel(client, session))
 	}()
 
 	if cfg.Mode != "" && cfg.Mode != string(config.ProxyTypeGlobal) && cfg.Mode != string(config.ProxyTypePAC) {

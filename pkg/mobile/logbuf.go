@@ -31,11 +31,14 @@ func ringCapacity() int {
 	return len(ring.buf)
 }
 
-// addLogToRing appends one timestamped entry to the ring buffer.
+// addLogToRing appends one timestamped entry to the ring buffer. The stamp is
+// UTC with its date (RFC 3339): a session left connected overnight produces
+// entries from more than one day, and reports from users in other time zones
+// are compared against server logs.
 func addLogToRing(line string) {
 	ringMu.Lock()
 	defer ringMu.Unlock()
-	entry := time.Now().Format("15:04:05 ") + line
+	entry := time.Now().UTC().Format(time.RFC3339) + " " + line
 	if ring.count < ringSize {
 		ring.buf[(ring.start+ring.count)%ringSize] = entry
 		ring.count++
