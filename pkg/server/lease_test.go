@@ -229,8 +229,13 @@ func TestRegistryKeepsLeaseThatAnswersProbe(t *testing.T) {
 			var lease peer.LeaseMessage
 			var snapshot peer.PeerSnapshot
 			isLease, err := peer.ReadLeaseOrSnapshot(live.peer, &lease, &snapshot)
-			if err != nil || !isLease {
+			if err != nil {
 				return
+			}
+			// The first snapshot may still be queued behind the lease_ack
+			// read above; only a closed stream ends the answering.
+			if !isLease {
+				continue
 			}
 			if lease.Type == peer.LeaseProbe {
 				_ = peer.WriteControlMessage(live.peer, peer.LeaseMessage{Type: peer.LeaseProbeAck, ProbeID: lease.ProbeID})
