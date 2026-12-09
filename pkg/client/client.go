@@ -73,6 +73,10 @@ func connectSession(ctx context.Context, cfg *config.ClientConfig, connectivity 
 	}
 	// The engine reports connectivity changes from its probe worker. The
 	// session loop below acts on them; a report is never waited for.
+	// A report is dropped only if two arrive before the loop consumes the
+	// first, which the 60 second probe interval rules out. A dropped healthy
+	// report would only delay the end of the repeated warning until the next
+	// change.
 	connectivityReports := make(chan bool, 1)
 	engineConfig.OnConnectivity = func(healthy bool) {
 		select {
@@ -164,11 +168,11 @@ func connectSession(ctx context.Context, cfg *config.ClientConfig, connectivity 
 				return errors.Join(errConnectivityReconnect, e.Close())
 			case connectivityWarn:
 				log.Warnf("connected to the server, but name resolution through the tunnel fails")
+				// The engine repeats itself only after a recovery, which
+				// stops the ticker, so it is always created here.
 				if warn == nil {
 					warn = time.NewTicker(connectivityWarnInterval)
 					warnTicks = warn.C
-				} else {
-					warn.Reset(connectivityWarnInterval)
 				}
 			case connectivityRecovered:
 				log.Infof("tunnel connectivity recovered")

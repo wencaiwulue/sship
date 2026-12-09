@@ -38,9 +38,11 @@ type Config struct {
 	// empty or informal value ("latest", "dev") skips the server version
 	// check and leaves the compatibility unknown.
 	ClientVersion string
-	// OnConnectivity reports, only on a change, whether name resolution
-	// through the tunnel works: false after three consecutive failed probes,
-	// true when a later probe succeeds. A nil callback starts no probe. The
+	// OnConnectivity reports whether name resolution through the tunnel
+	// works: true once on the first successful probe of a session, false
+	// after three consecutive failed probes, true again when a later probe
+	// succeeds. An unchanged state is not reported again. A nil callback
+	// starts no probe. The
 	// engine never ends the session because of it. The callback runs on the
 	// probe worker's goroutine: it must return promptly and must not call
 	// Close on this engine synchronously.

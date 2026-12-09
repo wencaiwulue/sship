@@ -58,9 +58,12 @@ var startConnectivityCheck = func(actor *lifecycle.Actor, session *yamux.Session
 	}
 }
 
-// runConnectivityCheck probes until ctx is done and reports state changes
-// through notify: false once after connectivityFailures consecutive failures,
-// true once when a later probe succeeds. It never touches the session.
+// runConnectivityCheck probes until ctx is done and reports through notify:
+// false once after connectivityFailures consecutive failures, true on the
+// first success after that, and true once on the first successful probe of
+// the run. That first report tells the owner that this session is healthy,
+// so it ends an outage that a reconnect fixed even when nobody reported a
+// recovery. It never touches the session.
 //
 // notify runs synchronously on the probe worker's goroutine, so a slow notify
 // delays the next probe. It must return promptly, and it must not call the
@@ -69,6 +72,7 @@ var startConnectivityCheck = func(actor *lifecycle.Actor, session *yamux.Session
 func runConnectivityCheck(ctx context.Context, session *yamux.Session, resolver string, notify func(bool), probe connectivityProbe) {
 	healthy := true
 	failures := 0
+	reported := false
 	timer := time.NewTimer(connectivityInitialDelay)
 	defer timer.Stop()
 	for {
@@ -82,14 +86,16 @@ func runConnectivityCheck(ctx context.Context, session *yamux.Session, resolver 
 		cancel()
 		if ok {
 			failures = 0
-			if !healthy {
+			if !healthy || !reported {
 				healthy = true
+				reported = true
 				notify(true)
 			}
 		} else {
 			failures++
 			if healthy && failures >= connectivityFailures {
 				healthy = false
+				reported = true
 				notify(false)
 			}
 		}

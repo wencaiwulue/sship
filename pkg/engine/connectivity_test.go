@@ -156,8 +156,9 @@ func TestProbeDNSTimesOutWithoutAnswer(t *testing.T) {
 	}
 }
 
-// The runner reports a change only, after exactly connectivityFailures
-// consecutive failures, and reports recovery on the first later success.
+// The runner reports the first successful probe once, an outage after exactly
+// connectivityFailures consecutive failures, and recovery on the first later
+// success. Nothing else is reported.
 func TestRunConnectivityCheckReportsStateChanges(t *testing.T) {
 	oldDelay, oldInterval, oldTimeout, oldFailures := connectivityInitialDelay, connectivityInterval, connectivityTimeout, connectivityFailures
 	connectivityInitialDelay, connectivityInterval, connectivityTimeout, connectivityFailures = 5*time.Millisecond, 5*time.Millisecond, time.Second, 3
@@ -192,7 +193,7 @@ func TestRunConnectivityCheckReportsStateChanges(t *testing.T) {
 		mu.Lock()
 		count := len(reports)
 		mu.Unlock()
-		if count == 2 || time.Now().After(deadline) {
+		if count == 3 || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -201,8 +202,63 @@ func TestRunConnectivityCheckReportsStateChanges(t *testing.T) {
 	<-done
 	mu.Lock()
 	defer mu.Unlock()
+	// Results: one success, two failures, one success (not an outage), then
+	// four failures (an outage), then successes only.
+	if len(reports) != 3 || !reports[0] || reports[1] || !reports[2] {
+		t.Fatalf("reports = %v, want a healthy report for the first successful probe, then one unhealthy, then one healthy report", reports)
+	}
+}
+
+// A session that starts with an outage reports nothing until it is confirmed:
+// the first successful probe comes after the outage, so it is the recovery and
+// the only healthy report.
+func TestRunConnectivityCheckReportsNoHealthyBeforeFirstOutage(t *testing.T) {
+	oldDelay, oldInterval, oldTimeout, oldFailures := connectivityInitialDelay, connectivityInterval, connectivityTimeout, connectivityFailures
+	connectivityInitialDelay, connectivityInterval, connectivityTimeout, connectivityFailures = 5*time.Millisecond, 5*time.Millisecond, time.Second, 3
+	t.Cleanup(func() {
+		connectivityInitialDelay, connectivityInterval, connectivityTimeout, connectivityFailures = oldDelay, oldInterval, oldTimeout, oldFailures
+	})
+	results := []bool{false, false, false, true}
+	var mu sync.Mutex
+	var reports []bool
+	probe := func(context.Context, *yamux.Session, string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(results) == 0 {
+			return true
+		}
+		next := results[0]
+		results = results[1:]
+		return next
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runConnectivityCheck(ctx, nil, "127.0.0.11", func(healthy bool) {
+			mu.Lock()
+			reports = append(reports, healthy)
+			mu.Unlock()
+		}, probe)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		count := len(reports)
+		mu.Unlock()
+		if count >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// More successful probes must not add a report.
+	time.Sleep(10 * connectivityInterval)
+	cancel()
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
 	if len(reports) != 2 || reports[0] || !reports[1] {
-		t.Fatalf("reports = %v, want one unhealthy then one healthy report", reports)
+		t.Fatalf("reports = %v, want exactly one unhealthy then one healthy report", reports)
 	}
 }
 
