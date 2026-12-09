@@ -43,7 +43,7 @@ type Config struct {
 	// true when a later probe succeeds. A nil callback starts no probe. The
 	// engine never ends the session because of it. The callback runs on the
 	// probe worker's goroutine: it must return promptly and must not call
-	// Close or Stop on this engine synchronously.
+	// Close on this engine synchronously.
 	OnConnectivity func(healthy bool)
 }
 

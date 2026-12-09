@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 	"github.com/miekg/dns"
+	log "github.com/sirupsen/logrus"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
@@ -48,11 +49,13 @@ func shouldStartConnectivityCheck(notify func(bool), dnsServers []string) bool {
 
 // startConnectivityCheck starts the probe as a supervised worker of the
 // engine's actor. It ends when the actor's context is cancelled and is joined
-// by the actor before Done closes.
-func startConnectivityCheck(actor *lifecycle.Actor, session *yamux.Session, resolver string, notify func(bool)) {
-	actor.Go("connectivity-check", func(ctx context.Context) {
+// by the actor before Done closes. A variable so a test can observe the handoff.
+var startConnectivityCheck = func(actor *lifecycle.Actor, session *yamux.Session, resolver string, notify func(bool)) {
+	if !actor.Go("connectivity-check", func(ctx context.Context) {
 		runConnectivityCheck(ctx, session, resolver, notify, probeDNS)
-	})
+	}) {
+		log.Debugf("connectivity check not started: engine is closing")
+	}
 }
 
 // runConnectivityCheck probes until ctx is done and reports state changes
@@ -61,7 +64,7 @@ func startConnectivityCheck(actor *lifecycle.Actor, session *yamux.Session, reso
 //
 // notify runs synchronously on the probe worker's goroutine, so a slow notify
 // delays the next probe. It must return promptly, and it must not call the
-// engine's Close or Stop synchronously: that would wait for this worker, which
+// engine's Close synchronously: that would wait for this worker, which
 // cannot finish while notify is running.
 func runConnectivityCheck(ctx context.Context, session *yamux.Session, resolver string, notify func(bool), probe connectivityProbe) {
 	healthy := true

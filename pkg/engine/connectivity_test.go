@@ -10,7 +10,10 @@ import (
 
 	"github.com/hashicorp/yamux"
 	"github.com/miekg/dns"
+	"go.uber.org/goleak"
+	gossh "golang.org/x/crypto/ssh"
 
+	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/netstack"
 )
 
@@ -205,9 +208,6 @@ func TestRunConnectivityCheckReportsStateChanges(t *testing.T) {
 
 // A nil callback means no probe: the runner must not be started.
 func TestConnectivityRunnerRequiresCallback(t *testing.T) {
-	oldDelay := connectivityInitialDelay
-	connectivityInitialDelay = time.Hour
-	t.Cleanup(func() { connectivityInitialDelay = oldDelay })
 	// shouldStartConnectivityCheck is the predicate the event loop uses.
 	if shouldStartConnectivityCheck(nil, nil) || shouldStartConnectivityCheck(nil, []string{"1.1.1.1"}) {
 		t.Fatal("a nil callback must not start the connectivity check")
@@ -218,6 +218,82 @@ func TestConnectivityRunnerRequiresCallback(t *testing.T) {
 	if shouldStartConnectivityCheck(func(bool) {}, nil) {
 		t.Fatal("without a resolver address there is nothing to probe")
 	}
+}
+
+// startEngineForConnectivity prepares an engine and starts it with one end of
+// a net.Pipe as the TUN, as TestDoneWaitsForBlockedFlow does. The tunnel is a
+// probeServer whose server side reads every probe and never answers.
+func startEngineForConnectivity(t *testing.T, cfg Config) *Engine {
+	t.Helper()
+	installSuccessfulPrepare(t)
+	server := newProbeServer(t, nil)
+	openTunnel = func(*gossh.Client, string) (*yamux.Session, error) {
+		return server.session, nil
+	}
+	tunConn, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = tunConn.Close()
+		_ = peer.Close()
+	})
+	e := New()
+	t.Cleanup(func() { _ = e.Close() })
+	if _, err := e.Prepare(context.Background(), cfg, nil); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := e.Start(Runtime{TUN: tunConn}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return e
+}
+
+// The engine starts the probe when the session reaches Running and the
+// callback was given, and starts nothing without a callback.
+func TestEngineStartsConnectivityCheckOnRunning(t *testing.T) {
+	oldDelay, oldInterval, oldTimeout := connectivityInitialDelay, connectivityInterval, connectivityTimeout
+	connectivityInitialDelay, connectivityInterval, connectivityTimeout = 10*time.Millisecond, 10*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() {
+		connectivityInitialDelay, connectivityInterval, connectivityTimeout = oldDelay, oldInterval, oldTimeout
+	})
+
+	t.Run("callback", func(t *testing.T) {
+		defer goleak.VerifyNone(t)
+		reports := make(chan bool, 4)
+		e := startEngineForConnectivity(t, Config{OnConnectivity: func(healthy bool) {
+			reports <- healthy
+		}})
+		// Three failed probes against a server that never answers.
+		select {
+		case healthy := <-reports:
+			if healthy {
+				t.Fatal("the probe reported a healthy tunnel although nothing answered")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the engine did not report the failed probes")
+		}
+		if err := e.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
+	t.Run("nil callback", func(t *testing.T) {
+		defer goleak.VerifyNone(t)
+		starts := make(chan string, 4)
+		oldStart := startConnectivityCheck
+		startConnectivityCheck = func(_ *lifecycle.Actor, _ *yamux.Session, resolver string, _ func(bool)) {
+			starts <- resolver
+		}
+		t.Cleanup(func() { startConnectivityCheck = oldStart })
+		e := startEngineForConnectivity(t, Config{})
+		time.Sleep(100 * time.Millisecond)
+		select {
+		case resolver := <-starts:
+			t.Fatalf("a nil callback started the connectivity check for %q", resolver)
+		default:
+		}
+		if err := e.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
 }
 
 func TestRunConnectivityCheckStopsWithCancel(t *testing.T) {
