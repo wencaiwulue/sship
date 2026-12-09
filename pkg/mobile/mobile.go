@@ -78,8 +78,10 @@ type SocketProtector interface {
 }
 
 // EventListener receives lifecycle callbacks on the Kotlin side. The
-// methods are invoked from a mobile-owned goroutine, so implementations
-// must be thread-safe (Kotlin side should hop to a main-thread handler).
+// lifecycle methods are invoked from a mobile-owned goroutine, so
+// implementations must be thread-safe (Kotlin side should hop to a
+// main-thread handler). OnConnectivity is different: it is invoked from
+// the engine's probe goroutine.
 type EventListener interface {
 	OnConnected()
 	OnDisconnected(reason string)

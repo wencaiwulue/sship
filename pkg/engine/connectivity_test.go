@@ -136,7 +136,22 @@ func TestProbeDNSThroughTunnel(t *testing.T) {
 			default:
 				t.Fatal("the probe sent no DNS query")
 			}
+			// One query, no retry: a second stream must not follow.
+			select {
+			case target := <-server.targets:
+				t.Fatalf("the probe opened a second stream to %q, want one stream per probe", target)
+			case <-time.After(50 * time.Millisecond):
+			}
 		})
+	}
+}
+
+// Without a session there is nothing to probe through.
+func TestProbeDNSWithoutSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if probeDNS(ctx, nil, "127.0.0.11") {
+		t.Fatal("a probe without a session reported success")
 	}
 }
 
@@ -274,12 +289,21 @@ func TestConnectivityRunnerRequiresCallback(t *testing.T) {
 	if shouldStartConnectivityCheck(func(bool) {}, nil) {
 		t.Fatal("without a resolver address there is nothing to probe")
 	}
+	// The probe asks the first resolver. One that is not an address would
+	// fail every probe and look like an outage that never ends.
+	if shouldStartConnectivityCheck(func(bool) {}, []string{"not-an-address", "1.1.1.1"}) {
+		t.Fatal("a first resolver that is not an address must not start the connectivity check")
+	}
+	if !shouldStartConnectivityCheck(func(bool) {}, []string{"1.1.1.1", "not-an-address"}) {
+		t.Fatal("only the first resolver is probed; a bad later entry must not stop the check")
+	}
 }
 
 // startEngineForConnectivity prepares an engine and starts it with one end of
 // a net.Pipe as the TUN, as TestDoneWaitsForBlockedFlow does. The tunnel is a
-// probeServer whose server side reads every probe and never answers.
-func startEngineForConnectivity(t *testing.T, cfg Config) *Engine {
+// probeServer whose server side reads every probe and never answers. It also
+// returns what Prepare learned about the server.
+func startEngineForConnectivity(t *testing.T, cfg Config) (*Engine, Info) {
 	t.Helper()
 	installSuccessfulPrepare(t)
 	server := newProbeServer(t, nil)
@@ -293,13 +317,14 @@ func startEngineForConnectivity(t *testing.T, cfg Config) *Engine {
 	})
 	e := New()
 	t.Cleanup(func() { _ = e.Close() })
-	if _, err := e.Prepare(context.Background(), cfg, nil); err != nil {
+	info, err := e.Prepare(context.Background(), cfg, nil)
+	if err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
 	if err := e.Start(Runtime{TUN: tunConn}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	return e
+	return e, info
 }
 
 // The engine starts the probe when the session reaches Running and the
@@ -312,9 +337,18 @@ func TestEngineStartsConnectivityCheckOnRunning(t *testing.T) {
 	})
 
 	t.Run("callback", func(t *testing.T) {
-		defer goleak.VerifyNone(t)
+		// Registered first, so it runs after the fixture cleanups below have
+		// closed the sessions and the engine.
+		t.Cleanup(func() { goleak.VerifyNone(t) })
+		resolvers := make(chan string, 1)
+		oldStart := startConnectivityCheck
+		startConnectivityCheck = func(actor *lifecycle.Actor, session *yamux.Session, resolver string, notify func(bool)) {
+			resolvers <- resolver
+			oldStart(actor, session, resolver, notify)
+		}
+		t.Cleanup(func() { startConnectivityCheck = oldStart })
 		reports := make(chan bool, 4)
-		e := startEngineForConnectivity(t, Config{OnConnectivity: func(healthy bool) {
+		e, info := startEngineForConnectivity(t, Config{OnConnectivity: func(healthy bool) {
 			reports <- healthy
 		}})
 		// Three failed probes against a server that never answers.
@@ -326,20 +360,31 @@ func TestEngineStartsConnectivityCheckOnRunning(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("the engine did not report the failed probes")
 		}
+		// The probe asks the first resolver of the prepared configuration.
+		select {
+		case resolver := <-resolvers:
+			if len(info.DNSServers) == 0 || resolver != info.DNSServers[0] {
+				t.Fatalf("the probe started with resolver %q, want the first DNS server %v", resolver, info.DNSServers)
+			}
+		default:
+			t.Fatal("the probe was not started")
+		}
 		if err := e.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
 	})
 
 	t.Run("nil callback", func(t *testing.T) {
-		defer goleak.VerifyNone(t)
+		// Registered first, so it runs after the fixture cleanups below have
+		// closed the sessions and the engine.
+		t.Cleanup(func() { goleak.VerifyNone(t) })
 		starts := make(chan string, 4)
 		oldStart := startConnectivityCheck
 		startConnectivityCheck = func(_ *lifecycle.Actor, _ *yamux.Session, resolver string, _ func(bool)) {
 			starts <- resolver
 		}
 		t.Cleanup(func() { startConnectivityCheck = oldStart })
-		e := startEngineForConnectivity(t, Config{})
+		e, _ := startEngineForConnectivity(t, Config{})
 		time.Sleep(100 * time.Millisecond)
 		select {
 		case resolver := <-starts:

@@ -9,6 +9,8 @@ SCENARIOS=("bad_auth" "host_key_change" "auto_install" "sshd_restart" "network_d
 COMPOSE_FILE=e2e/smoke-compose.yml
 export COMPOSE_FILE
 TARGET_HTTP=172.28.2.100
+# Static address of the dns-server service in e2e/smoke-compose.yml.
+DNS_FORWARDER=172.28.1.53
 TARGET_UDP=172.28.2.101
 TARGET_HALF_CLOSE=172.28.2.102
 PEER_POOL=198.19.0.0/16
@@ -592,7 +594,7 @@ scenario_connectivity_check() {
     # dns-server, so the scenario can switch name resolution off and on
     # without touching the tunnel or depending on external DNS.
     compose exec -T sshd sh -c 'printf "nameserver 127.0.0.1\n" > /etc/resolv.conf' || return $?
-    local forwarder='echo $$ > /tmp/e2e-dns-forwarder.pid; exec socat UDP4-RECVFROM:53,fork,bind=127.0.0.1 UDP4-SENDTO:172.28.1.53:53'
+    local forwarder="echo \$\$ > /tmp/e2e-dns-forwarder.pid; exec socat UDP4-RECVFROM:53,fork,bind=127.0.0.1 UDP4-SENDTO:$DNS_FORWARDER:53"
     compose exec -T -d sshd sh -c "$forwarder" || return $?
     SSHIP_E2E_CONNECTIVITY_INTERVAL_MS=300
     export SSHIP_E2E_CONNECTIVITY_INTERVAL_MS
@@ -609,7 +611,11 @@ scenario_connectivity_check() {
     # The outage continues: the client stays connected and warns, and never
     # reconnects a second time for it.
     sleep 3
-    count=$(compose exec -T client grep -c 'tunnel connectivity check failed; reconnecting' /tmp/sship.log) || return $?
+    count=$(compose exec -T client grep -c 'tunnel connectivity check failed; reconnecting' /tmp/sship.log)
+    if [ $? -ne 0 ]; then
+        printf 'client log has no reconnect line for the connectivity check; want exactly 1\n' >&2
+        return 1
+    fi
     [ "$count" = 1 ] || { printf 'client reconnected %s times for one outage, want 1\n' "$count" >&2; return 1; }
     wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' 10 || return $?
     assert_client_pid client "$pid" || return $?

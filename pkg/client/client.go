@@ -148,13 +148,8 @@ func connectSession(ctx context.Context, cfg *config.ClientConfig, connectivity 
 	}
 	log.Infof("sship is up, press ctrl-c to stop")
 	// The warning is repeated by this loop: the engine reports an outage once.
-	var warn *time.Ticker
-	var warnTicks <-chan time.Time
-	defer func() {
-		if warn != nil {
-			warn.Stop()
-		}
-	}()
+	monitor := newSessionConnectivity(connectivity)
+	defer monitor.stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -162,27 +157,19 @@ func connectSession(ctx context.Context, cfg *config.ClientConfig, connectivity 
 		case <-e.Done():
 			return e.Wait()
 		case healthy := <-connectivityReports:
-			switch connectivity.report(healthy) {
-			case connectivityReconnect:
-				log.Warnf("tunnel connectivity check failed; reconnecting")
-				return errors.Join(errConnectivityReconnect, e.Close())
-			case connectivityWarn:
-				log.Warnf("connected to the server, but name resolution through the tunnel fails")
-				// The engine repeats itself only after a recovery, which
-				// stops the ticker, so it is always created here.
-				if warn == nil {
-					warn = time.NewTicker(connectivityWarnInterval)
-					warnTicks = warn.C
+			line, reconnect := monitor.report(healthy)
+			line.write()
+			if reconnect {
+				// Connect drops this error when it reconnects, so a failed
+				// cleanup is reported here.
+				closeErr := e.Close()
+				if closeErr != nil {
+					log.Warnf("close engine before reconnecting: %v", closeErr)
 				}
-			case connectivityRecovered:
-				log.Infof("tunnel connectivity recovered")
-				if warn != nil {
-					warn.Stop()
-					warn, warnTicks = nil, nil
-				}
+				return errors.Join(errConnectivityReconnect, closeErr)
 			}
-		case <-warnTicks:
-			log.Warnf("connected to the server, but name resolution through the tunnel fails")
+		case <-monitor.ticks:
+			monitor.tick().write()
 		}
 	}
 }

@@ -42,10 +42,9 @@ type Config struct {
 	// works: true once on the first successful probe of a session, false
 	// after three consecutive failed probes, true again when a later probe
 	// succeeds. An unchanged state is not reported again. A nil callback
-	// starts no probe. The
-	// engine never ends the session because of it. The callback runs on the
-	// probe worker's goroutine: it must return promptly and must not call
-	// Close on this engine synchronously.
+	// starts no probe. The engine never ends the session because of it.
+	// The callback runs on the probe worker's goroutine: it must return
+	// promptly and must not call Close on this engine synchronously.
 	OnConnectivity func(healthy bool)
 }
 

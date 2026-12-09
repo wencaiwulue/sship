@@ -42,14 +42,21 @@ var probeSource = netip.MustParseAddr("223.253.0.1")
 type connectivityProbe func(ctx context.Context, session *yamux.Session, resolver string) bool
 
 // shouldStartConnectivityCheck reports whether the event loop starts the
-// probe: it needs someone to report to and a resolver to ask.
+// probe: it needs someone to report to and a first resolver it can address.
+// A resolver that is not an address would fail every probe, and every session
+// would then reconnect once and warn until it ends.
 func shouldStartConnectivityCheck(notify func(bool), dnsServers []string) bool {
-	return notify != nil && len(dnsServers) > 0
+	if notify == nil || len(dnsServers) == 0 {
+		return false
+	}
+	_, err := netip.ParseAddr(dnsServers[0])
+	return err == nil
 }
 
 // startConnectivityCheck starts the probe as a supervised worker of the
 // engine's actor. It ends when the actor's context is cancelled and is joined
-// by the actor before Done closes. A variable so a test can observe the handoff.
+// by the actor before Done closes. A variable only so tests can replace it
+// to observe the handoff; tests that swap it must not run in parallel.
 var startConnectivityCheck = func(actor *lifecycle.Actor, session *yamux.Session, resolver string, notify func(bool)) {
 	if !actor.Go("connectivity-check", func(ctx context.Context) {
 		runConnectivityCheck(ctx, session, resolver, notify, probeDNS)
@@ -106,7 +113,9 @@ func runConnectivityCheck(ctx context.Context, session *yamux.Session, resolver 
 // probeDNS sends one DNS query for connectivityProbeName to the server's
 // resolver through the tunnel, on the same path as the applications' own
 // name resolution. It reports whether a successful answer came back before
-// ctx ends. One query, no retry: the next probe is the retry.
+// ctx ends. One query, no retry: the next probe is the retry. A stalled
+// tunnel can hold the probe in session.Open until yamux's write timeout ends,
+// which is beyond the probe timeout.
 func probeDNS(ctx context.Context, session *yamux.Session, resolver string) bool {
 	resolverAddr, err := netip.ParseAddr(resolver)
 	if err != nil || session == nil {
@@ -124,6 +133,10 @@ func probeDNS(ctx context.Context, session *yamux.Session, resolver string) bool
 		return false
 	}
 	defer stream.Close()
+	// Open has no deadline of its own, so the probe timeout is checked here.
+	if ctx.Err() != nil {
+		return false
+	}
 	// The deadline covers the header write too: a stalled tunnel must not make
 	// it wait longer than the probe timeout.
 	if deadline, ok := ctx.Deadline(); ok {

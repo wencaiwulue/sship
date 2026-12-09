@@ -684,11 +684,12 @@ class SshipVpnService : VpnService() {
             when (connectivityAction(connectivityReconnected, healthy)) {
                 ConnectivityAction.IGNORE -> Unit
                 ConnectivityAction.RECONNECT -> {
+                    val current = profile ?: return@withLock
                     connectivityReconnected = true
+                    Mobile.addLog("app: tunnel connectivity check failed; reconnecting")
                     // Same handoff as a tunnel drop: this coroutine becomes the
                     // connect job, so a later command can cancel it.
                     connectJob = currentCoroutineContext()[Job]
-                    val current = profile ?: return@withLock
                     teardown()
                     if (isCurrentCycle(current, generation)) reconnectProfile = current
                 }

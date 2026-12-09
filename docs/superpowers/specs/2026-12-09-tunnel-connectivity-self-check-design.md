@@ -2,8 +2,8 @@
 
 日期：2026-12-09  
 仓库：github.com/wencaiwulue/sship  
-分支：docs/tunnel-connectivity-self-check  
-状态：设计已确认，待用户审阅书面 spec
+分支：feat/tunnel-connectivity-self-check  
+状态：设计已确认，已实现
 
 ## 已确认的决策
 
