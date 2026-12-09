@@ -22,7 +22,7 @@ func TestConnectRetriesOnlySubscriptionInterruption(t *testing.T) {
 	peerSubscriptionReconnectDelay = 0
 
 	calls := 0
-	runClientSession = func(context.Context, *config.ClientConfig) error {
+	runClientSession = func(context.Context, *config.ClientConfig, *connectivityState) error {
 		calls++
 		if calls == 1 {
 			return fmt.Errorf("fresh session required: %w", peer.ErrPeerSubscription)
@@ -38,7 +38,7 @@ func TestConnectRetriesOnlySubscriptionInterruption(t *testing.T) {
 
 	ordinaryErr := errors.New("ordinary tunnel failure")
 	calls = 0
-	runClientSession = func(context.Context, *config.ClientConfig) error {
+	runClientSession = func(context.Context, *config.ClientConfig, *connectivityState) error {
 		calls++
 		return ordinaryErr
 	}
@@ -58,7 +58,7 @@ func TestConnectRetriesTunnelInterruption(t *testing.T) {
 	peerSubscriptionReconnectDelay = 0
 
 	calls := 0
-	runClientSession = func(context.Context, *config.ClientConfig) error {
+	runClientSession = func(context.Context, *config.ClientConfig, *connectivityState) error {
 		calls++
 		if calls == 1 {
 			return fmt.Errorf("fresh transport required: %w", engine.ErrTunnelClosed)
@@ -87,7 +87,7 @@ func TestConnectDoesNotRetryPermanentFailures(t *testing.T) {
 	} {
 		t.Run(failure, func(t *testing.T) {
 			calls := 0
-			runClientSession = func(context.Context, *config.ClientConfig) error {
+			runClientSession = func(context.Context, *config.ClientConfig, *connectivityState) error {
 				calls++
 				return errors.New(failure)
 			}
