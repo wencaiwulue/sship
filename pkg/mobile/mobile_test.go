@@ -164,6 +164,7 @@ func (l *recordingListener) OnDisconnected(string) {
 	close(l.disconnected)
 }
 func (l *recordingListener) OnPeerUpdate(string, string) {}
+func (l *recordingListener) OnConnectivity(bool)         {}
 func (l *recordingListener) snapshot() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -282,6 +283,7 @@ func (l *reentrantStopListener) OnDisconnected(string) {
 	l.disconnectedStop <- l.engine.Stop()
 }
 func (l *reentrantStopListener) OnPeerUpdate(string, string) {}
+func (l *reentrantStopListener) OnConnectivity(bool)         {}
 
 func TestEngineStopReentrantFromOnConnected(t *testing.T) {
 	original := newFileConn
@@ -460,6 +462,7 @@ type peerEventListener struct {
 
 func (l *peerEventListener) OnConnected()          {}
 func (l *peerEventListener) OnDisconnected(string) {}
+func (l *peerEventListener) OnConnectivity(bool)   {}
 func (l *peerEventListener) OnPeerUpdate(address, err string) {
 	l.updates <- peerUpdate{address: address, err: err}
 }
@@ -899,6 +902,7 @@ type noopListener struct{}
 func (noopListener) OnConnected()                {}
 func (noopListener) OnDisconnected(string)       {}
 func (noopListener) OnPeerUpdate(string, string) {}
+func (noopListener) OnConnectivity(bool)         {}
 
 type noopProtector struct{}
 

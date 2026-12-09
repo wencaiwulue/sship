@@ -9,6 +9,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -101,6 +102,24 @@ class SshipVpnServiceTest {
     @Test
     fun `an expired lease offers reset`() {
         assertTrue(resettablePeerError("lease_expired: peer address lease expired: the server did not confirm a renewal"))
+    }
+
+    @Test
+    fun `the first connectivity failure reconnects and later failures only warn`() {
+        assertEquals(ConnectivityAction.IGNORE, connectivityAction(reconnected = false, healthy = true))
+        assertEquals(ConnectivityAction.RECONNECT, connectivityAction(reconnected = false, healthy = false))
+        assertEquals(ConnectivityAction.WARN, connectivityAction(reconnected = true, healthy = false))
+        assertEquals(ConnectivityAction.RECOVERED, connectivityAction(reconnected = true, healthy = true))
+    }
+
+    @Test
+    fun `connectivity warning is shown on the connected state only`() {
+        val connected = VpnState.Connected(profileName = "work", since = 1L)
+        val warned = applyConnectivityWarning(connected, CONNECTIVITY_WARNING)
+        assertEquals(CONNECTIVITY_WARNING, warned.connectivityWarning)
+        assertEquals(null, applyConnectivityWarning(warned, null).connectivityWarning)
+        val disconnected: VpnState = VpnState.Disconnected
+        assertSame(disconnected, applyConnectivityWarning(disconnected, CONNECTIVITY_WARNING))
     }
 
     @Test
