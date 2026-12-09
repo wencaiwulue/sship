@@ -203,6 +203,23 @@ func TestRunConnectivityCheckReportsStateChanges(t *testing.T) {
 	}
 }
 
+// A nil callback means no probe: the runner must not be started.
+func TestConnectivityRunnerRequiresCallback(t *testing.T) {
+	oldDelay := connectivityInitialDelay
+	connectivityInitialDelay = time.Hour
+	t.Cleanup(func() { connectivityInitialDelay = oldDelay })
+	// shouldStartConnectivityCheck is the predicate the event loop uses.
+	if shouldStartConnectivityCheck(nil, nil) || shouldStartConnectivityCheck(nil, []string{"1.1.1.1"}) {
+		t.Fatal("a nil callback must not start the connectivity check")
+	}
+	if !shouldStartConnectivityCheck(func(bool) {}, []string{"1.1.1.1"}) {
+		t.Fatal("a callback with a resolver must start the connectivity check")
+	}
+	if shouldStartConnectivityCheck(func(bool) {}, nil) {
+		t.Fatal("without a resolver address there is nothing to probe")
+	}
+}
+
 func TestRunConnectivityCheckStopsWithCancel(t *testing.T) {
 	oldDelay := connectivityInitialDelay
 	connectivityInitialDelay = time.Hour

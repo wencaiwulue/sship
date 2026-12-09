@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/hashicorp/yamux"
 	log "github.com/sirupsen/logrus"
@@ -133,6 +134,13 @@ func installE2EStartFailure() {
 }
 
 func init() {
+	// SSHIP_E2E_CONNECTIVITY_INTERVAL_MS shortens the connectivity check so a
+	// scenario can reach three failed probes in about a second.
+	if ms := os.Getenv("SSHIP_E2E_CONNECTIVITY_INTERVAL_MS"); ms != "" {
+		if d, err := time.ParseDuration(ms + "ms"); err == nil && d > 0 {
+			connectivityInitialDelay, connectivityInterval, connectivityTimeout = d, d, d
+		}
+	}
 	if os.Getenv("SSHIP_E2E_START_FAILURE") == "1" {
 		installE2EStartFailure()
 	}

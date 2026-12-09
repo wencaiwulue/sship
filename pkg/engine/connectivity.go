@@ -10,6 +10,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
+	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/netstack"
 )
 
@@ -39,9 +40,29 @@ var probeSource = netip.MustParseAddr("223.253.0.1")
 // connectivityProbe is the test seam for one probe.
 type connectivityProbe func(ctx context.Context, session *yamux.Session, resolver string) bool
 
+// shouldStartConnectivityCheck reports whether the event loop starts the
+// probe: it needs someone to report to and a resolver to ask.
+func shouldStartConnectivityCheck(notify func(bool), dnsServers []string) bool {
+	return notify != nil && len(dnsServers) > 0
+}
+
+// startConnectivityCheck starts the probe as a supervised worker of the
+// engine's actor. It ends when the actor's context is cancelled and is joined
+// by the actor before Done closes.
+func startConnectivityCheck(actor *lifecycle.Actor, session *yamux.Session, resolver string, notify func(bool)) {
+	actor.Go("connectivity-check", func(ctx context.Context) {
+		runConnectivityCheck(ctx, session, resolver, notify, probeDNS)
+	})
+}
+
 // runConnectivityCheck probes until ctx is done and reports state changes
 // through notify: false once after connectivityFailures consecutive failures,
 // true once when a later probe succeeds. It never touches the session.
+//
+// notify runs synchronously on the probe worker's goroutine, so a slow notify
+// delays the next probe. It must return promptly, and it must not call the
+// engine's Close or Stop synchronously: that would wait for this worker, which
+// cannot finish while notify is running.
 func runConnectivityCheck(ctx context.Context, session *yamux.Session, resolver string, notify func(bool), probe connectivityProbe) {
 	healthy := true
 	failures := 0
@@ -94,6 +115,11 @@ func probeDNS(ctx context.Context, session *yamux.Session, resolver string) bool
 		return false
 	}
 	defer stream.Close()
+	// The deadline covers the header write too: a stalled tunnel must not make
+	// it wait longer than the probe timeout.
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	}
 	id := stack.TransportEndpointID{
 		LocalAddress:  tcpip.AddrFromSlice(resolverAddr.AsSlice()),
 		LocalPort:     53,
@@ -101,9 +127,6 @@ func probeDNS(ctx context.Context, session *yamux.Session, resolver string) bool
 	}
 	if err := netstack.WriteProxyInfo(stream, netstack.ProtoUDP, id); err != nil {
 		return false
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = stream.SetDeadline(deadline)
 	}
 	if err := netstack.WriteDatagram(stream, payload); err != nil {
 		return false
