@@ -4,7 +4,7 @@
 source e2e/lib/network.sh || return 1
 source e2e/lib/faults.sh || return 1
 
-SCENARIOS=("bad_auth" "host_key_change" "auto_install" "sshd_restart" "network_disconnect" "netem_delay_loss" "control_interruption" "data_interruption" "peer_restart" "peer_stale_lease" "permanent_no_retry")
+SCENARIOS=("bad_auth" "host_key_change" "auto_install" "sshd_restart" "network_disconnect" "netem_delay_loss" "control_interruption" "data_interruption" "peer_restart" "peer_stale_lease" "permanent_no_retry" "connectivity_check")
 
 COMPOSE_FILE=e2e/smoke-compose.yml
 export COMPOSE_FILE
@@ -582,6 +582,44 @@ scenario_permanent_no_retry() {
     log=$(compose exec -T client cat /tmp/sship.log) || return $?
     [ "$(grep -Fc 'invalid mode "invalid"' <<<"$log" || true)" -eq 1 ] || { printf 'permanent config error was attempted more than once: %s\n' "$log" >&2; return 1; }
     printf 'permanent_no_retry: invalid mode failed once without transient reconnect/backoff\n'
+}
+
+# Name resolution through the server fails while the SSH tunnel stays up.
+# The client reconnects once, then warns; it recovers when resolution works.
+scenario_connectivity_check() {
+    compose_up sshd httpbin dns-server client || return $?
+    # The server's resolver becomes a local forwarder to the stack's own
+    # dns-server, so the scenario can switch name resolution off and on
+    # without touching the tunnel or depending on external DNS.
+    compose exec -T sshd sh -c 'printf "nameserver 127.0.0.1\n" > /etc/resolv.conf' || return $?
+    local forwarder='echo $$ > /tmp/e2e-dns-forwarder.pid; exec socat UDP4-RECVFROM:53,fork,bind=127.0.0.1 UDP4-SENDTO:172.28.1.53:53'
+    compose exec -T -d sshd sh -c "$forwarder" || return $?
+    SSHIP_E2E_CONNECTIVITY_INTERVAL_MS=300
+    export SSHIP_E2E_CONNECTIVITY_INTERVAL_MS
+    start_client client ipv4 --extra-cidr 172.28.2.0/24
+    unset SSHIP_E2E_CONNECTIVITY_INTERVAL_MS
+    local pid count
+    pid=$(client_pid client) || return $?
+    wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' || return $?
+
+    # The resolver goes away; the tunnel does not.
+    compose exec -T sshd sh -c 'kill "$(cat /tmp/e2e-dns-forwarder.pid)" 2>/dev/null; rm -f /tmp/e2e-dns-forwarder.pid' || return $?
+    wait_log_count client 'tunnel connectivity check failed; reconnecting' 1 120 || return $?
+    wait_log_count client 'name resolution through the tunnel fails' 1 120 || return $?
+    # The outage continues: the client stays connected and warns, and never
+    # reconnects a second time for it.
+    sleep 3
+    count=$(compose exec -T client grep -c 'tunnel connectivity check failed; reconnecting' /tmp/sship.log) || return $?
+    [ "$count" = 1 ] || { printf 'client reconnected %s times for one outage, want 1\n' "$count" >&2; return 1; }
+    wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' 10 || return $?
+    assert_client_pid client "$pid" || return $?
+
+    # Name resolution works again: the warning is cleared.
+    compose exec -T -d sshd sh -c "$forwarder" || return $?
+    wait_log_count client 'tunnel connectivity recovered' 1 120 || return $?
+    wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' 20 || return $?
+    stop_client client || return $?
+    printf 'connectivity_check: one reconnect for a broken resolver, warning until recovery\n'
 }
 
 cleanup_failure_reconnect() {
