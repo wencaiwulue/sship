@@ -88,10 +88,11 @@ type EventListener interface {
 	// OnPeerUpdate reports registration status independently of the VPN
 	// lifecycle. Empty address/error strings are valid bindable values.
 	OnPeerUpdate(address string, errorMessage string)
-	// OnConnectivity reports, only on a change, whether name resolution
-	// through the tunnel works. false means the tunnel is up but names
-	// cannot be resolved through the server; a later true means it works
-	// again. Invoked from a Go goroutine; the Kotlin side hops to its own
+	// OnConnectivity reports whether name resolution through the tunnel
+	// works: once after the first successful probe of a session, then only
+	// on a change. false means the tunnel is up but names cannot be resolved
+	// through the server; a later true means it works again. Invoked from
+	// the engine's probe goroutine; the Kotlin side hops to its own
 	// dispatcher.
 	OnConnectivity(healthy bool)
 }
