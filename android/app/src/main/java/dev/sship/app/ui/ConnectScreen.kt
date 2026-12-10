@@ -138,6 +138,14 @@ fun ConnectScreen() {
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
+            it.connectivityWarning?.let { warning ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    warning,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
             it.peerAddress?.let { address ->
                 Spacer(Modifier.height(8.dp))
                 Text("Local peer address: $address", style = MaterialTheme.typography.bodyMedium)

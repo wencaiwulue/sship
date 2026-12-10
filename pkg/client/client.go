@@ -27,16 +27,21 @@ var (
 // Peer-subscription and established-transport interruptions get a fresh Engine,
 // registration and full snapshot. Permanent configuration and authentication
 // errors retain the existing terminal behavior.
+// A failed connectivity check also gets a fresh session, at most once per
+// outage: connectivityState remembers whether this outage already reconnected.
 func Connect(ctx context.Context, cfg *config.ClientConfig) error {
+	connectivity := &connectivityState{}
 	for {
-		err := runClientSession(ctx, cfg)
+		err := runClientSession(ctx, cfg, connectivity)
 		peerInterrupted := errors.Is(err, peer.ErrPeerSubscription)
-		if !peerInterrupted && !errors.Is(err, engine.ErrTunnelClosed) {
+		connectivityFailed := errors.Is(err, errConnectivityReconnect)
+		if !peerInterrupted && !connectivityFailed && !errors.Is(err, engine.ErrTunnelClosed) {
 			return err
 		}
 		if peerInterrupted {
 			log.Warnf("peer subscription interrupted; reconnecting: %v", err)
-		} else {
+		} else if !connectivityFailed {
+			// The connectivity path already logged why it reconnects.
 			log.Warnf("session interrupted; reconnecting: %v", err)
 		}
 		timer := time.NewTimer(peerSubscriptionReconnectDelay)
@@ -54,7 +59,7 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) error {
 // connectSession brings up the VPN: engine.Prepare (SSH, remote DNS, router,
 // tunnel) → TUN + local DNS (CLI bootstrap) → engine.Start (gVisor stack +
 // forwarders) → wait for ctx or tunnel death.
-func connectSession(ctx context.Context, cfg *config.ClientConfig) (result error) {
+func connectSession(ctx context.Context, cfg *config.ClientConfig, connectivity *connectivityState) (result error) {
 	peerOptions, err := peerOptionsForConfig(cfg)
 	if err != nil {
 		return err
@@ -65,6 +70,19 @@ func connectSession(ctx context.Context, cfg *config.ClientConfig) (result error
 		SSH: cfg.SSH, Mode: cfg.Mode, PAC: cfg.PAC, Port: cfg.Port,
 		MTU: config.DefaultMTU, InstallServer: cfg.InstallServer, Version: cfg.Version,
 		ClientVersion: cfg.ClientVersion,
+	}
+	// The engine reports connectivity changes from its probe worker. The
+	// session loop below acts on them; a report is never waited for.
+	// A report is dropped only if two arrive before the loop consumes the
+	// first, which the 60 second probe interval rules out. A dropped healthy
+	// report would only delay the end of the repeated warning until the next
+	// change.
+	connectivityReports := make(chan bool, 1)
+	engineConfig.OnConnectivity = func(healthy bool) {
+		select {
+		case connectivityReports <- healthy:
+		default:
+		}
 	}
 	info, err := e.Prepare(ctx, engineConfig, nil)
 	if err != nil {
@@ -129,11 +147,30 @@ func connectSession(ctx context.Context, cfg *config.ClientConfig) (result error
 		return err
 	}
 	log.Infof("sship is up, press ctrl-c to stop")
-	select {
-	case <-ctx.Done():
-		return errors.Join(ctx.Err(), e.Close())
-	case <-e.Done():
-		return e.Wait()
+	// The warning is repeated by this loop: the engine reports an outage once.
+	monitor := newSessionConnectivity(connectivity)
+	defer monitor.stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), e.Close())
+		case <-e.Done():
+			return e.Wait()
+		case healthy := <-connectivityReports:
+			line, reconnect := monitor.report(healthy)
+			line.write()
+			if reconnect {
+				// Connect drops this error when it reconnects, so a failed
+				// cleanup is reported here.
+				closeErr := e.Close()
+				if closeErr != nil {
+					log.Warnf("close engine before reconnecting: %v", closeErr)
+				}
+				return errors.Join(errConnectivityReconnect, closeErr)
+			}
+		case <-monitor.ticks:
+			monitor.tick().write()
+		}
 	}
 }
 

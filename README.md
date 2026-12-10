@@ -218,6 +218,17 @@ Invalid modes such as `--mode bogus` are rejected with an error; the client
 does not silently fall back to global mode. If the tunnel dies, the CLI logs
 `tunnel closed` before exiting with a non-zero status.
 
+### Connectivity self-check
+
+While connected, the client resolves `example.com` through the server every
+60 seconds. It contacts only the server's own DNS resolver, over the tunnel,
+and nothing else. When three checks in a row fail, the client reconnects once.
+If name resolution still fails after that, the app shows “Connected to the
+server, but name resolution through the tunnel fails” and the CLI logs the
+same warning every five minutes. The warning clears by itself when resolution
+works again. A tunnel that is closed or stuck is still detected by the tunnel
+keepalive and reconnects as before.
+
 ## Functions
 
 ### Connect to remote ssh server network

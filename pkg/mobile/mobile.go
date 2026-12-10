@@ -78,14 +78,23 @@ type SocketProtector interface {
 }
 
 // EventListener receives lifecycle callbacks on the Kotlin side. The
-// methods are invoked from a mobile-owned goroutine, so implementations
-// must be thread-safe (Kotlin side should hop to a main-thread handler).
+// lifecycle methods are invoked from a mobile-owned goroutine, so
+// implementations must be thread-safe (Kotlin side should hop to a
+// main-thread handler). OnConnectivity is different: it is invoked from
+// the engine's probe goroutine.
 type EventListener interface {
 	OnConnected()
 	OnDisconnected(reason string)
 	// OnPeerUpdate reports registration status independently of the VPN
 	// lifecycle. Empty address/error strings are valid bindable values.
 	OnPeerUpdate(address string, errorMessage string)
+	// OnConnectivity reports whether name resolution through the tunnel
+	// works: once after the first successful probe of a session, then only
+	// on a change. false means the tunnel is up but names cannot be resolved
+	// through the server; a later true means it works again. Invoked from
+	// the engine's probe goroutine; the Kotlin side hops to its own
+	// dispatcher.
+	OnConnectivity(healthy bool)
 }
 
 // coreEngine is the mobile wrapper's test seam. Production always uses
@@ -117,6 +126,9 @@ type Engine struct {
 	peerConfigMu sync.RWMutex
 	peerOptions  peer.Options
 	peerAddress  atomic.Value // string; published before OnPeerUpdate
+
+	listenerMu sync.RWMutex
+	listener   EventListener
 }
 
 // NewEngine is the gomobile constructor. The created context scopes the
@@ -171,6 +183,9 @@ func (e *Engine) Prepare(cfg *MobileConfig, p SocketProtector) (string, error) {
 		// compares against the full app version.
 		Version:       cfg.Version,
 		ClientVersion: cfg.AppVersion,
+		// The probe reports on its own goroutine. The listener is known only
+		// at Start, so the report is forwarded to whatever is installed then.
+		OnConnectivity: e.notifyConnectivity,
 	}
 	e.peerConfigMu.Lock()
 	e.peerOptions = peer.Options{
@@ -326,6 +341,7 @@ func (e *Engine) Start(fd int32, mtu int32, l EventListener) error {
 	// RouteDevice deliberately remains empty on Android: its full-tunnel VPN
 	// route already covers peers, so valid snapshots are read and discarded.
 	runtime.Peer = &options
+	e.setListener(l)
 	if err := e.eng.Start(runtime); err != nil {
 		if errors.Is(err, engine.ErrAlreadyStarted) {
 			return errors.Join(err, conn.Close())
@@ -334,6 +350,24 @@ func (e *Engine) Start(fd int32, mtu int32, l EventListener) error {
 	}
 	e.startEvents(l, peerUpdates)
 	return nil
+}
+
+// setListener installs the listener that receives lifecycle and connectivity
+// callbacks. Start calls it before the core engine runs.
+func (e *Engine) setListener(listener EventListener) {
+	e.listenerMu.Lock()
+	e.listener = listener
+	e.listenerMu.Unlock()
+}
+
+// notifyConnectivity forwards one engine report to the installed listener.
+// It is called from the engine's probe goroutine and never blocks.
+func (e *Engine) notifyConnectivity(healthy bool) {
+	e.listenerMu.RLock()
+	defer e.listenerMu.RUnlock()
+	if e.listener != nil {
+		e.listener.OnConnectivity(healthy)
+	}
 }
 
 // startEvents serializes listener publication and publishes OnConnected before

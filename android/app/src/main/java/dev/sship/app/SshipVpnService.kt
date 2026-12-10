@@ -100,6 +100,33 @@ internal fun compatibilityWarning(serverVersion: String, compatibility: String):
         "Upgrade the server (`sship upgrade` on the server host) or install a matching app release."
 }
 
+/**
+ * Shown when the tunnel is up but name resolution through the server fails.
+ */
+internal const val CONNECTIVITY_WARNING =
+    "Connected to the server, but name resolution through the tunnel fails"
+
+/** What the service does with one connectivity report from the engine. */
+internal enum class ConnectivityAction { IGNORE, RECONNECT, WARN, RECOVERED }
+
+/**
+ * The first failure of an outage reconnects once, like a dropped tunnel.
+ * Later failures keep the session and show a warning. A recovery clears the
+ * warning and re-arms the automatic reconnect.
+ */
+internal fun connectivityAction(reconnected: Boolean, healthy: Boolean): ConnectivityAction = when {
+    healthy && !reconnected -> ConnectivityAction.IGNORE
+    healthy -> ConnectivityAction.RECOVERED
+    !reconnected -> ConnectivityAction.RECONNECT
+    else -> ConnectivityAction.WARN
+}
+
+/** Shows or clears the connectivity warning on a connected state. */
+internal fun applyConnectivityWarning(state: VpnState, warning: String?): VpnState {
+    val connected = state as? VpnState.Connected ?: return state
+    return connected.copy(connectivityWarning = warning)
+}
+
 private val releaseTagPattern = Regex("^v[0-9]+\\.[0-9]+\\.[0-9]+")
 
 /**
@@ -163,6 +190,10 @@ class SshipVpnService : VpnService() {
     private var peerAddress: String? = null
     private var peerError: String? = null
 
+    // True once the current outage caused an automatic reconnect. Reset by a
+    // recovery and by a user-initiated connect, so each outage reconnects once.
+    private var connectivityReconnected = false
+
     // Protects the app's own sockets (SSH, PAC-direct) from being routed
     // into the VPN — the classic Android VPN routing loop. gomobile turns
     // the Go `error` return of the interface method into `throws
@@ -188,6 +219,10 @@ class SshipVpnService : VpnService() {
 
         override fun onPeerUpdate(address: String, errorMessage: String) {
             scope.launch { handlePeerUpdate(owner, p, generation, address, errorMessage) }
+        }
+
+        override fun onConnectivity(healthy: Boolean) {
+            scope.launch { handleConnectivity(owner, p, generation, healthy) }
         }
     }
 
@@ -262,6 +297,7 @@ class SshipVpnService : VpnService() {
             // always-on restart) supersedes whatever cycle is running.
             connectJob?.cancel()
             val generation = ++connectGeneration
+            connectivityReconnected = false
             teardown()
             if (generation != connectGeneration) return@withLock
             profile = p
@@ -274,6 +310,7 @@ class SshipVpnService : VpnService() {
         transitionMutex.withLock {
             connectJob?.cancel()
             val generation = ++connectGeneration
+            connectivityReconnected = false
             profile = null
             teardown()
             if (generation != connectGeneration) return@withLock
@@ -290,6 +327,7 @@ class SshipVpnService : VpnService() {
         transitionMutex.withLock {
             connectJob?.cancel()
             val generation = ++connectGeneration
+            connectivityReconnected = false
             profile = null
             teardown()
             if (generation != connectGeneration) return@withLock
@@ -306,6 +344,7 @@ class SshipVpnService : VpnService() {
             val current = profile ?: return@withLock
             connectJob?.cancel()
             val generation = ++connectGeneration
+            connectivityReconnected = false
             engine?.resetPeerLease()
             teardown()
             if (generation != connectGeneration) return@withLock
@@ -625,6 +664,49 @@ class SshipVpnService : VpnService() {
         // Do not hold the transition lock through retries: a later command must
         // be able to cancel this job and supersede its generation.
         connectWithRetry(p, generation, resumed = true)
+    }
+
+    /**
+     * The engine reported that name resolution through the tunnel stopped or
+     * resumed working. The first failure of an outage reconnects once through
+     * the same path as a dropped tunnel. Later failures keep the session and
+     * show a warning, so the user sees that the connection is not usable.
+     */
+    private suspend fun handleConnectivity(
+        owner: Engine,
+        reportedProfile: Profile,
+        generation: Long,
+        healthy: Boolean,
+    ) {
+        var reconnectProfile: Profile? = null
+        transitionMutex.withLock {
+            if (engine !== owner || !isCurrentCycle(reportedProfile, generation)) return@withLock
+            when (connectivityAction(connectivityReconnected, healthy)) {
+                ConnectivityAction.IGNORE -> Unit
+                ConnectivityAction.RECONNECT -> {
+                    val current = profile ?: return@withLock
+                    connectivityReconnected = true
+                    Mobile.addLog("app: tunnel connectivity check failed; reconnecting")
+                    // Same handoff as a tunnel drop: this coroutine becomes the
+                    // connect job, so a later command can cancel it.
+                    connectJob = currentCoroutineContext()[Job]
+                    teardown()
+                    if (isCurrentCycle(current, generation)) reconnectProfile = current
+                }
+                ConnectivityAction.WARN -> {
+                    Mobile.addLog("app: $CONNECTIVITY_WARNING")
+                    VpnController.update(applyConnectivityWarning(VpnController.state.value, CONNECTIVITY_WARNING))
+                }
+                ConnectivityAction.RECOVERED -> {
+                    connectivityReconnected = false
+                    Mobile.addLog("app: tunnel connectivity recovered")
+                    VpnController.update(applyConnectivityWarning(VpnController.state.value, null))
+                }
+            }
+        }
+        // Not under the transition lock: a later command must be able to
+        // cancel this job and supersede its generation.
+        reconnectProfile?.let { connectWithRetry(it, generation, resumed = true) }
     }
 
     private suspend fun stopEngine(target: Engine?) {

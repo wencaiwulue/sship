@@ -38,6 +38,14 @@ type Config struct {
 	// empty or informal value ("latest", "dev") skips the server version
 	// check and leaves the compatibility unknown.
 	ClientVersion string
+	// OnConnectivity reports whether name resolution through the tunnel
+	// works: true once on the first successful probe of a session, false
+	// after three consecutive failed probes, true again when a later probe
+	// succeeds. An unchanged state is not reported again. A nil callback
+	// starts no probe. The engine never ends the session because of it.
+	// The callback runs on the probe worker's goroutine: it must return
+	// promptly and must not call Close on this engine synchronously.
+	OnConnectivity func(healthy bool)
 }
 
 // ErrTunnelClosed marks an established transport interruption. The CLI treats
@@ -131,6 +139,9 @@ type Engine struct {
 
 	prepareMu   sync.Mutex
 	prepareUsed bool
+
+	// connectivity is Config.OnConnectivity; nil disables the probe.
+	connectivity func(healthy bool)
 }
 
 // New returns an engine with a live, non-nil Done channel.
@@ -165,6 +176,10 @@ func (e *Engine) Prepare(ctx context.Context, cfg Config, protector SocketProtec
 	stop := context.AfterFunc(e.actor.Context(), cancel)
 	defer stop()
 	defer cancel()
+	// The event loop keeps only the prepared transport, not the Config, so the
+	// callback is stored here. This write precedes the command's handoff to the
+	// event loop goroutine, which reads it when the session reaches Running.
+	e.connectivity = cfg.OnConnectivity
 	if err := e.prepares.Send(sendCtx, command); err != nil {
 		e.actor.Cancel()
 		closeErr := e.actor.Wait()
@@ -351,6 +366,11 @@ func (e *Engine) run(ctx context.Context, actor *lifecycle.Actor) error {
 			linkDead = state.dataPlane.runtime.linkDead
 			if state.dataPlane.flows != nil {
 				flowsDone = state.dataPlane.flows.Done()
+			}
+			// The worker belongs to this event loop's actor, so cancellation and
+			// joining go with every other engine worker.
+			if shouldStartConnectivityCheck(e.connectivity, state.prepared.info.DNSServers) {
+				startConnectivityCheck(actor, state.prepared.transport.session, state.prepared.info.DNSServers[0], e.connectivity)
 			}
 			outcome.command.result <- nil
 
