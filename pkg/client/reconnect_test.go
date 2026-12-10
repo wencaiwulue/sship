@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,7 +9,10 @@ import (
 	"slices"
 	"sort"
 	"testing"
+	"time"
 
+	"github.com/wencaiwulue/sship/pkg/config"
+	"github.com/wencaiwulue/sship/pkg/engine"
 	"github.com/wencaiwulue/sship/pkg/ssh"
 )
 
@@ -97,4 +101,112 @@ func sortedMarkers(markers ...[]string) []string {
 	all := slices.Concat(markers...)
 	slices.Sort(all)
 	return all
+}
+
+// shortenReconnectDelays makes the retry loop fast and records every wait.
+func shortenReconnectDelays(t *testing.T) *[]time.Duration {
+	t.Helper()
+	oldBase, oldMax, oldWait := reconnectBaseDelay, reconnectMaxDelay, reconnectWait
+	reconnectBaseDelay, reconnectMaxDelay = time.Millisecond, 4*time.Millisecond
+	waits := &[]time.Duration{}
+	reconnectWait = func(ctx context.Context, d time.Duration) error {
+		*waits = append(*waits, d)
+		return ctx.Err()
+	}
+	t.Cleanup(func() {
+		reconnectBaseDelay, reconnectMaxDelay, reconnectWait = oldBase, oldMax, oldWait
+	})
+	return waits
+}
+
+// sessionScript returns a session function that returns the scripted results
+// in order and counts the sessions. The last result repeats.
+func sessionScript(results ...error) (func(context.Context, *config.ClientConfig, *connectivityState) error, *int) {
+	sessions := 0
+	return func(_ context.Context, _ *config.ClientConfig, _ *connectivityState) error {
+		result := results[len(results)-1]
+		if sessions < len(results) {
+			result = results[sessions]
+		}
+		sessions++
+		return result
+	}, &sessions
+}
+
+func installSessionScript(t *testing.T, results ...error) *int {
+	t.Helper()
+	oldRun := runClientSession
+	run, sessions := sessionScript(results...)
+	runClientSession = run
+	t.Cleanup(func() { runClientSession = oldRun })
+	return sessions
+}
+
+// The waits before successive reconnect attempts double up to the maximum.
+func TestConnectRetriesTransientFailuresUntilConnected(t *testing.T) {
+	waits := shortenReconnectDelays(t)
+	transient := dialError("dial tcp: lookup sshd on 127.0.0.11:53: server misbehaving")
+	sessions := installSessionScript(t, engine.ErrTunnelClosed, transient, transient, transient, transient, transient, transient, nil)
+
+	if err := Connect(context.Background(), &config.ClientConfig{}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if *sessions != 8 {
+		t.Fatalf("sessions = %d, want 8", *sessions)
+	}
+	want := []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond}
+	if fmt.Sprint(*waits) != fmt.Sprint(want) {
+		t.Fatalf("waits = %v, want %v", *waits, want)
+	}
+}
+
+// An error that cannot heal ends the loop at once with that error.
+func TestConnectStopsOnPermanentReconnectFailure(t *testing.T) {
+	shortenReconnectDelays(t)
+	permanent := dialError("dial tcp 203.0.113.10:22: connect: connection refused")
+	sessions := installSessionScript(t, engine.ErrTunnelClosed, permanent, nil)
+
+	err := Connect(context.Background(), &config.ClientConfig{})
+	if !errors.Is(err, permanent) {
+		t.Fatalf("Connect = %v, want the permanent error", err)
+	}
+	if *sessions != 2 {
+		t.Fatalf("sessions = %d, want 2: the permanent failure must not be retried", *sessions)
+	}
+}
+
+// A session that ran and was interrupted again is a new outage: the waits
+// start over from the base delay.
+func TestConnectRestartsDelaysAfterARunningSession(t *testing.T) {
+	waits := shortenReconnectDelays(t)
+	transient := dialError("dial tcp 203.0.113.10:22: i/o timeout")
+	installSessionScript(t, engine.ErrTunnelClosed, transient, transient, engine.ErrTunnelClosed, transient, nil)
+
+	if err := Connect(context.Background(), &config.ClientConfig{}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	want := []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond, time.Millisecond, 2 * time.Millisecond}
+	if fmt.Sprint(*waits) != fmt.Sprint(want) {
+		t.Fatalf("waits = %v, want %v", *waits, want)
+	}
+}
+
+// Ctrl-C during a wait ends Connect without another attempt.
+func TestConnectCancelDuringReconnectWait(t *testing.T) {
+	shortenReconnectDelays(t)
+	transient := dialError("dial tcp 203.0.113.10:22: i/o timeout")
+	sessions := installSessionScript(t, engine.ErrTunnelClosed, transient, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reconnectWait = func(context.Context, time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+
+	if err := Connect(ctx, &config.ClientConfig{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Connect = %v, want context.Canceled", err)
+	}
+	if *sessions != 1 {
+		t.Fatalf("sessions = %d, want 1: no session may start after the cancel", *sessions)
+	}
 }

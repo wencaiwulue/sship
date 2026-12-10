@@ -19,40 +19,79 @@ import (
 )
 
 var (
-	runClientSession               = connectSession
-	peerSubscriptionReconnectDelay = time.Second
+	runClientSession = connectSession
+	// reconnectBaseDelay is the wait before the first reconnect attempt.
+	reconnectBaseDelay = time.Second
+	// reconnectMaxDelay caps the wait between further attempts.
+	reconnectMaxDelay = 16 * time.Second
+	// reconnectWait waits for d or until ctx ends. A test seam.
+	reconnectWait = func(ctx context.Context, d time.Duration) error {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
 )
 
-// Connect runs CLI sessions until ordinary success/failure or cancellation.
-// Peer-subscription and established-transport interruptions get a fresh Engine,
-// registration and full snapshot. Permanent configuration and authentication
-// errors retain the existing terminal behavior.
+// reconnectable reports a session that ran and then ended because the tunnel,
+// the peer subscription or the connectivity check was interrupted.
+func reconnectable(err error) bool {
+	return errors.Is(err, peer.ErrPeerSubscription) ||
+		errors.Is(err, errConnectivityReconnect) ||
+		errors.Is(err, engine.ErrTunnelClosed)
+}
+
+// logReconnectCause says why a new session is started.
+func logReconnectCause(err error) {
+	if errors.Is(err, peer.ErrPeerSubscription) {
+		log.Warnf("peer subscription interrupted; reconnecting: %v", err)
+	} else if !errors.Is(err, errConnectivityReconnect) {
+		// The connectivity path already logged why it reconnects.
+		log.Warnf("session interrupted; reconnecting: %v", err)
+	}
+}
+
+// Connect runs CLI sessions until an error that cannot heal by retrying, or
+// until the user stops it. Peer-subscription and established-transport
+// interruptions get a fresh Engine, registration and full snapshot.
+// A reconnect that fails for a transient reason, such as a network that is
+// still down after sleep, is retried: the wait doubles from
+// reconnectBaseDelay up to reconnectMaxDelay and starts over whenever a
+// session runs again. Errors that cannot heal by themselves end Connect at
+// once with that error. The first connection is not retried.
 // A failed connectivity check also gets a fresh session, at most once per
 // outage: connectivityState remembers whether this outage already reconnected.
 func Connect(ctx context.Context, cfg *config.ClientConfig) error {
 	connectivity := &connectivityState{}
+	err := runClientSession(ctx, cfg, connectivity)
+	if !reconnectable(err) {
+		// A first connection, or a reconnect attempt, ended for good.
+		return err
+	}
+	// The session ran and was interrupted: a new outage, so the waits start
+	// from the base delay.
+	delay := reconnectBaseDelay
 	for {
-		err := runClientSession(ctx, cfg, connectivity)
-		peerInterrupted := errors.Is(err, peer.ErrPeerSubscription)
-		connectivityFailed := errors.Is(err, errConnectivityReconnect)
-		if !peerInterrupted && !connectivityFailed && !errors.Is(err, engine.ErrTunnelClosed) {
+		logReconnectCause(err)
+		if waitErr := reconnectWait(ctx, delay); waitErr != nil {
+			return waitErr
+		}
+		delay = min(delay*2, reconnectMaxDelay)
+		err = runClientSession(ctx, cfg, connectivity)
+		if reconnectable(err) {
+			// This session ran too and was interrupted: a new outage, so the
+			// waits start over.
+			delay = reconnectBaseDelay
+			continue
+		}
+		if !retriableConnectFailure(err) {
 			return err
 		}
-		if peerInterrupted {
-			log.Warnf("peer subscription interrupted; reconnecting: %v", err)
-		} else if !connectivityFailed {
-			// The connectivity path already logged why it reconnects.
-			log.Warnf("session interrupted; reconnecting: %v", err)
-		}
-		timer := time.NewTimer(peerSubscriptionReconnectDelay)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return ctx.Err()
-		case <-timer.C:
-		}
+		log.Warnf("reconnect attempt failed; retrying in %s: %v", delay, err)
 	}
 }
 
