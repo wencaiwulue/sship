@@ -160,10 +160,10 @@ class SshipVpnService : VpnService() {
         // no setMTU ioctl), so Builder.setMtu is the only MTU authority.
         private const val MTU = 1500
 
-        // Reconnect policy: a first connection makes at most five attempts
-        // with exponential backoff 1s → 16s, the first one immediate. A
-        // reconnect has no attempt limit and uses the same backoff. Permanent
-        // failures return immediately.
+        // Reconnect policy: a first connection makes at most five attempts,
+        // the first one immediate, then waits that double from 1s. A
+        // reconnect has no attempt limit and keeps doubling the wait up to
+        // 16s. Permanent failures return immediately.
         private const val BASE_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 16_000L
         private const val MAX_ATTEMPTS = 5
