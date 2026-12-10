@@ -76,7 +76,11 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) error {
 	// from the base delay.
 	delay := reconnectBaseDelay
 	for {
-		logReconnectCause(err)
+		if reconnectable(err) {
+			// Only a session that ran says why it was interrupted. A failed
+			// attempt already logged its one retry line.
+			logReconnectCause(err)
+		}
 		if waitErr := reconnectWait(ctx, delay); waitErr != nil {
 			return waitErr
 		}
@@ -88,9 +92,14 @@ func Connect(ctx context.Context, cfg *config.ClientConfig) error {
 			delay = reconnectBaseDelay
 			continue
 		}
+		// The user stopped the client during the attempt: no retry follows.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if !retriableConnectFailure(err) {
 			return err
 		}
+		// One warning per retry, with the wait and the reason.
 		log.Warnf("reconnect attempt failed; retrying in %s: %v", delay, err)
 	}
 }

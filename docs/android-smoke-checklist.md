@@ -24,8 +24,10 @@ build-check artifact and is not installable.
   attempt is cancelled promptly, its SSH session closes, and no stale Connected
   event or old-profile tunnel appears afterward.
 - [ ] Turn airplane mode on and off. The app shows **Reconnecting**, then
-  **Connected**. A persistent retriable failure stops after at most five
-  reconnect attempts and shows **Failed** for manual retry.
+  **Connected**. After a connection was established, the app keeps showing
+  **Reconnecting** until the network is back or you tap **Disconnect**. Only a
+  first connection gives up after five attempts and shows **Failed** for manual
+  retry.
 - [ ] Enable sship as an **Always-on VPN** in Android Settings, reboot the
   device, and do not open MainActivity. Confirm the service loads the persisted
   selected profile (or the first profile if selection is absent), shows its

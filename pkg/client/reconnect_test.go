@@ -8,8 +8,12 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
+
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 
 	"github.com/wencaiwulue/sship/pkg/config"
 	"github.com/wencaiwulue/sship/pkg/engine"
@@ -39,8 +43,8 @@ func TestRetriableConnectFailure(t *testing.T) {
 		{"host key changed", dialError("ssh: handshake failed: host key changed for sshd:22"), false},
 		{"password rejected", dialError("ssh: handshake failed: unable to authenticate, attempted methods [none password], no supported methods remain"), false},
 		{"key rejected", fmt.Errorf("ssh dial: %w: %w", errors.New("ssh: handshake failed: publickey"), ssh.ErrSSHConnect), false},
-		{"invalid mode", errors.New(`invalid mode "bogus"`), false},
-		{"key file missing", errors.New("cannot read SSH key file"), false},
+		{"invalid mode", fmt.Errorf("ssh dial: %w: %w", errors.New(`invalid mode "bogus"`), ssh.ErrSSHConnect), false},
+		{"key file missing", fmt.Errorf("ssh dial: %w: %w", errors.New("cannot read SSH key file"), ssh.ErrSSHConnect), false},
 		{"tun unavailable", errors.New("create tun device: operation not permitted"), false},
 		{"install failed", errors.New("install server: download release: 404"), false},
 		{"nil", nil, false},
@@ -103,20 +107,51 @@ func sortedMarkers(markers ...[]string) []string {
 	return all
 }
 
-// shortenReconnectDelays makes the retry loop fast and records every wait.
-func shortenReconnectDelays(t *testing.T) *[]time.Duration {
+// recordReconnectWaits replaces reconnectWait with a stub that only records
+// each wait, so a test never sleeps.
+func recordReconnectWaits(t *testing.T) *[]time.Duration {
 	t.Helper()
-	oldBase, oldMax, oldWait := reconnectBaseDelay, reconnectMaxDelay, reconnectWait
-	reconnectBaseDelay, reconnectMaxDelay = time.Millisecond, 4*time.Millisecond
+	oldWait := reconnectWait
 	waits := &[]time.Duration{}
 	reconnectWait = func(ctx context.Context, d time.Duration) error {
 		*waits = append(*waits, d)
 		return ctx.Err()
 	}
-	t.Cleanup(func() {
-		reconnectBaseDelay, reconnectMaxDelay, reconnectWait = oldBase, oldMax, oldWait
-	})
+	t.Cleanup(func() { reconnectWait = oldWait })
 	return waits
+}
+
+// shortenReconnectDelays makes the retry loop fast and records every wait.
+func shortenReconnectDelays(t *testing.T) *[]time.Duration {
+	t.Helper()
+	oldBase, oldMax := reconnectBaseDelay, reconnectMaxDelay
+	reconnectBaseDelay, reconnectMaxDelay = time.Millisecond, 4*time.Millisecond
+	t.Cleanup(func() { reconnectBaseDelay, reconnectMaxDelay = oldBase, oldMax })
+	return recordReconnectWaits(t)
+}
+
+// captureLogs routes the global logger into a hook for one test.
+func captureLogs(t *testing.T) *logtest.Hook {
+	t.Helper()
+	logger := log.StandardLogger()
+	originalHooks := make(log.LevelHooks, len(logger.Hooks))
+	for level, hooks := range logger.Hooks {
+		originalHooks[level] = append([]log.Hook(nil), hooks...)
+	}
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { logger.ReplaceHooks(originalHooks) })
+	return hook
+}
+
+// loggedLines returns the messages the hook caught that contain text.
+func loggedLines(hook *logtest.Hook, text string) []string {
+	var lines []string
+	for _, entry := range hook.AllEntries() {
+		if strings.Contains(entry.Message, text) {
+			lines = append(lines, entry.Message)
+		}
+	}
+	return lines
 }
 
 // sessionScript returns a session function that returns the scripted results
@@ -157,6 +192,102 @@ func TestConnectRetriesTransientFailuresUntilConnected(t *testing.T) {
 	want := []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond}
 	if fmt.Sprint(*waits) != fmt.Sprint(want) {
 		t.Fatalf("waits = %v, want %v", *waits, want)
+	}
+}
+
+// The waits are the production ones: they double from the base delay up to
+// the maximum and then stay there.
+func TestConnectWaitsUseTheProductionDelays(t *testing.T) {
+	waits := recordReconnectWaits(t)
+	transient := dialError("dial tcp 203.0.113.10:22: i/o timeout")
+	sessions := installSessionScript(t, engine.ErrTunnelClosed, transient, transient, transient, transient, transient, transient, nil)
+
+	if err := Connect(context.Background(), &config.ClientConfig{}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if *sessions != 8 {
+		t.Fatalf("sessions = %d, want 8", *sessions)
+	}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 16 * time.Second, 16 * time.Second}
+	if fmt.Sprint(*waits) != fmt.Sprint(want) {
+		t.Fatalf("waits = %v, want %v", *waits, want)
+	}
+}
+
+// A transient failure is retried only after a session ran: the first
+// connection returns it as it is.
+func TestConnectDoesNotRetryTransientFirstConnectionFailure(t *testing.T) {
+	transient := dialError("dial tcp 203.0.113.10:22: i/o timeout")
+	sessions := installSessionScript(t, transient, nil)
+
+	err := Connect(context.Background(), &config.ClientConfig{})
+	if !errors.Is(err, transient) {
+		t.Fatalf("Connect = %v, want the transient error", err)
+	}
+	if *sessions != 1 {
+		t.Fatalf("sessions = %d, want 1: the first connection must not be retried", *sessions)
+	}
+}
+
+// Each failed reconnect attempt logs exactly one line: the retry with its
+// wait and reason. A failed attempt is not an interrupted session, so only
+// the session that ran logs why it ended.
+func TestConnectLogsOneLinePerFailedReconnectAttempt(t *testing.T) {
+	hook := captureLogs(t)
+	waits := shortenReconnectDelays(t)
+	transient := dialError("dial tcp 203.0.113.10:22: i/o timeout")
+	sessions := installSessionScript(t, engine.ErrTunnelClosed, transient, transient, nil)
+
+	if err := Connect(context.Background(), &config.ClientConfig{}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if *sessions != 4 || len(*waits) != 3 {
+		t.Fatalf("sessions = %d and waits = %v, want 4 sessions and 3 waits", *sessions, *waits)
+	}
+	// Each line names the wait that follows the failed attempt.
+	retries := loggedLines(hook, "reconnect attempt failed; retrying in")
+	if len(retries) != len(*waits)-1 {
+		t.Fatalf("retry lines = %q, want one per failed attempt, before the waits %v", retries, (*waits)[1:])
+	}
+	for i, line := range retries {
+		want := fmt.Sprintf("reconnect attempt failed; retrying in %s: %v", (*waits)[i+1], transient)
+		if line != want {
+			t.Fatalf("retry line = %q, want %q", line, want)
+		}
+	}
+	if lines := loggedLines(hook, "session interrupted"); len(lines) != 1 {
+		t.Fatalf("session interrupted logged %d times (%q), want 1", len(lines), lines)
+	}
+}
+
+// Ctrl-C during a reconnect attempt ends Connect with the cancel and does
+// not announce a retry that will not happen.
+func TestConnectCancelDuringReconnectAttempt(t *testing.T) {
+	hook := captureLogs(t)
+	shortenReconnectDelays(t)
+	transient := dialError("dial tcp 203.0.113.10:22: i/o timeout")
+	sessions := installSessionScript(t, engine.ErrTunnelClosed, transient, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	script := runClientSession
+	runClientSession = func(c context.Context, cfg *config.ClientConfig, state *connectivityState) error {
+		err := script(c, cfg, state)
+		if *sessions == 2 {
+			// The user cancels while the failed attempt ends.
+			cancel()
+		}
+		return err
+	}
+	t.Cleanup(func() { runClientSession = script })
+
+	if err := Connect(ctx, &config.ClientConfig{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Connect = %v, want context.Canceled", err)
+	}
+	if *sessions != 2 {
+		t.Fatalf("sessions = %d, want 2: no attempt may start after the cancel", *sessions)
+	}
+	if lines := loggedLines(hook, "reconnect attempt failed; retrying in"); len(lines) != 0 {
+		t.Fatalf("a retry was announced after the cancel: %q", lines)
 	}
 }
 
