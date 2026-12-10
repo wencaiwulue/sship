@@ -160,9 +160,10 @@ class SshipVpnService : VpnService() {
         // no setMTU ioctl), so Builder.setMtu is the only MTU authority.
         private const val MTU = 1500
 
-        // Reconnect policy: at most five total attempts with exponential
-        // backoff 1s → 16s. Fresh connects are immediate; runtime drops delay
-        // before each retry. Permanent failures return immediately.
+        // Reconnect policy: a first connection makes at most five attempts,
+        // the first one immediate, then waits that double from 1s. A
+        // reconnect has no attempt limit and keeps doubling the wait up to
+        // 16s. Permanent failures return immediately.
         private const val BASE_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 16_000L
         private const val MAX_ATTEMPTS = 5
@@ -376,19 +377,19 @@ class SshipVpnService : VpnService() {
 
     /**
      * The single reconnect loop. A fresh connect (`resumed = false`) tries
-     * once immediately; after a drop (`resumed = true`) every attempt is
-     * preceded by the backoff delay and a Reconnecting state. Authentication,
-     * consent, refused connections, and permanent configuration failures break
-     * out immediately — they do not self-heal; transient failures retry up to
-     * [MAX_ATTEMPTS] total attempts with exponential backoff, then park in
-     * Failed for a manual retry.
+     * once immediately and then retries at most [MAX_ATTEMPTS] times in total.
+     * After a drop (`resumed = true`) there is no attempt limit: every attempt
+     * is preceded by the backoff delay and a Reconnecting state, for as long
+     * as the failure may heal by itself, until the user disconnects.
+     * Authentication, consent, refused connections, and permanent
+     * configuration failures break out immediately — they do not self-heal.
      */
     private suspend fun connectWithRetry(p: Profile, generation: Long, resumed: Boolean) {
         var attempt = 1
         var backoffMs = BASE_BACKOFF_MS
         var immediate = !resumed
         var last: Exception? = null
-        while (attempt <= MAX_ATTEMPTS) {
+        while (shouldAttemptConnect(resumed, attempt)) {
             // A queued profile switch supersedes this loop even if its job
             // cancellation arrived while a blocking JNI call was in flight.
             // Host-key pinning only updates fields; it is not a profile switch.
@@ -399,7 +400,7 @@ class SshipVpnService : VpnService() {
             } else {
                 VpnController.update(VpnState.Reconnecting(attemptProfile.displayName, attempt))
                 delay(backoffMs)
-                backoffMs = minOf(backoffMs * 2, MAX_BACKOFF_MS)
+                backoffMs = nextConnectBackoff(backoffMs)
                 if (!isCurrentCycle(p, generation)) return
             }
             val err = connectOnce(attemptProfile, generation)
@@ -774,7 +775,9 @@ class SshipVpnService : VpnService() {
                     msg.contains("publickey", ignoreCase = true)))
 
     // Permanent authentication, consent, and local configuration failures do
-    // not self-heal. Transient network/tunnel failures use the bounded backoff.
+    // not self-heal. Transient network/tunnel failures are retried with
+    // backoff: without an attempt limit for a reconnect, and with the five
+    // attempt limit only for a first connection.
     internal fun isRetriable(e: Exception): Boolean {
         // The merge failed against an edited/deleted store generation. Retrying
         // would reuse this cycle's unchanged stale snapshot and can never heal.
@@ -798,6 +801,19 @@ class SshipVpnService : VpnService() {
         )
         return permanentMarkers.none { msg.contains(it, ignoreCase = true) }
     }
+
+    /**
+     * Whether another connection attempt may follow. A fresh connect is
+     * bounded by [MAX_ATTEMPTS]; a reconnect after an established session is
+     * not, because a network that is still down after sleep must be retried
+     * until it is back or the user disconnects.
+     */
+    internal fun shouldAttemptConnect(resumed: Boolean, attempt: Int): Boolean =
+        resumed || attempt <= MAX_ATTEMPTS
+
+    /** The wait before the next attempt: double the last one, at most [MAX_BACKOFF_MS]. */
+    internal fun nextConnectBackoff(currentBackoffMs: Long): Long =
+        minOf(currentBackoffMs * 2, MAX_BACKOFF_MS)
 
     private class VpnPermissionDeniedException : IOException("VPN permission denied")
 

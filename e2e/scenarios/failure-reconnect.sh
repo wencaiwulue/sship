@@ -4,7 +4,7 @@
 source e2e/lib/network.sh || return 1
 source e2e/lib/faults.sh || return 1
 
-SCENARIOS=("bad_auth" "host_key_change" "auto_install" "sshd_restart" "network_disconnect" "netem_delay_loss" "control_interruption" "data_interruption" "peer_restart" "peer_stale_lease" "permanent_no_retry" "connectivity_check")
+SCENARIOS=("bad_auth" "host_key_change" "auto_install" "sshd_restart" "network_disconnect" "netem_delay_loss" "control_interruption" "data_interruption" "peer_restart" "peer_stale_lease" "permanent_no_retry" "connectivity_check" "reconnect_persists")
 
 COMPOSE_FILE=e2e/smoke-compose.yml
 export COMPOSE_FILE
@@ -386,6 +386,29 @@ scenario_network_disconnect() {
     fault_network_connected sshd tunnelnet 172.28.1.2 || return $?
     stop_client client || return $?
     printf 'network_disconnect: original IP/aliases were restored and the same client recovered\n'
+}
+
+# The path to the server disappears after the tunnel is up. Every reconnect
+# attempt times out; the client keeps retrying instead of exiting, and
+# recovers in the same process once the path is back.
+scenario_reconnect_persists() {
+    compose_up sshd httpbin client || return $?
+    start_client client ipv4 --ssh-addr 172.28.1.2:22 --extra-cidr 172.28.2.0/24 || return $?
+    wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' || return $?
+    local pid
+    pid=$(client_pid client) || return $?
+
+    fault_network_disconnect sshd tunnelnet 172.28.1.2 || return $?
+    # Two failed attempts prove the loop goes on past a single failure.
+    wait_log_count client 'reconnect attempt failed; retrying in' 2 240 || return $?
+    assert_client_pid client "$pid" || return $?
+
+    fault_network_reconnect sshd tunnelnet || return $?
+    wait_http client "http://$TARGET_HTTP/get" '"url": "http://172.28.2.100/get"' 60 || return $?
+    assert_client_pid client "$pid" || return $?
+    fault_network_connected sshd tunnelnet 172.28.1.2 || return $?
+    stop_client client || return $?
+    printf 'reconnect_persists: the client retried through a network outage and recovered in the same process\n'
 }
 
 scenario_netem_delay_loss() {

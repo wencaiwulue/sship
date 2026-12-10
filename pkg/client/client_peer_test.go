@@ -15,11 +15,11 @@ import (
 )
 
 func TestConnectRetriesOnlySubscriptionInterruption(t *testing.T) {
-	oldRun, oldDelay := runClientSession, peerSubscriptionReconnectDelay
+	oldRun, oldDelay := runClientSession, reconnectBaseDelay
 	t.Cleanup(func() {
-		runClientSession, peerSubscriptionReconnectDelay = oldRun, oldDelay
+		runClientSession, reconnectBaseDelay = oldRun, oldDelay
 	})
-	peerSubscriptionReconnectDelay = 0
+	reconnectBaseDelay = 0
 
 	calls := 0
 	runClientSession = func(context.Context, *config.ClientConfig, *connectivityState) error {
@@ -51,11 +51,11 @@ func TestConnectRetriesOnlySubscriptionInterruption(t *testing.T) {
 }
 
 func TestConnectRetriesTunnelInterruption(t *testing.T) {
-	oldRun, oldDelay := runClientSession, peerSubscriptionReconnectDelay
+	oldRun, oldDelay := runClientSession, reconnectBaseDelay
 	t.Cleanup(func() {
-		runClientSession, peerSubscriptionReconnectDelay = oldRun, oldDelay
+		runClientSession, reconnectBaseDelay = oldRun, oldDelay
 	})
-	peerSubscriptionReconnectDelay = 0
+	reconnectBaseDelay = 0
 
 	calls := 0
 	runClientSession = func(context.Context, *config.ClientConfig, *connectivityState) error {
@@ -74,11 +74,11 @@ func TestConnectRetriesTunnelInterruption(t *testing.T) {
 }
 
 func TestConnectDoesNotRetryPermanentFailures(t *testing.T) {
-	oldRun, oldDelay := runClientSession, peerSubscriptionReconnectDelay
+	oldRun, oldDelay := runClientSession, reconnectBaseDelay
 	t.Cleanup(func() {
-		runClientSession, peerSubscriptionReconnectDelay = oldRun, oldDelay
+		runClientSession, reconnectBaseDelay = oldRun, oldDelay
 	})
-	peerSubscriptionReconnectDelay = 0
+	reconnectBaseDelay = 0
 
 	for _, failure := range []string{
 		`invalid mode "invalid"`,

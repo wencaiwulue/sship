@@ -155,9 +155,9 @@ func TestConnectivityStatePolicy(t *testing.T) {
 // A session that ends because of the connectivity check gets a fresh session,
 // and the next session knows that this outage already reconnected.
 func TestConnectReconnectsOnceForConnectivity(t *testing.T) {
-	oldRun, oldDelay := runClientSession, peerSubscriptionReconnectDelay
-	peerSubscriptionReconnectDelay = time.Millisecond
-	t.Cleanup(func() { runClientSession, peerSubscriptionReconnectDelay = oldRun, oldDelay })
+	oldRun, oldDelay := runClientSession, reconnectBaseDelay
+	reconnectBaseDelay = time.Millisecond
+	t.Cleanup(func() { runClientSession, reconnectBaseDelay = oldRun, oldDelay })
 
 	sessions := 0
 	var last *connectivityState
