@@ -774,7 +774,9 @@ class SshipVpnService : VpnService() {
                     msg.contains("publickey", ignoreCase = true)))
 
     // Permanent authentication, consent, and local configuration failures do
-    // not self-heal. Transient network/tunnel failures use the bounded backoff.
+    // not self-heal. Transient network/tunnel failures are retried with
+    // backoff: without an attempt limit for a reconnect, and with the five
+    // attempt limit only for a first connection.
     internal fun isRetriable(e: Exception): Boolean {
         // The merge failed against an edited/deleted store generation. Retrying
         // would reuse this cycle's unchanged stale snapshot and can never heal.

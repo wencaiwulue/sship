@@ -216,7 +216,12 @@ with an old server, but not with a new one. "Same" means the same `X.Y`: any
 
 Invalid modes such as `--mode bogus` are rejected with an error; the client
 does not silently fall back to global mode. If the tunnel dies, the CLI logs
-`tunnel closed` before exiting with a non-zero status.
+`tunnel closed` and reconnects. When a reconnect fails for a transient reason,
+for example because the network is still down after the computer woke from
+sleep, the CLI keeps retrying: the wait doubles from 1 second to 16 seconds and
+starts over whenever a connection is established again. Errors that cannot heal
+by themselves, such as a rejected login, a wrong address or a server that is not
+running, end the client at once with that error. Press Ctrl-C to stop retrying.
 
 ### Connectivity self-check
 
@@ -461,12 +466,14 @@ storage) or an HTTPS URL. Use IP-based
 rules: `DIRECT` connections bypass the tunnel (including local-network access),
 while `PROXY` connections use the SSH server. The **Logs** tab shows engine
 messages for SSH dialing, tunnel setup, forwarding, and reconnect failures.
-A connect cycle makes at most **five total attempts**. Fresh connects start
+A first connection makes at most **five total attempts**. Fresh connects start
 immediately; after a runtime drop, retries use exponential backoff from 1 to 16
 seconds. Authentication failures, denied/revoked consent, refused connections,
 and permanent configuration errors (invalid SSH/mode/PAC/key settings,
 unresolvable hostnames, or loopback-only remote DNS) stop immediately. Other
-transient failures end in Failed after the fifth attempt for manual retry.
+transient failures end a first connection in Failed after the fifth attempt,
+for manual retry. On Android a reconnect is retried until it succeeds or the
+user taps Disconnect; only the first connection gives up after five attempts.
 
 SSH passwords and imported keys are stored in app-private storage, not in a
 hardware-backed keystore. Anyone who gains access to that data on an unlocked
