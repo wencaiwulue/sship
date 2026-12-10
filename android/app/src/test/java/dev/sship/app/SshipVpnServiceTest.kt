@@ -113,6 +113,24 @@ class SshipVpnServiceTest {
     }
 
     @Test
+    fun `a reconnect has no attempt limit but a fresh connect keeps five attempts`() {
+        val service = SshipVpnService()
+        assertTrue(service.shouldAttemptConnect(resumed = true, attempt = 1))
+        assertTrue(service.shouldAttemptConnect(resumed = true, attempt = 5))
+        assertTrue(service.shouldAttemptConnect(resumed = true, attempt = 500))
+        assertTrue(service.shouldAttemptConnect(resumed = false, attempt = 5))
+        assertFalse(service.shouldAttemptConnect(resumed = false, attempt = 6))
+    }
+
+    @Test
+    fun `reconnect backoff doubles up to sixteen seconds`() {
+        val service = SshipVpnService()
+        assertEquals(2_000L, service.nextConnectBackoff(1_000L))
+        assertEquals(16_000L, service.nextConnectBackoff(8_000L))
+        assertEquals(16_000L, service.nextConnectBackoff(16_000L))
+    }
+
+    @Test
     fun `connectivity warning is shown on the connected state only`() {
         val connected = VpnState.Connected(profileName = "work", since = 1L)
         // The helper returns the base type; the warning lives on Connected.
