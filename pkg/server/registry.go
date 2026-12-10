@@ -405,7 +405,10 @@ func (r *PeerRegistry) serve() (err error) {
 				state.backgroundErr = errors.Join(state.backgroundErr, r.unregister(state, command.entry))
 			case registryWriterUnregister:
 				if state.bySession[command.entry.record.sessionID] == command.entry {
-					writerErr := fmt.Errorf("snapshot writer for session %q: %w", command.entry.record.sessionID, command.cause)
+					var writerErr error
+					if command.cause != nil {
+						writerErr = fmt.Errorf("snapshot writer for session %q: %w", command.entry.record.sessionID, command.cause)
+					}
 					state.backgroundErr = errors.Join(state.backgroundErr, writerErr, r.unregister(state, command.entry))
 				}
 			case registryLookup:
@@ -682,11 +685,15 @@ func (r *PeerRegistry) watchSnapshotWriter(entry *registryEntry, watchers *sync.
 	if r.ctx.Err() != nil {
 		return
 	}
-	if err := entry.writer.actor.Wait(); err != nil {
-		select {
-		case r.commands <- registryCommand{kind: registryWriterUnregister, entry: entry, cause: err}:
-		case <-r.ctx.Done():
-		}
+	// A writer that ended without an error still means its control stream is
+	// gone, for example because the session is shutting down. The entry is
+	// revoked either way; a pending lease probe is resolved without waiting
+	// for its timeout. The command is a no-op when the entry was already
+	// unregistered, which is the case when Close ended the writer.
+	err := entry.writer.actor.Wait()
+	select {
+	case r.commands <- registryCommand{kind: registryWriterUnregister, entry: entry, cause: err}:
+	case <-r.ctx.Done():
 	}
 }
 

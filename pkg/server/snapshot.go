@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/yamux"
+
 	"github.com/wencaiwulue/sship/internal/lifecycle"
 	"github.com/wencaiwulue/sship/pkg/peer"
 )
@@ -117,10 +119,8 @@ func (w *snapshotWriter) run(ctx context.Context, _ *lifecycle.Actor) error {
 			return nil
 		}
 		if message := w.takeMessage(); message != nil {
-			if err := peer.WriteControlMessage(w.control, *message); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
+			stop, err := w.writeControl(ctx, *message)
+			if stop || err != nil {
 				return err
 			}
 			continue
@@ -142,14 +142,38 @@ func (w *snapshotWriter) run(ctx context.Context, _ *lifecycle.Actor) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if err := peer.WriteControlMessage(w.control, chunk); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
+			stop, err := w.writeControl(ctx, chunk)
+			if stop || err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// writeControl writes one frame to the control stream. stop reports that the
+// writer must end: it was cancelled, or the failure only says that the
+// control stream or its session is already closed. Ending is clean in both
+// cases and returns a nil error. A closed stream is the normal end of a
+// registration whose session is shutting down, not a writer failure: the
+// registry still revokes the registration when the writer ends. Any other
+// write failure is returned and ends the writer with that error.
+func (w *snapshotWriter) writeControl(ctx context.Context, message any) (stop bool, err error) {
+	err = peer.WriteControlMessage(w.control, message)
+	if err == nil {
+		return false, nil
+	}
+	if ctx.Err() != nil || isClosedWrite(err) {
+		return true, nil
+	}
+	return false, err
+}
+
+// isClosedWrite reports a write failure caused only by the control stream or
+// its session already being closed.
+func isClosedWrite(err error) bool {
+	return errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, yamux.ErrStreamClosed) ||
+		errors.Is(err, yamux.ErrSessionShutdown)
 }
 
 func (w *snapshotWriter) takePending() *PeerSnapshot {
