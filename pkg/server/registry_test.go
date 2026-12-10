@@ -382,14 +382,15 @@ func TestRegistryWriterFailureRevokesWhileControlReadStaysOpen(t *testing.T) {
 			}
 			assertPeerClosed(t, control.peer)
 			assertCurrentSnapshot(t, registry, 2)
-			for _, wantRevision := range []uint64{1, 2} {
-				snapshot := readOneCompleteSnapshot(t, observer)
-				if snapshot.Revision != wantRevision {
-					t.Fatalf("observer snapshot revision = %d, want %d", snapshot.Revision, wantRevision)
-				}
-				if wantRevision == 2 && len(snapshot.Addresses) != 0 {
-					t.Fatalf("observer did not converge after writer failure: %#v", snapshot)
-				}
+			// A busy observer writer may still hold revision 1 when revision 2
+			// replaces it, because pending snapshots are coalesced. What must
+			// hold is that the observer converges on the empty address set.
+			var snapshot peer.PeerSnapshot
+			for len(snapshot.Addresses) != 0 || snapshot.Revision == 0 {
+				snapshot = readOneCompleteSnapshot(t, observer)
+			}
+			if snapshot.Revision != 2 {
+				t.Fatalf("observer converged on revision %d, want 2", snapshot.Revision)
 			}
 
 			replacement := testSharedRegistration(t, "replacement-session", "replacement-client")

@@ -306,6 +306,33 @@ func TestSnapshotWriterCloseJoinsCleanupErrors(t *testing.T) {
 	}
 }
 
+// A write that fails only because the control stream or its session is
+// already closed is the normal end of a registration whose session is
+// shutting down. It must not be reported as a writer failure: the control
+// reader sees EOF and the registry revokes the registration.
+func TestSnapshotWriterEndsCleanlyWhenControlIsClosed(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+	}{
+		{"stream closed", yamux.ErrStreamClosed},
+		{"session shutdown", yamux.ErrSessionShutdown},
+		{"connection closed", net.ErrClosed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conn := &snapshotWriteErrorConn{snapshotTestConn: newSnapshotTestConn(), err: c.err}
+			writer := newSnapshotWriter(context.Background(), conn)
+			if !writer.Offer(Snapshot([]string{"198.18.0.2"}, 1)) {
+				t.Fatal("Offer rejected")
+			}
+			waitSnapshotWriterDone(t, writer)
+			if err := writer.Close(); err != nil {
+				t.Fatalf("Close = %v, want no error for a closed control stream", err)
+			}
+		})
+	}
+}
+
 func TestSnapshotWriterYamuxCloseWithoutRemoteFIN(t *testing.T) {
 	clientConn, serverConn := net.Pipe()
 	clientSession, err := yamux.Client(clientConn, nil)
