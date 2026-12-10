@@ -279,7 +279,11 @@ scenario_server_active_close() {
     compose_up sshd httpbin udp-echo client || return $?
     compose exec -T -d udp-echo socat 'TCP4-LISTEN:18083,bind=0.0.0.0,reuseaddr,fork' ECHO || return $?
     wait_tcp udp-echo 127.0.0.1 18083 || return $?
-    start_client client ipv4 --extra-cidr 172.28.2.0/24 || return $?
+    # Dial the server by its tunnel-network address: this scenario stops and
+    # restarts the sshd container, and Docker's embedded DNS keeps answering
+    # SERVFAIL for the container name for a while after that. The reconnect
+    # must measure the server-side close, not the name lookup.
+    start_client client ipv4 --ssh-addr 172.28.1.2:22 --extra-cidr 172.28.2.0/24 || return $?
     compose exec -T client sh -c 'cat >/tmp/e2e-active.py' <<'PY' || return $?
 import os
 import socket
