@@ -35,7 +35,19 @@ object VpnController {
     private val _state = MutableStateFlow<VpnState>(VpnState.Disconnected)
     val state: StateFlow<VpnState> = _state
 
-    internal fun update(s: VpnState) { _state.value = s }
+    // Runs whenever the connection state changes. The service installs a
+    // hook that asks the engine to write out held log lines, so that a
+    // disconnect or a failed reconnect is on disk right away. Unit tests
+    // leave it empty because they cannot call into Go. SshipVpnService owns
+    // the hook and never uninstalls it: once installed, it stays in place for
+    // the life of the process.
+    @Volatile
+    internal var onStateChange: () -> Unit = {}
+
+    internal fun update(s: VpnState) {
+        onStateChange()
+        _state.value = s
+    }
 
     fun connect(ctx: Context, profile: Profile) {
         ctx.startService(
