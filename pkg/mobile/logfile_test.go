@@ -1,12 +1,58 @@
 package mobile
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// flushLogFilesNow writes out the queued lines and returns when they are on
+// disk or were dropped. Tests use it; the app uses FlushLogFiles.
+func flushLogFilesNow(t testing.TB) {
+	t.Helper()
+	logFileMu.RLock()
+	writer := logFileWriterInstance
+	logFileMu.RUnlock()
+	if writer == nil {
+		return
+	}
+	waitFor(t, writer, logFileRequest{reply: make(chan struct{}, 1)})
+}
+
+// stopLogFileWriter drains the queue, flushes, ends the writer and waits for
+// its goroutine. It is a no-op when no writer is running.
+func stopLogFileWriter() {
+	logFileMu.Lock()
+	writer := logFileWriterInstance
+	logFileWriterInstance = nil
+	logFileMu.Unlock()
+	if writer == nil {
+		return
+	}
+	writer.control <- logFileRequest{stop: true}
+	<-writer.done
+}
+
+func waitFor(t testing.TB, writer *logFileWriter, request logFileRequest) {
+	t.Helper()
+	select {
+	case writer.control <- request:
+	case <-writer.done:
+		return
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the log file writer did not answer a request")
+	}
+	select {
+	case <-request.reply:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the log file writer did not finish a request")
+	}
+}
 
 // startTestLogWriter points the file writer at a temporary directory with
 // small limits, and stops it when the test ends.
@@ -160,5 +206,158 @@ func TestLogDirectoryIsInstalledOnce(t *testing.T) {
 	flushLogFilesNow(t)
 	if !strings.Contains(readLogFile(t, filepath.Join(first, logFileBaseName)), "goes to the first directory") {
 		t.Fatal("a later call to SetLogDirectory redirected the log files")
+	}
+}
+
+// failingLogFile stands in for a disk that fills up: it lets its first write
+// through to the real file and fails every write after it.
+type failingLogFile struct {
+	io.WriteCloser
+	wrote int
+}
+
+func (f *failingLogFile) Write(p []byte) (int, error) {
+	if f.wrote > 0 {
+		return 0, errors.New("disk full")
+	}
+	n, err := f.WriteCloser.Write(p)
+	f.wrote += n
+	return n, err
+}
+
+// blockNextLogFileOpen makes the writer's next open wait until release is
+// closed. Later opens, and that one once released, use the real file.
+func blockNextLogFileOpen(t *testing.T, entered chan struct{}, release chan struct{}) {
+	t.Helper()
+	old := openLogFile
+	var once sync.Once
+	openLogFile = func(dir string) (io.WriteCloser, int, error) {
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			close(entered)
+			<-release
+		}
+		return old(dir)
+	}
+	restoreLogFileOpener(t, old)
+}
+
+// failNextLogFileOpen makes the writer's next open return a file that fails
+// every write after its first. The open after it uses the real file.
+func failNextLogFileOpen(t *testing.T) {
+	t.Helper()
+	old := openLogFile
+	var once sync.Once
+	openLogFile = func(dir string) (io.WriteCloser, int, error) {
+		first := false
+		once.Do(func() { first = true })
+		if !first {
+			return old(dir)
+		}
+		file, size, err := old(dir)
+		if err != nil {
+			return nil, 0, err
+		}
+		return &failingLogFile{WriteCloser: file}, size, nil
+	}
+	restoreLogFileOpener(t, old)
+}
+
+// restoreLogFileOpener puts the opener back once the writer has stopped, so
+// the goroutine never sees the change.
+func restoreLogFileOpener(t *testing.T, old func(dir string) (io.WriteCloser, int, error)) {
+	t.Helper()
+	t.Cleanup(func() {
+		stopLogFileWriter()
+		openLogFile = old
+	})
+}
+
+// waitForLogFile calls step, then asks for a flush, until the file contains
+// want, and returns the content. step may be nil.
+func waitForLogFile(t *testing.T, path, want string, step func()) string {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if step != nil {
+			step()
+		}
+		flushLogFilesNow(t)
+		if content, err := os.ReadFile(path); err == nil && strings.Contains(string(content), want) {
+			return string(content)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s does not hold %q within 3s:\n%s", filepath.Base(path), want, readLogFile(t, path))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestLogFileRecoversAfterFlushErrorOnOpenFile(t *testing.T) {
+	dir := startTestLogWriter(t, 2<<20)
+	path := filepath.Join(dir, logFileBaseName)
+	failNextLogFileOpen(t)
+
+	addLogToRing("kept before the disk filled")
+	flushLogFilesNow(t)
+	addLogToRing("dropped while the disk was full")
+	flushLogFilesNow(t)
+
+	// The writer drops lines until its retry wait is over, so the test keeps
+	// logging until one is written to a newly opened file.
+	content := waitForLogFile(t, path, "written after the disk recovered", func() {
+		addLogToRing("written after the disk recovered")
+	})
+	for _, want := range []string{"kept before the disk filled", "written after the disk recovered"} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("the log file lacks %q:\n%s", want, content)
+		}
+	}
+	if strings.Contains(content, "dropped while the disk was full") {
+		t.Fatalf("a line dropped during the failure was replayed:\n%s", content)
+	}
+	if names := LogFiles(); names != path {
+		t.Fatalf("LogFiles = %q, want only %q", names, path)
+	}
+}
+
+func TestLogFileFullQueueDropsLinesWithoutBlocking(t *testing.T) {
+	oldQueue := logFileQueueSize
+	logFileQueueSize = 1
+	dir := startTestLogWriter(t, 2<<20)
+	logFileQueueSize = oldQueue
+	entered, release := make(chan struct{}), make(chan struct{})
+	blockNextLogFileOpen(t, entered, release)
+
+	// The writer takes the first line and waits inside the open, so the one
+	// place in the queue is free for the second line only.
+	addLogToRing("taken by the writer")
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the log file writer did not open the file")
+	}
+	addLogToRing("kept in the queue")
+	start := time.Now()
+	addLogToRing("dropped because the queue is full")
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("logging blocked for %v while the queue was full", elapsed)
+	}
+	FlushLogFiles()
+	logFileMu.RLock()
+	writer := logFileWriterInstance
+	logFileMu.RUnlock()
+	if got := len(writer.control); got != 1 {
+		t.Errorf("the writer holds %d flush requests while busy, want 1", got)
+	}
+	close(release)
+
+	content := waitForLogFile(t, filepath.Join(dir, logFileBaseName), "kept in the queue", nil)
+	if strings.Contains(content, "dropped because the queue is full") {
+		t.Fatalf("a line dropped from a full queue reached the file:\n%s", content)
+	}
+	if !strings.Contains(GetLogs(), "dropped because the queue is full") {
+		t.Fatal("the in-memory log lost the line dropped from a full queue")
 	}
 }

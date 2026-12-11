@@ -3,14 +3,29 @@ package mobile
 import (
 	"bufio"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 )
+
+// openLogFile opens the log file in dir for appending and returns it with its
+// current size. It is a variable so tests can stand in for a failing disk.
+var openLogFile = func(dir string) (io.WriteCloser, int, error) {
+	file, err := os.OpenFile(filepath.Join(dir, logFileBaseName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, 0, err
+	}
+	return file, int(info.Size()), nil
+}
 
 // Log file limits. Variables so tests can use small values.
 var (
@@ -65,7 +80,7 @@ func SetLogDirectory(dir string) error {
 	writer := &logFileWriter{
 		dir:     dir,
 		queue:   make(chan string, logFileQueueSize),
-		control: make(chan logFileRequest),
+		control: make(chan logFileRequest, 1),
 		done:    make(chan struct{}),
 	}
 	logFileWriterInstance = writer
@@ -130,49 +145,6 @@ func logFileName(rotation int) string {
 		return logFileBaseName
 	}
 	return logFileBaseName + "." + strconv.Itoa(rotation)
-}
-
-// flushLogFilesNow writes out the queued lines and returns when they are on
-// disk or were dropped. Tests use it; the app uses FlushLogFiles.
-func flushLogFilesNow(t testing.TB) {
-	t.Helper()
-	logFileMu.RLock()
-	writer := logFileWriterInstance
-	logFileMu.RUnlock()
-	if writer == nil {
-		return
-	}
-	waitFor(t, writer, logFileRequest{reply: make(chan struct{}, 1)})
-}
-
-// stopLogFileWriter drains the queue, flushes, ends the writer and waits for
-// its goroutine. It is a no-op when no writer is running.
-func stopLogFileWriter() {
-	logFileMu.Lock()
-	writer := logFileWriterInstance
-	logFileWriterInstance = nil
-	logFileMu.Unlock()
-	if writer == nil {
-		return
-	}
-	writer.control <- logFileRequest{stop: true}
-	<-writer.done
-}
-
-func waitFor(t testing.TB, writer *logFileWriter, request logFileRequest) {
-	t.Helper()
-	select {
-	case writer.control <- request:
-	case <-writer.done:
-		return
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the log file writer did not answer a request")
-	}
-	select {
-	case <-request.reply:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the log file writer did not finish a request")
-	}
 }
 
 // run owns the log file. It ends when a stop request arrives, after writing
@@ -249,7 +221,7 @@ func (w *logFileWriter) drain(sink *logFileSink) error {
 // starts a new file at logFileMaxBytes.
 type logFileSink struct {
 	dir     string
-	file    *os.File
+	file    io.WriteCloser
 	out     *bufio.Writer
 	written int
 }
@@ -258,19 +230,16 @@ func (s *logFileSink) open() error {
 	if s.file != nil {
 		return nil
 	}
-	file, err := os.OpenFile(filepath.Join(s.dir, logFileBaseName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	file, size, err := openLogFile(s.dir)
 	if err != nil {
 		return err
 	}
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return err
-	}
-	s.file, s.out, s.written = file, bufio.NewWriter(file), int(info.Size())
+	s.file, s.out, s.written = file, bufio.NewWriter(file), size
 	return nil
 }
 
+// append queues one line for the file. On any error the sink lets go of the
+// file, so that the next attempt opens it again.
 func (s *logFileSink) append(line string) error {
 	if err := s.open(); err != nil {
 		return err
@@ -281,21 +250,33 @@ func (s *logFileSink) append(line string) error {
 		}
 	}
 	n, err := s.out.WriteString(line + "\n")
+	if err != nil {
+		s.drop()
+	}
 	s.written += n
 	return err
 }
 
+// flush writes out the buffered lines. On any error the sink lets go of the
+// file: bufio keeps the error of a failed flush, so writing on would fail
+// until the app restarts. What reached the disk stays in the file.
 func (s *logFileSink) flush() error {
 	if s.out == nil {
 		return nil
 	}
 	if err := s.out.Flush(); err != nil {
+		s.drop()
 		return err
 	}
-	if info, err := s.file.Stat(); err == nil {
-		s.written = int(info.Size())
-	}
 	return nil
+}
+
+// drop closes the file and throws away the lines the buffer still holds.
+func (s *logFileSink) drop() {
+	if s.file != nil {
+		_ = s.file.Close()
+	}
+	s.file, s.out, s.written = nil, nil, 0
 }
 
 // rotate closes the current file and moves the saved files one step back,
@@ -304,8 +285,7 @@ func (s *logFileSink) rotate() error {
 	if err := s.flush(); err != nil {
 		return err
 	}
-	_ = s.file.Close()
-	s.file, s.out, s.written = nil, nil, 0
+	s.drop()
 	for i := logFileKeep - 2; i >= 0; i-- {
 		_ = os.Rename(filepath.Join(s.dir, logFileName(i)), filepath.Join(s.dir, logFileName(i+1)))
 	}
@@ -313,11 +293,6 @@ func (s *logFileSink) rotate() error {
 }
 
 func (s *logFileSink) close() {
-	if s.out != nil {
-		_ = s.out.Flush()
-	}
-	if s.file != nil {
-		_ = s.file.Close()
-		s.file, s.out = nil, nil
-	}
+	_ = s.flush()
+	s.drop()
 }
