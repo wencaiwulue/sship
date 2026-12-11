@@ -578,6 +578,9 @@ git commit -m "feat(mobile): save log lines to rotating files"
 
 ### Task 2: Android wiring, sharing and documentation
 
+> **Corrections made during implementation (the code in this branch is authoritative):** `installLogFiles` also catches `LinkageError`, because a unit test builds the service without the Go library; the state-change hook is installed only when `installLogFiles` succeeds; both flush calls go through `requestLogFlush`, which does nothing without the Go library; and the share button reads the list of saved files from state that the existing IO polling refreshes, not from Go during composition.
+
+
 **Files:**
 - Create: `android/app/src/main/java/dev/sship/app/AppLogs.kt`
 - Modify: `android/app/src/main/java/dev/sship/app/MainActivity.kt`

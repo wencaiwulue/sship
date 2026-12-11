@@ -41,6 +41,7 @@ object VpnController {
     // leave it empty because they cannot call into Go. SshipVpnService owns
     // the hook and never uninstalls it: once installed, it stays in place for
     // the life of the process.
+    @Volatile
     internal var onStateChange: () -> Unit = {}
 
     internal fun update(s: VpnState) {

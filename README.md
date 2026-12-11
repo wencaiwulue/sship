@@ -479,7 +479,8 @@ user taps Disconnect; only the first connection gives up after five attempts.
 storage, so events from hours ago can still be exported. Up to three files of
 2 MB each are kept. On the Logs page, “Share saved logs” sends them through
 the system share sheet. The log never contains passwords or key contents, but
-it does contain the server address and the assigned peer addresses. The files
+it does contain the server address, the SSH host key fingerprint and the
+assigned peer addresses. The files
 are removed when the app is uninstalled.
 
 SSH passwords and imported keys are stored in app-private storage, not in a

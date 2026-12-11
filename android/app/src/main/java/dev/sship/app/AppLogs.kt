@@ -36,6 +36,19 @@ internal fun installLogFiles(context: Context): Boolean =
  * listing and the share, and it must not become an attachment that cannot be
  * opened.
  */
+/**
+ * Asks the engine to write out the log lines it is holding. Returns at once.
+ * Does nothing when the Go library is not available, which is the case in
+ * unit tests that run without it.
+ */
+internal fun requestLogFlush() {
+    try {
+        Mobile.flushLogFiles()
+    } catch (e: LinkageError) {
+        // Logging stays in memory only.
+    }
+}
+
 internal fun logFileUris(context: Context, paths: List<String>): List<Uri> =
     paths.filter { it.isNotBlank() }.mapNotNull { path ->
         val file = File(path)

@@ -32,7 +32,7 @@ import androidx.navigation.compose.rememberNavController
 import dev.sship.app.ui.ConnectScreen
 import dev.sship.app.ui.LogsScreen
 import dev.sship.app.ui.ProfilesScreen
-import dev.sship.mobile.Mobile
+import dev.sship.app.requestLogFlush
 
 class MainActivity : ComponentActivity() {
     private val notificationPermission =
@@ -59,7 +59,7 @@ class MainActivity : ComponentActivity() {
         // process at any time, so ask the engine to write out the log lines
         // it is holding. The call only queues that request and returns at
         // once; it does not wait for the lines to reach the disk.
-        Mobile.flushLogFiles()
+        requestLogFlush()
         super.onPause()
     }
 }

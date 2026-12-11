@@ -233,7 +233,7 @@ class SshipVpnService : VpnService() {
         // A unit test has no Go library: the install fails there and the
         // hook stays empty, so no state change calls into Go.
         if (installLogFiles(applicationContext)) {
-            VpnController.onStateChange = { Mobile.flushLogFiles() }
+            VpnController.onStateChange = { requestLogFlush() }
         }
         createChannel()
     }
