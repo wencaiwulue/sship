@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import dev.sship.app.shareLogFiles
 import dev.sship.mobile.Mobile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -93,6 +94,12 @@ fun LogsScreen() {
                 context.startActivity(Intent.createChooser(share, "Share sship logs"))
             }) {
                 Text("Share")
+            }
+            TextButton(
+                onClick = { shareLogFiles(context) },
+                enabled = Mobile.logFiles().isNotEmpty(),
+            ) {
+                Text("Share saved logs")
             }
         }
         Text(

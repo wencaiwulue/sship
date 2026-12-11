@@ -32,6 +32,7 @@ import androidx.navigation.compose.rememberNavController
 import dev.sship.app.ui.ConnectScreen
 import dev.sship.app.ui.LogsScreen
 import dev.sship.app.ui.ProfilesScreen
+import dev.sship.mobile.Mobile
 
 class MainActivity : ComponentActivity() {
     private val notificationPermission =
@@ -39,6 +40,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installLogFiles(applicationContext)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -50,6 +52,13 @@ class MainActivity : ComponentActivity() {
                 SshipApp()
             }
         }
+    }
+
+    override fun onPause() {
+        // The app is going to the background: the system may stop the
+        // process at any time, so write out the log lines being held.
+        Mobile.flushLogFiles()
+        super.onPause()
     }
 }
 

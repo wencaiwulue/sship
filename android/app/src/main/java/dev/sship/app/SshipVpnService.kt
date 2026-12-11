@@ -229,6 +229,12 @@ class SshipVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        // The service can be started by the system without the activity.
+        // A unit test has no Go library: the install fails there and the
+        // hook stays empty, so no state change calls into Go.
+        if (installLogFiles(applicationContext)) {
+            VpnController.onStateChange = { Mobile.flushLogFiles() }
+        }
         createChannel()
     }
 
