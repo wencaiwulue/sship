@@ -56,7 +56,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         // The app is going to the background: the system may stop the
-        // process at any time, so write out the log lines being held.
+        // process at any time, so ask the engine to write out the log lines
+        // it is holding. The call only queues that request and returns at
+        // once; it does not wait for the lines to reach the disk.
         Mobile.flushLogFiles()
         super.onPause()
     }

@@ -40,15 +40,23 @@ fun LogsScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var logs by remember { mutableStateOf("") }
+    // The saved log files, read by the polling loop below. The "Share saved
+    // logs" button only looks at this state: LogFiles stats the directory,
+    // which must not happen on the UI thread at every recomposition.
+    var savedLogFiles by remember { mutableStateOf<List<String>>(emptyList()) }
 
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                // GetLogs is a package-level Go function; gobind exposes it on
-                // the generated Mobile class using lowerCamelCase. Keep the
-                // locking/JNI/string-copy work off the UI dispatcher.
-                val snapshot = withContext(Dispatchers.IO) { Mobile.getLogs() }
+                // GetLogs and LogFiles are package-level Go functions; gobind
+                // exposes them on the generated Mobile class using
+                // lowerCamelCase. Keep the locking/JNI/string-copy and disk
+                // work off the UI dispatcher.
+                val (snapshot, savedPaths) = withContext(Dispatchers.IO) {
+                    Mobile.getLogs() to Mobile.logFiles()
+                }
                 logs = snapshot
+                savedLogFiles = savedPaths.split('\n').filter { it.isNotBlank() }
                 delay(2_000)
             }
         }
@@ -97,7 +105,7 @@ fun LogsScreen() {
             }
             TextButton(
                 onClick = { shareLogFiles(context) },
-                enabled = Mobile.logFiles().isNotEmpty(),
+                enabled = savedLogFiles.isNotEmpty(),
             ) {
                 Text("Share saved logs")
             }

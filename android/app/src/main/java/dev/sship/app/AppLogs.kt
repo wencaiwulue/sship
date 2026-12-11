@@ -30,10 +30,17 @@ internal fun installLogFiles(context: Context): Boolean =
         false
     }
 
-/** The saved log files as URIs the system share sheet may read. */
+/**
+ * The saved log files as URIs the system share sheet may read. A path whose
+ * file is gone is left out: rotation can delete the oldest file between the
+ * listing and the share, and it must not become an attachment that cannot be
+ * opened.
+ */
 internal fun logFileUris(context: Context, paths: List<String>): List<Uri> =
-    paths.filter { it.isNotBlank() }.map { path ->
-        FileProvider.getUriForFile(context, "${context.packageName}.logs", File(path))
+    paths.filter { it.isNotBlank() }.mapNotNull { path ->
+        val file = File(path)
+        if (!file.isFile) return@mapNotNull null
+        FileProvider.getUriForFile(context, "${context.packageName}.logs", file)
     }
 
 internal fun shareLogFilesIntent(uris: List<Uri>): Intent =

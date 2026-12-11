@@ -2,7 +2,9 @@ package dev.sship.app
 
 import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -46,5 +48,28 @@ class AppLogsTest {
     fun `no log file means nothing to share`() {
         logDirectory(context).deleteRecursively()
         assertTrue(logFileUris(context, listOf("", " ")).isEmpty())
+    }
+
+    @Test
+    fun `a file outside the logs directory cannot be shared`() {
+        val other = File(context.filesDir, "other.txt").apply { writeText("private") }
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                FileProvider.getUriForFile(context, "${context.packageName}.logs", other)
+            }
+        } finally {
+            other.delete()
+        }
+    }
+
+    @Test
+    fun `a path whose file is gone is left out`() {
+        val dir = logDirectory(context).apply { mkdirs() }
+        val missing = File(dir, "sship.log.2")
+        try {
+            assertTrue(logFileUris(context, listOf(missing.absolutePath)).isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }
