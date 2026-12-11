@@ -42,10 +42,13 @@ func addLogToRing(line string) {
 	if ring.count < ringSize {
 		ring.buf[(ring.start+ring.count)%ringSize] = entry
 		ring.count++
-		return
+	} else {
+		ring.buf[ring.start] = entry
+		ring.start = (ring.start + 1) % ringSize
 	}
-	ring.buf[ring.start] = entry
-	ring.start = (ring.start + 1) % ringSize
+	// The ring owns the line from here, so the file writer only gets a copy
+	// and never keeps the caller (which runs inside the VPN engine) waiting.
+	enqueueLogFile(entry)
 }
 
 // AddLog appends an app-authored line to the same ring the engine's logrus
