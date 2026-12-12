@@ -20,6 +20,13 @@ func wideWindowConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.StreamCloseTimeout = 0
 	cfg.MaxStreamWindowSize = 32 << 20
+	// The warm-up writes 2 MiB into 16 KiB socket buffers and relies on the
+	// peer draining them. On a loaded runner that draining can pause for
+	// longer than yamux's default 10 s, which fails the warm-up with
+	// "connection write timeout" before the test reaches what it measures.
+	// The timeout does not take part in the measurement: once the connection
+	// is frozen the write is stuck in the socket, and Close releases it.
+	cfg.ConnectionWriteTimeout = 60 * time.Second
 	return cfg
 }
 

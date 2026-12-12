@@ -319,6 +319,12 @@ scenario_custom_peer_pool() {
     printf 'custom_peer_pool: 10.42.0.0/24 issued .2/.3 with dynamic TCP/UDP and exact /32 routes\n'
 }
 
+# large_tcp receives 8 MiB through the tunnel and checks every byte. That
+# takes about 15 seconds on a quiet runner, but has exceeded the default
+# 120 seconds on a heavily loaded one. The scenario checks correctness, not
+# speed, so it gets a larger budget and keeps its assertions unchanged.
+timeout_large_tcp() { printf '300\n'; }
+
 scenario_large_tcp() {
     use_smoke_compose
     compose_up sshd half-close client || return $?

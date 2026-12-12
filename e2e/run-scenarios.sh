@@ -95,6 +95,18 @@ for scenario in "${SCENARIOS[@]}"; do
         skipped_reason="result directory preparation failed; sanitized results at $publish_dir"
         printf 'recovered results for %s: %s\n' "$scenario" "$publish_dir" >&2
     fi
+    # A group file can give one scenario a larger time budget by defining a
+    # function timeout_<scenario> that prints the budget in seconds. The budget
+    # only bounds how long a correct run may take: a scenario that moves a lot
+    # of data must not fail on a slow runner. The scenario's own assertions
+    # stay exactly as they are.
+    scenario_timeout=$E2E_SCENARIO_TIMEOUT
+    if declare -F "timeout_$safe_name" >/dev/null; then
+        budget_override=$( "timeout_$safe_name" ) || budget_override=''
+        if [[ "$budget_override" =~ ^[1-9][0-9]*$ ]]; then
+            scenario_timeout=$budget_override
+        fi
+    fi
     raw_dir="$scratch_root/$group/$safe_name"
     if ! mkdir -p "$raw_dir"; then
         printf 'could not prepare private scenario scratch directory\n' >&2
@@ -109,7 +121,7 @@ for scenario in "${SCENARIOS[@]}"; do
         printf '%s\n' "$skipped_reason" >"$raw_dir/scenario.log"
         scenario_rc=125
     else
-        E2E_GROUP_FILE=$group_file python3 e2e/lib/timeout.py "$E2E_SCENARIO_TIMEOUT" \
+        E2E_GROUP_FILE=$group_file python3 e2e/lib/timeout.py "$scenario_timeout" \
             bash -c '
                 set -uo pipefail
                 source e2e/lib/scenario.sh || exit 1
@@ -132,7 +144,7 @@ for scenario in "${SCENARIOS[@]}"; do
     else
         case "$scenario_rc" in
             0) ;;
-            124) reason="scenario timed out after ${E2E_SCENARIO_TIMEOUT}s" ;;
+            124) reason="scenario timed out after ${scenario_timeout}s" ;;
             *) reason="scenario exited $scenario_rc" ;;
         esac
     fi
