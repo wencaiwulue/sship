@@ -26,6 +26,16 @@ func dialError(message string) error {
 	return fmt.Errorf("ssh dial: dial SSH sshd:22: %w: %w", errors.New(message), ssh.ErrSSHConnect)
 }
 
+// The reconnect exceptions must be failures that count as permanent
+// elsewhere; otherwise the list says nothing.
+func TestTransientOnReconnectArePermanentMarkers(t *testing.T) {
+	for _, marker := range transientOnReconnect {
+		if !slices.Contains(permanentConnectMarkers, marker) {
+			t.Fatalf("%q is not a permanent marker", marker)
+		}
+	}
+}
+
 func TestRetriableConnectFailure(t *testing.T) {
 	cases := []struct {
 		name string
@@ -35,11 +45,13 @@ func TestRetriableConnectFailure(t *testing.T) {
 		// Transient: nothing the user can fix by editing anything.
 		{"dns server failing", dialError("dial tcp: lookup sshd on 127.0.0.11:53: server misbehaving"), true},
 		{"dial timeout", dialError("dial tcp 203.0.113.10:22: i/o timeout"), true},
+		// The address resolved before: a failed lookup now means the network
+		// or its name service is down, not that the address is wrong.
+		{"no such host during a reconnect", dialError("dial tcp: lookup ssh.example.com: no such host"), true},
 		{"network unreachable", dialError("dial tcp 203.0.113.10:22: connect: network is unreachable"), true},
 		{"handshake interrupted", fmt.Errorf("ssh dial: %w", ssh.ErrSSHConnect), true},
 		// Permanent: the same list Android uses.
 		{"connection refused", dialError("dial tcp 203.0.113.10:22: connect: connection refused"), false},
-		{"no such host", dialError("dial tcp: lookup ssh.example.com: no such host"), false},
 		{"host key changed", dialError("ssh: handshake failed: host key changed for sshd:22"), false},
 		{"password rejected", dialError("ssh: handshake failed: unable to authenticate, attempted methods [none password], no supported methods remain"), false},
 		{"key rejected", fmt.Errorf("ssh dial: %w: %w", errors.New("ssh: handshake failed: publickey"), ssh.ErrSSHConnect), false},
@@ -303,6 +315,21 @@ func TestConnectStopsOnPermanentReconnectFailure(t *testing.T) {
 	}
 	if *sessions != 2 {
 		t.Fatalf("sessions = %d, want 2: the permanent failure must not be retried", *sessions)
+	}
+}
+
+// A name lookup that fails while the network is still down after sleep is
+// retried like any other transient failure: the address worked a moment ago.
+func TestConnectRetriesUnknownHostOnReconnect(t *testing.T) {
+	shortenReconnectDelays(t)
+	lookup := dialError("dial tcp: lookup ssh.example.com: no such host")
+	sessions := installSessionScript(t, engine.ErrTunnelClosed, lookup, lookup, nil)
+
+	if err := Connect(context.Background(), &config.ClientConfig{}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if *sessions != 4 {
+		t.Fatalf("sessions = %d, want 4: the failed lookups must be retried", *sessions)
 	}
 }
 
