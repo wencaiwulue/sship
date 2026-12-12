@@ -13,7 +13,7 @@ cleanup_fixtures() {
         "${fixture_prefix}redaction.sh" "${fixture_prefix}prep.sh" \
         "${fixture_prefix}docker.sh" "${fixture_prefix}recovery.sh" \
         "${fixture_prefix}pid_zero.sh" "${fixture_prefix}faults.sh" "${fixture_prefix}fault_publish.sh" \
-        "${fixture_prefix}nested.sh"
+        "${fixture_prefix}nested.sh" "${fixture_prefix}budget.sh"
     if [ -f "$root/host/host.pid" ]; then
         kill -KILL "$(cat "$root/host/host.pid")" 2>/dev/null || true
     fi
@@ -63,6 +63,24 @@ cleanup_runner_cleanup() {
     printf 'cleaned\n' >>"$E2E_CURRENT_RESULT_DIR/cleanup.txt"
     return 23
 }
+docker() {
+    if [ "$1" = compose ]; then
+        shift
+        if [ "$1" = -p ]; then shift 2; fi
+        printf '%s\n' "${1:-}" >>"$E2E_FIXTURE_ROOT/compose-events.txt"
+        return 0
+    fi
+    return 0
+}
+EOF
+
+cat >"${fixture_prefix}budget.sh" <<'EOF'
+SCENARIOS=("budget_override" "budget_default")
+scenario_budget_override() { python3 -c 'import time; time.sleep(2)'; }
+scenario_budget_default() { python3 -c 'import time; time.sleep(2)'; }
+# The same work as budget_default, with a larger time budget.
+timeout_budget_override() { printf '5\n'; }
+cleanup_runner_budget() { printf 'cleaned\n' >>"$E2E_CURRENT_RESULT_DIR/cleanup.txt"; }
 docker() {
     if [ "$1" = compose ]; then
         shift
@@ -521,7 +539,23 @@ PY
     rm -f "$directory/unrelated.pid"
 }
 
-for case_name in host cleanup invalid binary missing_pid writer redaction prep docker recovery pid_zero faults fault_publish nested_timeout; do
+case_budget() {
+    local directory=$root/budget
+    local artifacts=$directory/artifacts
+    mkdir -p "$directory"
+    set +e
+    E2E_FIXTURE_ROOT="$directory" E2E_ARTIFACTS_ROOT="$artifacts" E2E_SCENARIO_TIMEOUT=1 \
+        ./e2e/run-scenarios.sh runner_budget >"$directory/run.log" 2>&1
+    local rc=$?
+    set -e
+    [ "$rc" -ne 0 ]
+    assert_common "$artifacts/runner_budget/budget_override" budget_override PASS
+    assert_common "$artifacts/runner_budget/budget_default" budget_default TIMEOUT
+    grep -q 'scenario timed out after 1s' "$artifacts/runner_budget/budget_default/result.json"
+    assert_no_secrets "$directory"
+}
+
+for case_name in host cleanup invalid binary missing_pid writer redaction prep docker recovery pid_zero faults fault_publish nested_timeout budget; do
     if [ "$requested" = all ] || [ "$requested" = "$case_name" ]; then
         "case_$case_name"
         printf 'EDGE %s PASS\n' "$case_name"

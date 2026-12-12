@@ -39,6 +39,15 @@ jobs:
           echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1)" >> "$GITHUB_ENV"
 
+      # Robolectric downloads its android-all jar from Maven Central into
+      # ~/.m2 on every run, and Maven Central answers 429 now and then, which
+      # fails every unit test. setup-gradle caches only ~/.gradle.
+      - name: Cache Robolectric dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-${{ runner.os }}-${{ hashFiles('android/app/build.gradle.kts') }}
+
       - name: Install pinned gobind
         run: |
           mkdir -p "$RUNNER_TEMP/mobile-tools"
