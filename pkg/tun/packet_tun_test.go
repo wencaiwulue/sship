@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -80,5 +81,52 @@ func TestPacketTUNRejectsOversizedRead(t *testing.T) {
 	}
 	if _, err := device.Conn().Read(make([]byte, 10)); !errors.Is(err, io.ErrShortBuffer) {
 		t.Fatalf("Read = %v, want io.ErrShortBuffer", err)
+	}
+}
+
+func TestPacketTUNReplacedDeadlineDoesNotEndRead(t *testing.T) {
+	device := NewPacketTUN()
+	conn := device.Conn()
+
+	if err := conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	errs := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(make([]byte, 1500))
+		errs <- err
+	}()
+	device.Close()
+	select {
+	case err := <-errs:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Read = %v, want net.ErrClosed: the replaced deadline still ended the read", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Read did not return after Close")
+	}
+}
+
+func TestPacketTUNStartsNoGoroutineForADeadline(t *testing.T) {
+	device := NewPacketTUN()
+	conn := device.Conn()
+	before := runtime.NumGoroutine()
+
+	if err := conn.SetReadDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if now := runtime.NumGoroutine(); now != before {
+		t.Fatalf("goroutines: %d before the deadlines, %d after Close", before, now)
 	}
 }

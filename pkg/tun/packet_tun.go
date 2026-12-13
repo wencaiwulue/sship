@@ -72,14 +72,14 @@ type packetConn struct {
 	toDevice      chan []byte
 	closed        chan struct{}
 	once          sync.Once
-	readDeadline  chan struct{}
-	writeDeadline chan struct{}
+	readDeadline  *time.Timer
+	writeDeadline *time.Timer
 	mu            sync.Mutex
 }
 
 func (c *packetConn) Read(b []byte) (int, error) {
 	c.mu.Lock()
-	deadline := c.readDeadline
+	deadline := timerChannel(c.readDeadline)
 	c.mu.Unlock()
 	select {
 	case packet := <-c.toEngine:
@@ -102,7 +102,7 @@ func (c *packetConn) Read(b []byte) (int, error) {
 
 func (c *packetConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
-	deadline := c.writeDeadline
+	deadline := timerChannel(c.writeDeadline)
 	c.mu.Unlock()
 	stored := append([]byte(nil), b...)
 	select {
@@ -141,7 +141,19 @@ func (c *packetConn) Close() error {
 }
 
 func (c *packetConn) close() {
-	c.once.Do(func() { close(c.closed) })
+	c.once.Do(func() {
+		c.mu.Lock()
+		if c.readDeadline != nil {
+			c.readDeadline.Stop()
+			c.readDeadline = nil
+		}
+		if c.writeDeadline != nil {
+			c.writeDeadline.Stop()
+			c.writeDeadline = nil
+		}
+		c.mu.Unlock()
+		close(c.closed)
+	})
 }
 
 func (c *packetConn) LocalAddr() net.Addr  { return packetAddr{} }
@@ -162,24 +174,29 @@ func (c *packetConn) SetWriteDeadline(t time.Time) error {
 	return c.setDeadline(&c.writeDeadline, t)
 }
 
-// setDeadline replaces the deadline channel. A timer from an earlier deadline
-// closes only its own channel, so it cannot end a later read or write.
-func (c *packetConn) setDeadline(slot *chan struct{}, t time.Time) error {
+// timerChannel returns the channel of a running timer, or nil (which blocks
+// forever) when no deadline is set.
+func timerChannel(timer *time.Timer) <-chan time.Time {
+	if timer == nil {
+		return nil
+	}
+	return timer.C
+}
+
+// setDeadline replaces the deadline timer. The timer of an earlier deadline is
+// stopped first, and a stopped timer can no longer fire, so it cannot end a
+// later read or write.
+func (c *packetConn) setDeadline(slot **time.Timer, t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if *slot != nil {
+		(*slot).Stop()
 		*slot = nil
 	}
 	if t.IsZero() {
 		return nil
 	}
-	timer := time.NewTimer(time.Until(t))
-	expired := make(chan struct{})
-	*slot = expired
-	go func() {
-		<-timer.C
-		close(expired)
-	}()
+	*slot = time.NewTimer(time.Until(t))
 	return nil
 }
 
