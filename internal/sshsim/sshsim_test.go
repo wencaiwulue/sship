@@ -1,0 +1,129 @@
+package sshsim
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	gossh "golang.org/x/crypto/ssh"
+)
+
+const testPassword = "sshsim-test-password"
+
+// startTestServer runs Serve on a fresh loopback port and returns its address.
+func startTestServer(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, listener, testPassword) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("Serve = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Serve did not return after its context ended")
+		}
+	})
+	return listener.Addr().String()
+}
+
+func dialTestServer(t *testing.T, password string) *gossh.Client {
+	t.Helper()
+	client, err := gossh.Dial("tcp", startTestServer(t), &gossh.ClientConfig{
+		User:            "tester",
+		Auth:            []gossh.AuthMethod{gossh.Password(password)},
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	return client
+}
+
+func TestServeRunsCommand(t *testing.T) {
+	client := dialTestServer(t, testPassword)
+
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	output, err := session.Output("echo ok")
+	if err != nil {
+		t.Fatalf("Output: %v", err)
+	}
+	if string(output) != "ok\n" {
+		t.Fatalf("output = %q", output)
+	}
+}
+
+func TestServeOpensDirectChannel(t *testing.T) {
+	client := dialTestServer(t, testPassword)
+
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			conn, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer conn.Close(); io.Copy(conn, conn) }()
+		}
+	}()
+
+	channel, err := client.Dial("tcp", echo.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer channel.Close()
+	if _, err := channel.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	// A direct-tcpip channel does not support deadlines, so the read is bounded
+	// by a timer instead.
+	reply := make([]byte, 4)
+	read := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(channel, reply)
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatalf("reading the echo: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out reading the echo")
+	}
+	if string(reply) != "ping" {
+		t.Fatalf("reply = %q", reply)
+	}
+}
+
+func TestServeRejectsWrongPassword(t *testing.T) {
+	_, err := gossh.Dial("tcp", startTestServer(t), &gossh.ClientConfig{
+		User:            "tester",
+		Auth:            []gossh.AuthMethod{gossh.Password("wrong")},
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("Dial with a wrong password succeeded")
+	}
+}
