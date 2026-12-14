@@ -120,7 +120,7 @@ func (s *server) handle(raw net.Conn) {
 		return
 	}
 
-	go gossh.DiscardRequests(requests)
+	s.discardRequests(requests)
 	for newChannel := range channels {
 		switch newChannel.ChannelType() {
 		case "session":
@@ -142,12 +142,22 @@ func (s *server) handle(raw net.Conn) {
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
-				forwardTCP(s.ctx, channel, extra, channelRequests)
+				s.forwardTCP(channel, extra, channelRequests)
 			}()
 		default:
 			newChannel.Reject(gossh.UnknownChannelType, "sshsim: unsupported channel type")
 		}
 	}
+}
+
+// discardRequests drains requests until the library closes them. It is
+// registered with the wait group so Serve does not return before it ends.
+func (s *server) discardRequests(requests <-chan *gossh.Request) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		gossh.DiscardRequests(requests)
+	}()
 }
 
 // runSession runs the command of the first exec request and reports its exit
@@ -209,9 +219,9 @@ func runCommand(ctx context.Context, channel gossh.Channel, commandLine string, 
 // forwardTCP connects a direct-tcpip channel, opened with the extra data of
 // its channel open message, to its target on this machine and copies data in
 // both directions until one side closes.
-func forwardTCP(ctx context.Context, channel gossh.Channel, extra []byte, requests <-chan *gossh.Request) {
+func (s *server) forwardTCP(channel gossh.Channel, extra []byte, requests <-chan *gossh.Request) {
 	defer channel.Close()
-	go gossh.DiscardRequests(requests)
+	s.discardRequests(requests)
 
 	// The payload carries the target and the originator address; both must be
 	// parsed, since Unmarshal rejects trailing bytes.
@@ -224,7 +234,7 @@ func forwardTCP(ctx context.Context, channel gossh.Channel, extra []byte, reques
 	if err := gossh.Unmarshal(extra, &payload); err != nil {
 		return
 	}
-	target, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(payload.Addr, fmt.Sprint(payload.Port)))
+	target, err := (&net.Dialer{}).DialContext(s.ctx, "tcp", net.JoinHostPort(payload.Addr, fmt.Sprint(payload.Port)))
 	if err != nil {
 		return
 	}
