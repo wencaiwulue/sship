@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -66,6 +67,52 @@ func TestServeRunsCommand(t *testing.T) {
 	}
 	if string(output) != "ok\n" {
 		t.Fatalf("output = %q", output)
+	}
+}
+
+func TestServeRunsCommandAfterEnvironmentRequests(t *testing.T) {
+	client := dialTestServer(t, testPassword)
+
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	// Setenv sends an env request before the exec request.
+	if err := session.Setenv("SSHIM_TEST", "1"); err != nil {
+		t.Fatalf("Setenv: %v", err)
+	}
+	output, err := session.Output("echo ok")
+	if err != nil {
+		t.Fatalf("Output: %v", err)
+	}
+	if string(output) != "ok\n" {
+		t.Fatalf("output = %q", output)
+	}
+}
+
+func TestServeReturnsWhenItsListenerCloses(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, listener, testPassword) }()
+
+	listener.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Serve returned nil after its listener was closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after its listener was closed")
+	}
+	if now := runtime.NumGoroutine(); now > before {
+		t.Fatalf("goroutines: %d before Serve, %d after it returned", before, now)
 	}
 }
 

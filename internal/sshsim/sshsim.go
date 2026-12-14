@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"sync"
 
@@ -45,8 +46,14 @@ func Serve(ctx context.Context, listener net.Listener, password string) error {
 	}
 	config.AddHostKey(signer)
 
+	// The watcher is joined before Serve returns, so it must observe the child
+	// context rather than the caller's.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	s := &server{ctx: ctx, config: config, conns: map[net.Conn]struct{}{}}
+	watcherDone := make(chan struct{})
 	go func() {
+		defer close(watcherDone)
 		<-ctx.Done()
 		listener.Close()
 		s.closeAll()
@@ -67,6 +74,8 @@ func Serve(ctx context.Context, listener net.Listener, password string) error {
 	}
 	listener.Close()
 	s.closeAll()
+	cancel()
+	<-watcherDone
 	s.wg.Wait()
 	return acceptErr
 }
@@ -142,29 +151,51 @@ func (s *server) handle(raw net.Conn) {
 }
 
 // runSession runs the command of the first exec request and reports its exit
-// status. Every other request is refused.
+// status. Clients such as OpenSSH send env requests first; they are applied to
+// the command. Every other request before the exec is refused.
 func runSession(ctx context.Context, channel gossh.Channel, requests <-chan *gossh.Request) {
-	defer channel.Close()
-	request, ok := <-requests
-	if !ok {
-		return
+	var env []string
+	for request := range requests {
+		if request.Type == "env" {
+			var payload struct{ Name, Value string }
+			if err := gossh.Unmarshal(request.Payload, &payload); err != nil {
+				request.Reply(false, nil)
+				continue
+			}
+			env = append(env, payload.Name+"="+payload.Value)
+			request.Reply(true, nil)
+			continue
+		}
+		if request.Type != "exec" {
+			request.Reply(false, nil)
+			continue
+		}
+		var payload struct{ Command string }
+		if err := gossh.Unmarshal(request.Payload, &payload); err != nil {
+			request.Reply(false, nil)
+			continue
+		}
+		request.Reply(true, nil)
+		runCommand(ctx, channel, payload.Command, env)
+		break
 	}
-	if request.Type != "exec" {
-		request.Reply(false, nil)
-		gossh.DiscardRequests(requests)
-		return
+	// A session ends when the server closes the channel; a client such as the
+	// one in x/crypto/ssh waits for that close even after the exit status.
+	channel.Close()
+	// Requests the client sends after the exec are drained here rather than in
+	// a goroutine, so the client is not blocked on them; the loop ends when
+	// the client's close arrives.
+	for range requests {
 	}
-	var payload struct{ Command string }
-	if err := gossh.Unmarshal(request.Payload, &payload); err != nil {
-		request.Reply(false, nil)
-		return
-	}
-	request.Reply(true, nil)
-	go gossh.DiscardRequests(requests)
+}
 
-	command := exec.CommandContext(ctx, "/bin/sh", "-c", payload.Command)
+func runCommand(ctx context.Context, channel gossh.Channel, commandLine string, env []string) {
+	command := exec.CommandContext(ctx, "/bin/sh", "-c", commandLine)
 	command.Stdout = channel
 	command.Stderr = channel.Stderr()
+	if len(env) > 0 {
+		command.Env = append(os.Environ(), env...)
+	}
 	err := command.Run()
 	status := uint32(0)
 	if exit, ok := err.(*exec.ExitError); ok {
