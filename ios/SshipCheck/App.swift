@@ -6,15 +6,23 @@ import Mobile
 @main
 struct SshipCheckApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    private let model = SelfCheckModel.shared
 
     var body: some Scene {
         WindowGroup {
-            ScrollView {
-                Text(model.text)
-                    .font(.system(size: 12, design: .monospaced))
-                    .padding()
-            }
+            ResultView()
+        }
+    }
+}
+
+// ResultView shows the result text once the self-check has written it.
+struct ResultView: View {
+    @ObservedObject var model = SelfCheckModel.shared
+
+    var body: some View {
+        ScrollView {
+            Text(model.text)
+                .font(.system(size: 12, design: .monospaced))
+                .padding()
         }
     }
 }
@@ -45,8 +53,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         input.packets = Int32(environment["SSHIP_PACKETS"] ?? "") ?? 2000
         input.payload = Int32(environment["SSHIP_PAYLOAD"] ?? "") ?? 1200
 
-        let footprintBefore = processFootprintBytes()
-        let result = MobileRunSelfCheck(input)
+        guard let footprintBefore = processFootprintBytes() else {
+            print("sship self-check: cannot read the process memory")
+            exit(1)
+        }
+        guard let result = MobileRunSelfCheck(input) else {
+            print("sship self-check: the self-check returned no result")
+            exit(1)
+        }
+        guard let footprintAfter = processFootprintBytes() else {
+            print("sship self-check: cannot read the process memory")
+            exit(1)
+        }
         let report = Report(
             step: result.step,
             error: result.error,
@@ -59,7 +77,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             goHeapBytes: result.goHeapBytes,
             goroutines: result.goroutines,
             processFootprintBeforeBytes: footprintBefore,
-            processFootprintBytes: processFootprintBytes()
+            processFootprintBytes: footprintAfter
         )
 
         do {
@@ -78,8 +96,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     // processFootprintBytes returns the physical memory the system charges to
-    // this process.
-    private func processFootprintBytes() -> UInt64 {
+    // this process, or nil when the system does not report it.
+    private func processFootprintBytes() -> UInt64? {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -88,7 +106,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
             }
         }
-        return status == KERN_SUCCESS ? info.phys_footprint : 0
+        return status == KERN_SUCCESS ? info.phys_footprint : nil
     }
 }
 
