@@ -35,15 +35,17 @@ type SelfCheckInput struct {
 // SelfCheckResult reports what a self-check did. Step is the last step it
 // reached and Error is empty when every packet came back.
 type SelfCheckResult struct {
-	Step        string
-	Error       string
-	Sent        int64
-	Received    int64
-	Bytes       int64
-	ElapsedMs   int64
-	Throughput  float64
-	GoSysBytes  uint64
-	GoHeapBytes uint64
+	Step       string
+	Error      string
+	Sent       int64
+	Received   int64
+	Bytes      int64
+	ElapsedMs  int64
+	Throughput float64
+	// GoSysBytes and GoHeapBytes are int64, not uint64, because gomobile's
+	// Objective-C binder does not bind uint64 fields.
+	GoSysBytes  int64
+	GoHeapBytes int64
 	Goroutines  int32
 }
 
@@ -191,8 +193,8 @@ func RunSelfCheck(in *SelfCheckInput) *SelfCheckResult {
 	runtime.GC()
 	var memory runtime.MemStats
 	runtime.ReadMemStats(&memory)
-	result.GoSysBytes = memory.Sys
-	result.GoHeapBytes = memory.HeapAlloc
+	result.GoSysBytes = int64(memory.Sys)
+	result.GoHeapBytes = int64(memory.HeapAlloc)
 	result.Goroutines = int32(runtime.NumGoroutine())
 	if result.Error == "" {
 		result.Step = "done"
