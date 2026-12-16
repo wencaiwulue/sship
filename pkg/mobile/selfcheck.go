@@ -61,6 +61,16 @@ const (
 // selfCheckReplyTimeout bounds the wait for one echoed packet.
 var selfCheckReplyTimeout = 10 * time.Second
 
+// selfCheckSessionMargin is the time allowed for connecting and for the
+// final shutdown, on top of one reply timeout per packet.
+var selfCheckSessionMargin = 30 * time.Second
+
+// selfCheckSessionLimit returns how long one self-check may take in total:
+// the margin plus the per-packet wait for every packet.
+func selfCheckSessionLimit(packets int32) time.Duration {
+	return selfCheckSessionMargin + time.Duration(packets)*selfCheckReplyTimeout
+}
+
 // RunSelfCheck starts the engine with an in-memory TUN device, sends UDP
 // packets to the echo server through the tunnel and checks that each one comes
 // back unchanged. It always stops the engine before it returns.
@@ -76,12 +86,32 @@ func RunSelfCheck(in *SelfCheckInput) *SelfCheckResult {
 		return result
 	}
 
+	echoPort, err := selfCheckEchoPort(in.EchoAddress)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+
 	device := tun.NewPacketTUN()
 	defer device.Close()
 	eng := engine.New()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	limit := selfCheckSessionLimit(in.Packets)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
+
+	// reportLimit names the time limit when it ended the run: the engine then
+	// closes the session, and the error of a packet still in flight does not
+	// say why.
+	reportLimit := func(message string) string {
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return message
+		}
+		if message == "" {
+			return fmt.Sprintf("the self-check's time limit of %s ended", limit)
+		}
+		return fmt.Sprintf("the self-check's time limit of %s ended: %s", limit, message)
+	}
 
 	result.Step = "prepare"
 	_, err = eng.Prepare(ctx, engine.Config{
@@ -96,13 +126,13 @@ func RunSelfCheck(in *SelfCheckInput) *SelfCheckResult {
 		ClientVersion: "selfcheck",
 	}, nil)
 	if err != nil {
-		result.Error = err.Error()
+		result.Error = reportLimit(err.Error())
 		return result
 	}
 
 	result.Step = "start-engine"
 	if err := eng.Start(engine.Runtime{TUN: device.Conn()}); err != nil {
-		result.Error = err.Error()
+		result.Error = reportLimit(err.Error())
 		return result
 	}
 
@@ -128,7 +158,7 @@ func RunSelfCheck(in *SelfCheckInput) *SelfCheckResult {
 			result.Error = fmt.Sprintf("waiting for reply %d: %v", result.Sent, err)
 			break
 		}
-		replyPayload, err := selfCheckReplyPayload(reply)
+		replyPayload, err := selfCheckReplyPayload(reply, echoPort)
 		if err != nil {
 			result.Error = fmt.Sprintf("reply %d: %v", result.Sent, err)
 			break
@@ -140,15 +170,21 @@ func RunSelfCheck(in *SelfCheckInput) *SelfCheckResult {
 		result.Received++
 		result.Bytes += int64(in.Payload)
 	}
-	result.ElapsedMs = time.Since(started).Milliseconds()
-	if result.ElapsedMs > 0 {
-		result.Throughput = float64(result.Bytes*8) / float64(result.ElapsedMs) / 1000
+	result.Error = reportLimit(result.Error)
+	elapsed := time.Since(started)
+	result.ElapsedMs = elapsed.Milliseconds()
+	if seconds := elapsed.Seconds(); seconds > 0 {
+		result.Throughput = float64(result.Bytes*8) / seconds / 1e6
 	}
 
 	// Close reports the cancellation it used to stop the engine; that is the
 	// normal result and not an error of the self-check.
-	if err := eng.Close(); err != nil && !errors.Is(err, context.Canceled) && result.Error == "" {
-		result.Error = "stopping the engine: " + err.Error()
+	if err := eng.Close(); err != nil && !errors.Is(err, context.Canceled) {
+		if result.Error == "" {
+			result.Error = "stopping the engine: " + err.Error()
+		} else {
+			result.Error += "; stopping the engine: " + err.Error()
+		}
 	}
 	<-engineStopped
 
@@ -165,10 +201,10 @@ func RunSelfCheck(in *SelfCheckInput) *SelfCheckResult {
 }
 
 // selfCheckReplyPayload returns the UDP payload of a packet the tunnel sent
-// back. An echo reply keeps the payload but not the IP header, which the
-// tunnel builds itself, nor the direction of the ports, so only the payload
-// can be compared with what was sent.
-func selfCheckReplyPayload(packet []byte) ([]byte, error) {
+// back from the echo server. An echo reply keeps the payload but not the IP
+// header, which the tunnel builds itself, so the ports show who sent the
+// packet and only the payload can be compared with what was sent.
+func selfCheckReplyPayload(packet []byte, echoPort uint16) ([]byte, error) {
 	if len(packet) < header.IPv4MinimumSize+header.UDPMinimumSize {
 		return nil, fmt.Errorf("short packet of %d bytes", len(packet))
 	}
@@ -180,7 +216,24 @@ func selfCheckReplyPayload(packet []byte) ([]byte, error) {
 	if offset > len(packet) {
 		return nil, fmt.Errorf("UDP header of %d bytes exceeds a packet of %d bytes", offset, len(packet))
 	}
+	udpHeader := header.UDP(packet[ipHeader.HeaderLength():offset])
+	if udpHeader.SourcePort() != echoPort || udpHeader.DestinationPort() != selfCheckSourcePort {
+		return nil, fmt.Errorf("UDP %d to %d is not the echo server replying, want %d to %d", udpHeader.SourcePort(), udpHeader.DestinationPort(), echoPort, selfCheckSourcePort)
+	}
 	return packet[offset:], nil
+}
+
+// selfCheckEchoPort returns the UDP port of the echo address.
+func selfCheckEchoPort(address string) (uint16, error) {
+	_, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return 0, fmt.Errorf("echo address %q: %w", address, err)
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("echo port %q: %w", portText, err)
+	}
+	return uint16(port), nil
 }
 
 // selfCheckPackets builds the IPv4/UDP packets the self-check sends. Packet i
@@ -193,13 +246,13 @@ func selfCheckPackets(in *SelfCheckInput) ([][]byte, error) {
 	if in.Packets > 200000 || in.Payload > 1400 {
 		return nil, errors.New("at most 200000 packets and a payload of at most 1400 bytes")
 	}
-	echoIP, echoPortText, err := net.SplitHostPort(in.EchoAddress)
+	echoIP, _, err := net.SplitHostPort(in.EchoAddress)
 	if err != nil {
 		return nil, fmt.Errorf("echo address %q: %w", in.EchoAddress, err)
 	}
-	echoPort, err := strconv.ParseUint(echoPortText, 10, 16)
+	echoPort, err := selfCheckEchoPort(in.EchoAddress)
 	if err != nil {
-		return nil, fmt.Errorf("echo port %q: %w", echoPortText, err)
+		return nil, err
 	}
 	ip := net.ParseIP(echoIP).To4()
 	if ip == nil {

@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -9,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
 	"github.com/wencaiwulue/sship/internal/sshsim"
 	"github.com/wencaiwulue/sship/pkg/config"
@@ -88,6 +91,18 @@ func reservePort(t *testing.T) int32 {
 	return int32(port)
 }
 
+// reserveUDPPort returns a loopback UDP port number that was free a moment ago.
+func reserveUDPPort(t *testing.T) int32 {
+	t.Helper()
+	listener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.LocalAddr().(*net.UDPAddr).Port
+	listener.Close()
+	return int32(port)
+}
+
 func waitForServer(t *testing.T, port int32) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -154,7 +169,7 @@ func TestRunSelfCheckReportsUnreachableServer(t *testing.T) {
 
 func TestRunSelfCheckReportsUnreachableEcho(t *testing.T) {
 	in := startSelfCheckFixture(t)
-	in.EchoAddress = fmt.Sprintf("%s:%d", selfCheckEchoHost, reservePort(t))
+	in.EchoAddress = fmt.Sprintf("%s:%d", selfCheckEchoHost, reserveUDPPort(t))
 	oldTimeout := selfCheckReplyTimeout
 	selfCheckReplyTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { selfCheckReplyTimeout = oldTimeout })
@@ -213,12 +228,51 @@ func TestSelfCheckPacketsPassGvisorValidation(t *testing.T) {
 	}
 }
 
+// udpPacket builds an IPv4/UDP packet with the given ports and payload.
+func udpPacket(source, destination uint16, payload []byte) []byte {
+	packet := make([]byte, selfCheckHeaderLength+len(payload))
+	copy(packet[selfCheckHeaderLength:], payload)
+	header.IPv4(packet).Encode(&header.IPv4Fields{
+		TTL: 64, Protocol: uint8(udp.ProtocolNumber), TotalLength: uint16(len(packet)),
+		SrcAddr: tcpip.AddrFromSlice(net.ParseIP(selfCheckTunnelAddress).To4()), DstAddr: tcpip.AddrFrom4([4]byte{10, 0, 0, 1}),
+	})
+	header.UDP(packet[header.IPv4MinimumSize:]).Encode(&header.UDPFields{
+		SrcPort: source, DstPort: destination, Length: uint16(header.UDPMinimumSize + len(payload)),
+	})
+	return packet
+}
+
+// TestSelfCheckReplyPayloadChecksPorts checks that only a UDP packet from the
+// echo port to the self-check's source port counts as a reply.
+func TestSelfCheckReplyPayloadChecksPorts(t *testing.T) {
+	const echoPort = 53
+	payload := []byte{1, 2, 3}
+	for name, ports := range map[string]struct{ source, destination uint16 }{
+		"echo reply":               {echoPort, selfCheckSourcePort},
+		"another source port":      {echoPort + 1, selfCheckSourcePort},
+		"another destination port": {echoPort, selfCheckSourcePort + 1},
+	} {
+		got, err := selfCheckReplyPayload(udpPacket(ports.source, ports.destination, payload), echoPort)
+		if ports.source == echoPort && ports.destination == selfCheckSourcePort {
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Errorf("%s: payload %v, error %v, want the payload and no error", name, got, err)
+			}
+		} else if err == nil {
+			t.Errorf("%s: packet accepted as a reply, want it rejected", name)
+		}
+	}
+}
+
 // TestRunSelfCheckLeavesNoGoroutineBehind runs the self-check down its
 // success and error paths and checks that each returns the process to the
-// goroutines it started with.
+// goroutines it started with. The goroutines of the fixture come and go
+// between the two snapshots, so the totals say nothing: a leak of as many
+// goroutines as the fixture loses would pass. The stacks are compared instead:
+// every goroutine of this module that exists after a run must have existed
+// before it.
 func TestRunSelfCheckLeavesNoGoroutineBehind(t *testing.T) {
 	in := startSelfCheckFixture(t)
-	unreachableEcho := net.JoinHostPort(selfCheckEchoHost, fmt.Sprint(reservePort(t)))
+	unreachableEcho := fmt.Sprintf("%s:%d", selfCheckEchoHost, reserveUDPPort(t))
 	for name, run := range map[string]func(*SelfCheckInput) *SelfCheckResult{
 		"prepare error": func(in *SelfCheckInput) *SelfCheckResult {
 			saved := in.Password
@@ -239,7 +293,7 @@ func TestRunSelfCheckLeavesNoGoroutineBehind(t *testing.T) {
 		},
 		"success": RunSelfCheck,
 	} {
-		before := goroutinesOutsideSshsim()
+		before := selfCheckGoroutines()
 		result := run(in)
 		if (result.Error == "") != (name == "success") {
 			t.Fatalf("%s: result = %+v", name, result)
@@ -247,15 +301,9 @@ func TestRunSelfCheckLeavesNoGoroutineBehind(t *testing.T) {
 		// The server side of the fixture ends its session after the client
 		// has gone, so its goroutines may still be leaving here.
 		deadline := time.Now().Add(5 * time.Second)
-		for after := goroutinesOutsideSshsim(); len(after) > len(before); after = goroutinesOutsideSshsim() {
+		for left := leakedGoroutines(before); len(left) > 0; left = leakedGoroutines(before) {
 			if time.Now().After(deadline) {
-				var left []string
-				for stack := range after {
-					if !before[stack] {
-						left = append(left, stack)
-					}
-				}
-				t.Errorf("%s: %d goroutines before the self-check, %d after it returned:\n%s", name, len(before), len(after), strings.Join(left, "\n"))
+				t.Errorf("%s: goroutines of this module that the self-check left behind:\n%s", name, strings.Join(left, "\n"))
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -263,19 +311,117 @@ func TestRunSelfCheckLeavesNoGoroutineBehind(t *testing.T) {
 	}
 }
 
-// goroutinesOutsideSshsim counts the goroutines of the process other than the
-// SSH test server's. The engine asks the SSH server to dial two public IPv6
-// addresses to probe the remote host's connectivity, and the test server runs
-// that dial without a timeout until the fixture is cancelled, so its
-// goroutines outlive every self-check whatever the self-check does.
-func goroutinesOutsideSshsim() map[string]bool {
+func TestSelfCheckSessionLimitScalesWithPackets(t *testing.T) {
+	oldMargin, oldTimeout := selfCheckSessionMargin, selfCheckReplyTimeout
+	selfCheckSessionMargin = 30 * time.Second
+	selfCheckReplyTimeout = 10 * time.Second
+	t.Cleanup(func() { selfCheckSessionMargin, selfCheckReplyTimeout = oldMargin, oldTimeout })
+
+	if got, want := selfCheckSessionLimit(1), 40*time.Second; got != want {
+		t.Fatalf("limit for 1 packet = %s, want %s", got, want)
+	}
+	if got, want := selfCheckSessionLimit(2000), 20030*time.Second; got != want {
+		t.Fatalf("limit for 2000 packets = %s, want %s", got, want)
+	}
+}
+
+// TestRunSelfCheckReportsItsTimeLimit checks that a run the time limit ends
+// says so. An SSH server that accepts the connection and never speaks keeps
+// Prepare waiting: the limit (3 s margin + 1 packet x 5 s) ends the run, where
+// an unreachable echo alone would end it with the reply timeout of the first
+// packet, which is always shorter than the limit.
+func TestRunSelfCheckReportsItsTimeLimit(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	go func() {
+		var conns []net.Conn
+		for {
+			conn, err := silent.Accept()
+			if err != nil {
+				for _, c := range conns {
+					c.Close()
+				}
+				return
+			}
+			conns = append(conns, conn)
+		}
+	}()
+
+	oldMargin, oldTimeout := selfCheckSessionMargin, selfCheckReplyTimeout
+	selfCheckSessionMargin = 3 * time.Second
+	selfCheckReplyTimeout = 5 * time.Second
+	t.Cleanup(func() { selfCheckSessionMargin, selfCheckReplyTimeout = oldMargin, oldTimeout })
+
+	result := RunSelfCheck(&SelfCheckInput{
+		Addr:        silent.Addr().String(),
+		User:        "tester",
+		Password:    selfCheckPassword,
+		Port:        reservePort(t),
+		EchoAddress: fmt.Sprintf("%s:%d", selfCheckEchoHost, reserveUDPPort(t)),
+		Packets:     1,
+		Payload:     8,
+	})
+
+	if !strings.HasPrefix(result.Error, "the self-check's time limit of 8s ended") {
+		t.Fatalf("error = %q, want the time limit of 8s to be reported", result.Error)
+	}
+}
+
+// selfCheckPackages are the module paths whose goroutines the self-check owns.
+var selfCheckPackages = []string{"sship/pkg/engine", "sship/pkg/mobile", "sship/pkg/tun", "sship/pkg/netstack"}
+
+// selfCheckGoroutines returns the stacks of the goroutines that run code of
+// this module, without the first line of each stack: the goroutine id in its
+// header differs between runs, so the frames alone identify a goroutine. The
+// engine asks the SSH test server to dial two public IPv6 addresses to probe
+// the remote host's connectivity, and the test server runs that dial without a
+// timeout until the fixture is cancelled, so those goroutines outlive every
+// self-check whatever the self-check does; they run no code of this module
+// and are not in the snapshot.
+func selfCheckGoroutines() map[string]bool {
 	buf := make([]byte, 1<<20)
 	n := runtime.Stack(buf, true)
 	own := map[string]bool{}
 	for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-		if !strings.Contains(stack, "internal/sshsim.") {
-			own[stack] = true
+		lines := strings.Split(strings.TrimPrefix(stack, "\n"), "\n")
+		if len(lines) < 2 || !runsSelfCheckCode(lines[1:]) {
+			continue
 		}
+		own[strings.Join(lines[1:], "\n")] = true
 	}
 	return own
+}
+
+// runsSelfCheckCode reports whether the frames of a stack, given as its lines
+// below the header, hold a function of this module outside the test file. A
+// frame is a function line followed by its file line; the module is matched
+// on the function name because the checkout directory may carry any name.
+func runsSelfCheckCode(frames []string) bool {
+	for i := 0; i+1 < len(frames); i += 2 {
+		file := frames[i+1]
+		if !strings.HasPrefix(file, "\t") || strings.Contains(file, "selfcheck_test.go") {
+			continue
+		}
+		for _, pkg := range selfCheckPackages {
+			if strings.Contains(frames[i], pkg+".") || strings.Contains(file, pkg+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// leakedGoroutines returns the stacks of the module's goroutines that were
+// not present in the snapshot taken before a self-check.
+func leakedGoroutines(before map[string]bool) []string {
+	var left []string
+	for stack := range selfCheckGoroutines() {
+		if !before[stack] {
+			left = append(left, stack)
+		}
+	}
+	return left
 }
