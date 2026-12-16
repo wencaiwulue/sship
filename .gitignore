@@ -4,6 +4,10 @@
 # Android build outputs and local libs
 android/app/build
 android/app/libs
+ios/Mobile.xcframework
+ios/build
+ios/SshipCheck/Info.plist
+ios/SshipCheck.xcodeproj
 
 # Local Android release signing material
 android/keystore.properties

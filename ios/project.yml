@@ -1,0 +1,20 @@
+name: SshipCheck
+options:
+  bundleIdPrefix: dev.sship
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  SshipCheck:
+    type: application
+    platform: iOS
+    sources:
+      - path: SshipCheck
+    dependencies:
+      - framework: Mobile.xcframework
+        embed: true
+    info:
+      path: SshipCheck/Info.plist
+      properties:
+        CFBundleDisplayName: sship check
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
