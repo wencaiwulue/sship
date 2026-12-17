@@ -63,7 +63,9 @@ jobs:
       - name: Start the SSH test server, the sship server and a UDP echo
         run: |
           ./build/sshsim -listen 127.0.0.1:"$SSH_PORT" -password "$SSH_PASSWORD" > build/sshsim.log 2>&1 &
-          ./build/sship server -listen-addr 127.0.0.1:"$SERVER_PORT" > build/sship-server.log 2>&1 &
+          # The sship command takes long flags with two dashes; with one dash
+          # it reads "-listen-addr" as the short flag "-l" and exits.
+          ./build/sship server --listen-addr 127.0.0.1:"$SERVER_PORT" > build/sship-server.log 2>&1 &
           python3 - > build/echo.log 2>&1 <<'EOF' &
           import socket
 
