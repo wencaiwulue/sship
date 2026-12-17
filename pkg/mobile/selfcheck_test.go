@@ -39,7 +39,7 @@ func startSelfCheckFixture(t *testing.T) *SelfCheckInput {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { echo.Close() })
+	t.Cleanup(func() { _ = echo.Close() })
 	go func() {
 		buffer := make([]byte, 65535)
 		for {
@@ -47,7 +47,8 @@ func startSelfCheckFixture(t *testing.T) *SelfCheckInput {
 			if err != nil {
 				return
 			}
-			echo.WriteTo(buffer[:n], from)
+			// A reply that cannot be sent shows up as the test's own timeout.
+			_, _ = echo.WriteTo(buffer[:n], from)
 		}
 	}()
 
@@ -55,13 +56,18 @@ func startSelfCheckFixture(t *testing.T) *SelfCheckInput {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go sshsim.Serve(ctx, sshListener, selfCheckPassword)
+	// Both servers run until the fixture is cancelled; their error is the
+	// reason of that cancellation, and each test checks them through the
+	// self-check's result instead.
+	go func() { _ = sshsim.Serve(ctx, sshListener, selfCheckPassword) }()
 
 	port := reservePort(t)
-	go server.Serve(ctx, &config.ServerConfig{
-		ListenAddr:      fmt.Sprintf("127.0.0.1:%d", port),
-		PeerAddressPool: "198.19.0.0/16",
-	})
+	go func() {
+		_ = server.Serve(ctx, &config.ServerConfig{
+			ListenAddr:      fmt.Sprintf("127.0.0.1:%d", port),
+			PeerAddressPool: "198.19.0.0/16",
+		})
+	}()
 	waitForServer(t, port)
 
 	_, echoPort, err := net.SplitHostPort(echo.LocalAddr().String())
@@ -87,7 +93,7 @@ func reservePort(t *testing.T) int32 {
 		t.Fatal(err)
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
+	_ = listener.Close()
 	return int32(port)
 }
 
@@ -99,7 +105,7 @@ func reserveUDPPort(t *testing.T) int32 {
 		t.Fatal(err)
 	}
 	port := listener.LocalAddr().(*net.UDPAddr).Port
-	listener.Close()
+	_ = listener.Close()
 	return int32(port)
 }
 
@@ -109,7 +115,7 @@ func waitForServer(t *testing.T, port int32) {
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
 		if err == nil {
-			conn.Close()
+			_ = conn.Close()
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -335,14 +341,15 @@ func TestRunSelfCheckReportsItsTimeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { silent.Close() })
+	t.Cleanup(func() { _ = silent.Close() })
 	go func() {
 		var conns []net.Conn
 		for {
 			conn, err := silent.Accept()
 			if err != nil {
+				// The listener is closed, so the held connections are released here.
 				for _, c := range conns {
-					c.Close()
+					_ = c.Close()
 				}
 				return
 			}

@@ -101,7 +101,7 @@ func TestPacketTUNReplacedDeadlineDoesNotEndRead(t *testing.T) {
 		_, err := conn.Read(make([]byte, 1500))
 		errs <- err
 	}()
-	device.Close()
+	_ = device.Close()
 	select {
 	case err := <-errs:
 		if !errors.Is(err, net.ErrClosed) {

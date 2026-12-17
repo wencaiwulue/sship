@@ -139,12 +139,14 @@ func RunSelfCheck(in *SelfCheckInput) *SelfCheckResult {
 	}
 
 	// The engine owns the device conn from Start on. Closing the device when
-	// the engine stops frees the self-check if the engine dies mid-run.
+	// the engine stops frees the self-check if the engine dies mid-run. The
+	// error of that close is dropped: it only wakes a blocked Inject or Next,
+	// and the result reports the engine's own error instead.
 	engineStopped := make(chan struct{})
 	go func() {
 		defer close(engineStopped)
 		<-eng.Done()
-		device.Close()
+		_ = device.Close()
 	}()
 
 	result.Step = "traffic"

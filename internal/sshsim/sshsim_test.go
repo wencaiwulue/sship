@@ -49,7 +49,7 @@ func dialTestServer(t *testing.T, password string) *gossh.Client {
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() { _ = client.Close() })
 	return client
 }
 
@@ -102,7 +102,7 @@ func TestServeReturnsWhenItsListenerCloses(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- Serve(ctx, listener, testPassword) }()
 
-	listener.Close()
+	_ = listener.Close()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -130,7 +130,8 @@ func TestServeOpensDirectChannel(t *testing.T) {
 			if err != nil {
 				return
 			}
-			go func() { defer conn.Close(); io.Copy(conn, conn) }()
+			// The echo ends with the connection; a failed copy ends it the same way.
+			go func() { defer conn.Close(); _, _ = io.Copy(conn, conn) }()
 		}
 	}()
 
@@ -208,7 +209,7 @@ func TestServeJoinsRequestDrainersWhenTheContextEnds(t *testing.T) {
 		t.Fatal("Serve did not return after its context ended")
 	}
 	// The client's own goroutines end when it is closed.
-	client.Close()
+	_ = client.Close()
 	for attempt := 0; attempt < 50 && runtime.NumGoroutine() > before; attempt++ {
 		time.Sleep(20 * time.Millisecond)
 	}

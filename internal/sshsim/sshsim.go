@@ -20,20 +20,25 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 )
 
-// Serve accepts connections on listener until ctx ends.
+// Serve accepts connections on listener until ctx ends. It closes listener
+// before it returns.
 func Serve(ctx context.Context, listener net.Listener, password string) error {
+	// Serve closes the listener on every return path. The error of that close
+	// is dropped: the path either already reports why Serve stopped, or the
+	// listener was closed by the watcher, and nothing else can be done.
+	closeListener := func() { _ = listener.Close() }
 	if password == "" {
-		listener.Close()
+		closeListener()
 		return errors.New("sshsim: password must not be empty")
 	}
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		listener.Close()
+		closeListener()
 		return fmt.Errorf("sshsim: generate host key: %w", err)
 	}
 	signer, err := gossh.NewSignerFromKey(key)
 	if err != nil {
-		listener.Close()
+		closeListener()
 		return fmt.Errorf("sshsim: host key signer: %w", err)
 	}
 	config := &gossh.ServerConfig{
@@ -55,7 +60,7 @@ func Serve(ctx context.Context, listener net.Listener, password string) error {
 	go func() {
 		defer close(watcherDone)
 		<-ctx.Done()
-		listener.Close()
+		closeListener()
 		s.closeAll()
 	}()
 
@@ -72,7 +77,7 @@ func Serve(ctx context.Context, listener net.Listener, password string) error {
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.handle(conn) }()
 	}
-	listener.Close()
+	closeListener()
 	s.closeAll()
 	cancel()
 	<-watcherDone
@@ -91,12 +96,14 @@ type server struct {
 }
 
 // closeAll closes every accepted connection, including ones still in the SSH
-// handshake; handlers then return and the wait group is released.
+// handshake; handlers then return and the wait group is released. It reports
+// nothing: Serve reports why the server stopped, and a close that fails still
+// ends the handler through the untrack of the connection.
 func (s *server) closeAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for conn := range s.conns {
-		conn.Close()
+		_ = conn.Close()
 	}
 }
 
@@ -108,7 +115,8 @@ func (s *server) track(conn net.Conn) func() {
 		s.mu.Lock()
 		delete(s.conns, conn)
 		s.mu.Unlock()
-		conn.Close()
+		// The handler has returned, so the close only frees the socket.
+		_ = conn.Close()
 	}
 }
 
@@ -145,7 +153,8 @@ func (s *server) handle(raw net.Conn) {
 				s.forwardTCP(channel, extra, channelRequests)
 			}()
 		default:
-			newChannel.Reject(gossh.UnknownChannelType, "sshsim: unsupported channel type")
+			// A client that no longer reads the rejection sees the channel fail instead.
+			_ = newChannel.Reject(gossh.UnknownChannelType, "sshsim: unsupported channel type")
 		}
 	}
 }
@@ -162,36 +171,40 @@ func (s *server) discardRequests(requests <-chan *gossh.Request) {
 
 // runSession runs the command of the first exec request and reports its exit
 // status. Clients such as OpenSSH send env requests first; they are applied to
-// the command. Every other request before the exec is refused.
+// the command. Every other request before the exec is refused. A reply that
+// cannot be sent is dropped: the client has gone, and its channel then fails
+// on its own.
 func runSession(ctx context.Context, channel gossh.Channel, requests <-chan *gossh.Request) {
 	var env []string
 	for request := range requests {
 		if request.Type == "env" {
 			var payload struct{ Name, Value string }
 			if err := gossh.Unmarshal(request.Payload, &payload); err != nil {
-				request.Reply(false, nil)
+				_ = request.Reply(false, nil)
 				continue
 			}
 			env = append(env, payload.Name+"="+payload.Value)
-			request.Reply(true, nil)
+			_ = request.Reply(true, nil)
 			continue
 		}
 		if request.Type != "exec" {
-			request.Reply(false, nil)
+			_ = request.Reply(false, nil)
 			continue
 		}
 		var payload struct{ Command string }
 		if err := gossh.Unmarshal(request.Payload, &payload); err != nil {
-			request.Reply(false, nil)
+			_ = request.Reply(false, nil)
 			continue
 		}
-		request.Reply(true, nil)
+		_ = request.Reply(true, nil)
 		runCommand(ctx, channel, payload.Command, env)
 		break
 	}
 	// A session ends when the server closes the channel; a client such as the
-	// one in x/crypto/ssh waits for that close even after the exit status.
-	channel.Close()
+	// one in x/crypto/ssh waits for that close even after the exit status. The
+	// error of the close is dropped: the exit status was sent, and a client
+	// that no longer reads it is gone.
+	_ = channel.Close()
 	// Requests the client sends after the exec are drained here rather than in
 	// a goroutine, so the client is not blocked on them; the loop ends when
 	// the client's close arrives.
@@ -213,12 +226,16 @@ func runCommand(ctx context.Context, channel gossh.Channel, commandLine string, 
 	} else if err != nil {
 		status = 255
 	}
-	channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{status}))
+	// The exit status is the last message of the session; a client that no
+	// longer reads it cannot be told.
+	_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{status}))
 }
 
 // forwardTCP connects a direct-tcpip channel, opened with the extra data of
 // its channel open message, to its target on this machine and copies data in
-// both directions until one side closes.
+// both directions until one side closes. A copy ends with an error whenever
+// either side goes away, which is how a forward ends; the errors are dropped,
+// since the channel is torn down either way and nothing is left to report to.
 func (s *server) forwardTCP(channel gossh.Channel, extra []byte, requests <-chan *gossh.Request) {
 	defer channel.Close()
 	s.discardRequests(requests)
@@ -244,10 +261,10 @@ func (s *server) forwardTCP(channel gossh.Channel, extra []byte, requests <-chan
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		io.Copy(channel, target)
-		channel.CloseWrite()
+		_, _ = io.Copy(channel, target)
+		_ = channel.CloseWrite()
 	}()
-	io.Copy(target, channel)
-	target.Close()
+	_, _ = io.Copy(target, channel)
+	_ = target.Close()
 	wg.Wait()
 }
