@@ -35,6 +35,13 @@ jobs:
         with:
           go-version: '1.26'
 
+      # gomobile is run as a go tool and looks for gobind on the PATH.
+      - name: Install pinned gobind
+        run: |
+          mkdir -p "$RUNNER_TEMP/mobile-tools"
+          go build -o "$RUNNER_TEMP/mobile-tools/gobind" golang.org/x/mobile/cmd/gobind
+          echo "$RUNNER_TEMP/mobile-tools" >> "$GITHUB_PATH"
+
       - name: Build the Go library for iOS devices and the simulator
         run: make ios-framework
 
@@ -137,8 +144,16 @@ jobs:
 
       - name: Show the server logs
         if: failure()
-        run: tail -n 50 build/sshsim.log build/sship-server.log build/echo.log
+        # The log files exist only once the servers were started.
+        run: |
+          for log in build/*.log; do
+            [ -f "$log" ] && tail -n 50 "$log"
+          done
+          true
 
       - name: Stop the simulator
         if: always()
-        run: xcrun simctl shutdown "$UDID"
+        run: |
+          if [ -n "$UDID" ]; then
+            xcrun simctl shutdown "$UDID" || true
+          fi
