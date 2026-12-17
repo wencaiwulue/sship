@@ -21,3 +21,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.sship.selfcheck
+        # The Go library calls the system resolver (_res_9_ninit and related
+        # symbols); the app's final link must include libresolv.
+        OTHER_LDFLAGS: "-lresolv"
