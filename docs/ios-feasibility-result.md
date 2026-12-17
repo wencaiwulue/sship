@@ -30,7 +30,7 @@ Running in the simulator does not mean sship works on iOS yet.
 ## What is verified and how
 
 - The Go library and the app compile for iOS: the job "Simulator self-check" built both on a macOS runner.
-- The engine runs in an iOS process and passes traffic: every packet of the self-check came back through the tunnel ([run 49973015733](https://github.com/wencaiwulue/sship/actions/runs/49973015733)).
+- The engine runs in an iOS process and passes traffic: every packet of the self-check came back through the tunnel, in the first run and in a second run of the same commit ([run 49973015733](https://github.com/wencaiwulue/sship/actions/runs/49973015733)).
 - The memory and throughput numbers above come from that run's `selfcheck.json`.
 
 ## What is still missing for a device test
@@ -47,6 +47,7 @@ Running in the simulator does not mean sship works on iOS yet.
 - The SSH connection went directly to a local test server. It did not cross a real network.
 - The self-check sent and waited for one packet at a time, so the throughput is a round-trip rate and not the maximum of the tunnel.
 - The process memory before the self-check is already large: 32332352 bytes (30.8 MB), read after the app had loaded the Go library but before the engine started. The self-check raised it by 10092544 bytes (9.6 MB). Most of the after value was there before any packet was sent.
+- One run is not a stable measurement. The workflow was run a second time on the same commit (attempt 2 of [run 49973015733](https://github.com/wencaiwulue/sship/actions/runs/49973015733)) and also passed, with 2000 of 2000 packets. That run measured 32070208 bytes (30.6 MB) before and 46078528 bytes (43.9 MB) after the self-check, and a throughput of 9.10 Mbit/s (2400000 bytes in 2110 ms). The after value differs by 3653632 bytes (3.5 MB) between the two runs. Both are in the 35 MB to 50 MB band, so the verdict does not change.
 
 ## What could bring the memory down
 
