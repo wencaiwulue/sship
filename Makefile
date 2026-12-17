@@ -92,8 +92,12 @@ sship-android-arm64:
 # ---------android-----------
 
 .PHONY: ios-framework
-# Builds the Go library for iOS devices and the simulator. Needs Xcode.
+# Builds the Go library for iOS devices and the simulator. Needs Xcode and
+# gobind on PATH (go tool gomobile looks for it there). CGO_LDFLAGS lets the
+# Go net package link the system resolver library on iOS; without it the app
+# fails to link on _res_9_ninit and related symbols.
 ios-framework:
+	CGO_LDFLAGS="-framework Security -framework CoreFoundation -lresolv" \
 	go tool gomobile bind -target=ios,iossimulator -o ios/Mobile.xcframework ./pkg/mobile
 # ---------android app-----------
 # Requires a local Android SDK (ANDROID_HOME) with NDK and gobind on PATH.
