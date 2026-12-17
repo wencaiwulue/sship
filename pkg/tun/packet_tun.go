@@ -72,15 +72,71 @@ type packetConn struct {
 	toDevice      chan []byte
 	closed        chan struct{}
 	once          sync.Once
-	readDeadline  *time.Timer
-	writeDeadline *time.Timer
+	readDeadline  packetDeadline
+	writeDeadline packetDeadline
 	mu            sync.Mutex
+}
+
+// packetDeadline is the deadline of one direction of the device: the timer
+// that ends a blocked Read or Write, and the moment it passes. The moment is
+// kept because the timer fires once; a later call under the same deadline
+// must still return os.ErrDeadlineExceeded, as it does on a net.Conn.
+type packetDeadline struct {
+	timer *time.Timer
+	at    time.Time
+}
+
+// set replaces the deadline under the conn mutex. The timer of an earlier
+// deadline is stopped first, and a stopped timer can no longer fire, so it
+// cannot end a later read or write. A zero time clears the deadline.
+func (d *packetDeadline) set(t time.Time) {
+	d.stop()
+	d.at = time.Time{}
+	if t.IsZero() {
+		return
+	}
+	d.at = t
+	d.timer = time.NewTimer(time.Until(t))
+}
+
+// stop stops the timer under the conn mutex, leaving the deadline cleared.
+func (d *packetDeadline) stop() {
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+}
+
+// channel returns the timer's channel, or nil (which blocks forever) when no
+// deadline is set, and reports whether the deadline has already passed.
+func (d *packetDeadline) channel() (<-chan time.Time, bool) {
+	if d.timer == nil {
+		return nil, false
+	}
+	return d.timer.C, !d.at.After(time.Now())
+}
+
+// deadlineErr returns the error for a deadline that has passed, and nil while
+// it has not. Callers check it before waiting, so that a deadline keeps
+// expiring calls until it is replaced or cleared. A closed device reports
+// net.ErrClosed first.
+func (c *packetConn) deadlineErr(expired bool) error {
+	if !expired {
+		return nil
+	}
+	if err := c.closedErr(); err != nil {
+		return err
+	}
+	return os.ErrDeadlineExceeded
 }
 
 func (c *packetConn) Read(b []byte) (int, error) {
 	c.mu.Lock()
-	deadline := timerChannel(c.readDeadline)
+	deadline, expired := c.readDeadline.channel()
 	c.mu.Unlock()
+	if err := c.deadlineErr(expired); err != nil {
+		return 0, err
+	}
 	select {
 	case packet := <-c.toEngine:
 		if err := c.closedErr(); err != nil {
@@ -102,8 +158,11 @@ func (c *packetConn) Read(b []byte) (int, error) {
 
 func (c *packetConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
-	deadline := timerChannel(c.writeDeadline)
+	deadline, expired := c.writeDeadline.channel()
 	c.mu.Unlock()
+	if err := c.deadlineErr(expired); err != nil {
+		return 0, err
+	}
 	stored := append([]byte(nil), b...)
 	select {
 	case c.toDevice <- stored:
@@ -143,14 +202,8 @@ func (c *packetConn) Close() error {
 func (c *packetConn) close() {
 	c.once.Do(func() {
 		c.mu.Lock()
-		if c.readDeadline != nil {
-			c.readDeadline.Stop()
-			c.readDeadline = nil
-		}
-		if c.writeDeadline != nil {
-			c.writeDeadline.Stop()
-			c.writeDeadline = nil
-		}
+		c.readDeadline.stop()
+		c.writeDeadline.stop()
 		c.mu.Unlock()
 		close(c.closed)
 	})
@@ -167,36 +220,16 @@ func (c *packetConn) SetDeadline(t time.Time) error {
 }
 
 func (c *packetConn) SetReadDeadline(t time.Time) error {
-	return c.setDeadline(&c.readDeadline, t)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDeadline.set(t)
+	return nil
 }
 
 func (c *packetConn) SetWriteDeadline(t time.Time) error {
-	return c.setDeadline(&c.writeDeadline, t)
-}
-
-// timerChannel returns the channel of a running timer, or nil (which blocks
-// forever) when no deadline is set.
-func timerChannel(timer *time.Timer) <-chan time.Time {
-	if timer == nil {
-		return nil
-	}
-	return timer.C
-}
-
-// setDeadline replaces the deadline timer. The timer of an earlier deadline is
-// stopped first, and a stopped timer can no longer fire, so it cannot end a
-// later read or write.
-func (c *packetConn) setDeadline(slot **time.Timer, t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if *slot != nil {
-		(*slot).Stop()
-		*slot = nil
-	}
-	if t.IsZero() {
-		return nil
-	}
-	*slot = time.NewTimer(time.Until(t))
+	c.writeDeadline.set(t)
 	return nil
 }
 
