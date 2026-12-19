@@ -1,0 +1,26 @@
+name: SshipCheck
+options:
+  bundleIdPrefix: dev.sship
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  SshipCheck:
+    type: application
+    platform: iOS
+    sources:
+      - path: SshipCheck
+    dependencies:
+      - framework: Mobile.xcframework
+        embed: true
+    info:
+      path: SshipCheck/Info.plist
+      properties:
+        CFBundleDisplayName: sship check
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.sship.selfcheck
+        # The Go library calls the system resolver (_res_9_ninit and related
+        # symbols); the app's final link must include libresolv.
+        OTHER_LDFLAGS: "-lresolv"

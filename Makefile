@@ -91,6 +91,13 @@ sship-android-arm64:
 	chmod +x $(OUTPUT_DIR)/sship
 # ---------android-----------
 
+.PHONY: ios-framework
+# Builds the Go library for iOS devices and the simulator. Needs Xcode and
+# gobind on PATH (go tool gomobile looks for it there). The library is a
+# static framework: the app links it, so the app's project adds the system
+# libraries the Go code needs (see OTHER_LDFLAGS in ios/project.yml).
+ios-framework:
+	go tool gomobile bind -target=ios,iossimulator -o ios/Mobile.xcframework ./pkg/mobile
 # ---------android app-----------
 # Requires a local Android SDK (ANDROID_HOME) with NDK and gobind on PATH.
 # Both mobile tools are pinned by go.mod; gomobile is run via `go tool`.

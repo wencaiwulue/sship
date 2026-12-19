@@ -1,0 +1,161 @@
+name: iOS
+
+on:
+  pull_request:
+    paths:
+      - "ios/**"
+      - "pkg/mobile/selfcheck*.go"
+      - "pkg/tun/packet_tun*.go"
+      - "internal/sshsim/**"
+      - "cmd/sshsim/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-check:
+    name: Simulator self-check
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      SSH_PASSWORD: ci-self-check
+      SSH_PORT: "2222"
+      SERVER_PORT: "56788"
+      ECHO_PORT: "18090"
+      BUNDLE_ID: dev.sship.selfcheck
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      # gomobile is run as a go tool and looks for gobind on the PATH.
+      - name: Install pinned gobind
+        run: |
+          mkdir -p "$RUNNER_TEMP/mobile-tools"
+          go build -o "$RUNNER_TEMP/mobile-tools/gobind" golang.org/x/mobile/cmd/gobind
+          echo "$RUNNER_TEMP/mobile-tools" >> "$GITHUB_PATH"
+
+      - name: Build the Go library for iOS devices and the simulator
+        run: make ios-framework
+
+      - name: Generate the Xcode project
+        run: brew install xcodegen && cd ios && xcodegen generate
+
+      - name: Build the app for the simulator
+        run: |
+          cd ios
+          xcodebuild -project SshipCheck.xcodeproj -scheme SshipCheck -sdk iphonesimulator \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+
+      - name: Build the test servers
+        run: |
+          mkdir -p build
+          go build -o build/sshsim ./cmd/sshsim
+          go build -o build/sship ./cmd/sship
+
+      - name: Start the SSH test server, the sship server and a UDP echo
+        run: |
+          ./build/sshsim -listen 127.0.0.1:"$SSH_PORT" -password "$SSH_PASSWORD" > build/sshsim.log 2>&1 &
+          # The sship command takes long flags with two dashes; with one dash
+          # it reads "-listen-addr" as the short flag "-l" and exits.
+          ./build/sship server --listen-addr 127.0.0.1:"$SERVER_PORT" > build/sship-server.log 2>&1 &
+          python3 - > build/echo.log 2>&1 <<'EOF' &
+          import socket
+
+          echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          echo.bind(("127.0.0.1", 18090))
+          while True:
+              data, peer = echo.recvfrom(65535)
+              echo.sendto(data, peer)
+          EOF
+          for attempt in $(seq 1 50); do
+            nc -z 127.0.0.1 "$SSH_PORT" && nc -z 127.0.0.1 "$SERVER_PORT" && break
+            sleep 0.2
+          done
+          nc -z 127.0.0.1 "$SSH_PORT"
+          nc -z 127.0.0.1 "$SERVER_PORT"
+          sleep 1
+
+      - name: Boot a simulator and install the app
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, items in devices.items() if "iOS" in runtime
+                     for d in items if "iPhone" in d["name"]))')
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" ios/build/Build/Products/Debug-iphonesimulator/SshipCheck.app
+
+      - name: Run the self-check in the simulator
+        run: |
+          # The echo address is 0.0.0.0: the client stack drops packets to
+          # 127.0.0.0/8 before they reach the tunnel, and on macOS a datagram
+          # to 0.0.0.0 is delivered to the local host, where the echo listens
+          # on 127.0.0.1.
+          env SIMCTL_CHILD_SSHIP_SSH_ADDR="127.0.0.1:$SSH_PORT" \
+              SIMCTL_CHILD_SSHIP_SSH_USER=ci \
+              SIMCTL_CHILD_SSHIP_SSH_PASSWORD="$SSH_PASSWORD" \
+              SIMCTL_CHILD_SSHIP_SERVER_PORT="$SERVER_PORT" \
+              SIMCTL_CHILD_SSHIP_ECHO_ADDR="0.0.0.0:$ECHO_PORT" \
+              xcrun simctl launch "$UDID" "$BUNDLE_ID"
+          DATA=$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)
+          for attempt in $(seq 1 180); do
+            [ -f "$DATA/Documents/selfcheck.json" ] && break
+            sleep 1
+          done
+          cp "$DATA/Documents/selfcheck.json" build/selfcheck.json
+
+      - name: Check the result
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+
+          with open("build/selfcheck.json") as result_file:
+              result = json.load(result_file)
+          problems = []
+          if result["error"]:
+              problems.append("step %s: %s" % (result["step"], result["error"]))
+          if result["sent"] == 0 or result["sent"] != result["received"]:
+              problems.append("sent %d, received %d" % (result["sent"], result["received"]))
+          if result["processFootprintBeforeBytes"] == 0 or result["processFootprintBytes"] == 0:
+              problems.append("no process memory measurement")
+          for key, value in sorted(result.items()):
+              print("%s: %s" % (key, value))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              for key, value in sorted(result.items()):
+                  summary.write("%s: %s\n" % (key, value))
+          if problems:
+              raise SystemExit("; ".join(problems))
+          EOF
+
+      - name: Save the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-self-check-result
+          path: build/selfcheck.json
+
+      - name: Show the server logs
+        if: failure()
+        # The log files exist only once the servers were started.
+        run: |
+          for log in build/*.log; do
+            [ -f "$log" ] && tail -n 50 "$log"
+          done
+          true
+
+      - name: Stop the simulator
+        if: always()
+        run: |
+          if [ -n "$UDID" ]; then
+            xcrun simctl shutdown "$UDID" || true
+          fi
