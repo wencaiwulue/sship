@@ -1,3 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">sship</string>
+
+    <!-- Navigation -->
+    <string name="nav_connect">Connect</string>
+    <string name="nav_profiles">Profiles</string>
+    <string name="nav_logs">Logs</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Common -->
+    <string name="back">Back</string>
+    <string name="cancel">Cancel</string>
+    <string name="confirm">Confirm</string>
+    <string name="not_now">Not now</string>
+    <string name="copy">Copy</string>
+    <string name="share">Share</string>
+    <string name="delete">Delete</string>
+    <string name="copied">Copied</string>
+
+    <!-- Connect page -->
+    <string name="current_profile">Current profile</string>
+    <string name="switch_profile">Switch</string>
+    <string name="status_disconnected">Not connected</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_reconnecting">Reconnecting</string>
+    <string name="status_failed">Connection failed</string>
+    <string name="detail_profile">Profile: %1$s</string>
+    <string name="detail_reconnect_attempt">Attempt %1$d</string>
+    <string name="duration_minutes">%1$d min connected</string>
+    <string name="duration_hours">%1$d h %2$d min connected</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="retry">Retry</string>
+    <string name="no_profile_hint">Add a profile to connect.</string>
+    <string name="no_profile_action">Add profile</string>
+    <string name="warning_version_title">Server version incompatible</string>
+    <string name="warning_dns_title">Name resolution not working</string>
+    <string name="warning_peer_title">Address sharing error</string>
+    <string name="warning_more">More issues</string>
+    <string name="action_view_logs">View logs</string>
+    <string name="action_update_app">Update app</string>
+    <string name="action_reset_address">Reset address</string>
+    <string name="local_address">Local address</string>
+    <string name="reset">Reset</string>
+    <string name="reset_address_title">Reset the local address?</string>
+    <string name="reset_address_text">A new address will be assigned. Addresses saved on other devices will stop working.</string>
+
+    <!-- Profiles page -->
+    <string name="profile_new">New profile</string>
+    <string name="profile_edit">Edit profile</string>
+    <string name="profile_in_use">In use</string>
+    <string name="profile_subtitle">%1$s · %2$s</string>
+    <string name="profile_server_user">%1$s@%2$s</string>
+    <string name="delete_profile_title">Delete this profile?</string>
+    <string name="delete_profile_text">%1$s will be deleted. This cannot be undone.</string>
+    <string name="could_not_save_profile">Could not save the profile</string>
+    <string name="could_not_select_profile">Could not switch profile</string>
+    <string name="could_not_delete_profile">Could not delete the profile</string>
+    <string name="group_server">Server</string>
+    <string name="group_connection">Connection</string>
+    <string name="group_advanced">Advanced</string>
+    <string name="field_name">Name (optional)</string>
+    <string name="field_name_hint">Shown instead of the server address</string>
+    <string name="field_address">Server address</string>
+    <string name="field_address_hint">host:22</string>
+    <string name="field_port">sship server port</string>
+    <string name="error_port">Port must be between 1 and 65535</string>
+    <string name="error_address">Server address is required</string>
+    <string name="error_user">User is required</string>
+    <string name="field_user">User</string>
+    <string name="field_password">Password</string>
+    <string name="login_method">Sign-in method</string>
+    <string name="login_password">Password</string>
+    <string name="login_key">Key</string>
+    <string name="import_key">Import key file</string>
+    <string name="importing">Importing…</string>
+    <string name="key_file_name">Key: %1$s</string>
+    <string name="pinned_host_key">Pinned SSH host key: %1$s</string>
+    <string name="clear_pin">Clear</string>
+    <string name="field_mode">Mode</string>
+    <string name="mode_all_traffic">All traffic</string>
+    <string name="mode_rules">Rules</string>
+    <string name="mode_all_traffic_desc">All traffic goes through the SSH server</string>
+    <string name="mode_rules_desc">Each destination follows the rules: DIRECT bypasses the tunnel, everything else goes through it</string>
+    <string name="pac_field">Rules URL or file path</string>
+    <string name="pac_field_hint">https URL or imported file path</string>
+    <string name="import_pac">Import rules file</string>
+    <string name="excluded_apps">Apps that bypass the VPN (%1$d)</string>
+    <string name="ip_dual">IPv4 and IPv6</string>
+    <string name="ip_ipv4_only">IPv4 only</string>
+    <string name="ip_ipv6_only">IPv6 only</string>
+    <string name="auto_install_server">Install the server on the remote host if absent</string>
+    <string name="peer_sharing">Let other devices reach this device through its local address</string>
+    <string name="could_not_import_key">Could not import the key file</string>
+    <string name="could_not_import_pac">Could not import the rules file</string>
+    <string name="save">Save</string>
+    <string name="saving">Saving…</string>
+    <string name="unsaved_title">Unsaved changes</string>
+    <string name="unsaved_text">Your changes will be lost if you leave.</string>
+    <string name="discard_changes">Discard changes</string>
+    <string name="keep_editing">Keep editing</string>
+
+    <!-- Logs page -->
+    <string name="log_level">Log level</string>
+    <string name="share_logs_title">Share sship logs</string>
+    <string name="share_logs_subject">sship logs</string>
+    <string name="jump_to_latest">Jump to latest</string>
+    <string name="log_empty">No logs yet</string>
+    <string name="more">More</string>
+
+    <!-- Settings page -->
+    <string name="app_update">App update</string>
+    <string name="version">Version %1$s</string>
+    <string name="check_update">Check for updates</string>
+    <string name="install_update">Install update</string>
+    <string name="download_and_install">Download and install</string>
+    <string name="up_to_date">You are up to date (%1$s)</string>
+    <string name="update_available_title">Update available</string>
+    <string name="update_available_text">sship %1$s is available (installed %2$s).\n\nInstalling the update interrupts the VPN connection.</string>
+    <string name="checking">Checking…</string>
+    <string name="downloading">Downloading…</string>
+    <string name="update_failed">Update failed: %1$s</string>
+    <string name="update_check_failed">Update check failed: %1$s</string>
+    <string name="update_installed">Update installed</string>
+    <string name="update_not_installed">The update was not installed. The current app is unchanged.</string>
+    <string name="installer_unavailable">Cannot start the system installer. The current app is unchanged.</string>
+    <string name="install_permission_granted">Install permission granted. Tap Install update.</string>
+    <string name="install_permission_required">Allow sship to install apps in Android Settings, then tap Install update.</string>
+    <string name="saved_logs">Saved log files</string>
+    <string name="saved_logs_count">%1$d files</string>
+    <string name="saved_logs_empty">No saved log files</string>
+    <string name="delete_log_title">Delete this log file?</string>
+    <string name="delete_log_text">%1$s will be deleted. This cannot be undone.</string>
+    <string name="always_on_vpn">Always-on VPN</string>
+    <string name="open_system_settings">Open system settings</string>
+    <string name="about">About</string>
+    <string name="project_homepage">Project homepage</string>
+
+    <!-- Shared components -->
+    <string name="search_apps">Search apps</string>
+    <string name="ip_version">IP version</string>
 </resources>

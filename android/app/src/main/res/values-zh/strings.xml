@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">sship</string>
+
+    <!-- Navigation -->
+    <string name="nav_connect">连接</string>
+    <string name="nav_profiles">配置</string>
+    <string name="nav_logs">日志</string>
+    <string name="nav_settings">设置</string>
+
+    <!-- Common -->
+    <string name="back">返回</string>
+    <string name="cancel">取消</string>
+    <string name="confirm">确认</string>
+    <string name="not_now">暂不</string>
+    <string name="copy">复制</string>
+    <string name="share">分享</string>
+    <string name="delete">删除</string>
+    <string name="copied">已复制</string>
+
+    <!-- Connect page -->
+    <string name="current_profile">当前配置</string>
+    <string name="switch_profile">切换</string>
+    <string name="status_disconnected">未连接</string>
+    <string name="status_connected">已连接</string>
+    <string name="status_connecting">正在连接…</string>
+    <string name="status_reconnecting">正在重连</string>
+    <string name="status_failed">连接失败</string>
+    <string name="detail_profile">配置：%1$s</string>
+    <string name="detail_reconnect_attempt">第 %1$d 次尝试</string>
+    <string name="duration_minutes">已连接 %1$d 分钟</string>
+    <string name="duration_hours">已连接 %1$d 小时 %2$d 分钟</string>
+    <string name="connect">连接</string>
+    <string name="disconnect">断开连接</string>
+    <string name="retry">重试</string>
+    <string name="no_profile_hint">先添加一个配置，再连接。</string>
+    <string name="no_profile_action">添加配置</string>
+    <string name="warning_version_title">服务器版本不兼容</string>
+    <string name="warning_dns_title">无法解析域名</string>
+    <string name="warning_peer_title">地址共享出错</string>
+    <string name="warning_more">还有其他问题</string>
+    <string name="action_view_logs">查看日志</string>
+    <string name="action_update_app">更新应用</string>
+    <string name="action_reset_address">重置本机地址</string>
+    <string name="local_address">本机地址</string>
+    <string name="reset">重置</string>
+    <string name="reset_address_title">重置本机地址？</string>
+    <string name="reset_address_text">重置后会分配新的地址，其他设备保存的旧地址将不能再用。</string>
+
+    <!-- Profiles page -->
+    <string name="profile_new">新建配置</string>
+    <string name="profile_edit">编辑配置</string>
+    <string name="profile_in_use">使用中</string>
+    <string name="profile_subtitle">%1$s · %2$s</string>
+    <string name="profile_server_user">%1$s@%2$s</string>
+    <string name="delete_profile_title">删除这个配置？</string>
+    <string name="delete_profile_text">%1$s 将被删除，无法恢复。</string>
+    <string name="could_not_save_profile">无法保存配置</string>
+    <string name="could_not_select_profile">无法切换配置</string>
+    <string name="could_not_delete_profile">无法删除配置</string>
+    <string name="group_server">服务器</string>
+    <string name="group_connection">连接方式</string>
+    <string name="group_advanced">高级</string>
+    <string name="field_name">名称（可选）</string>
+    <string name="field_name_hint">留空时显示服务器地址</string>
+    <string name="field_address">服务器地址</string>
+    <string name="field_address_hint">主机名:22</string>
+    <string name="field_port">sship 服务器端口</string>
+    <string name="error_port">端口必须在 1 到 65535 之间</string>
+    <string name="error_address">请填写服务器地址</string>
+    <string name="error_user">请填写用户名</string>
+    <string name="field_user">用户名</string>
+    <string name="field_password">密码</string>
+    <string name="login_method">登录方式</string>
+    <string name="login_password">密码</string>
+    <string name="login_key">密钥</string>
+    <string name="import_key">导入密钥文件</string>
+    <string name="importing">正在导入…</string>
+    <string name="key_file_name">密钥：%1$s</string>
+    <string name="pinned_host_key">已固定的主机密钥：%1$s</string>
+    <string name="clear_pin">清除</string>
+    <string name="field_mode">模式</string>
+    <string name="mode_all_traffic">全部流量</string>
+    <string name="mode_rules">按规则分流</string>
+    <string name="mode_all_traffic_desc">所有流量都经过 SSH 服务器</string>
+    <string name="mode_rules_desc">按规则地址决定每个目标是否经过隧道</string>
+    <string name="pac_field">规则地址或文件路径</string>
+    <string name="pac_field_hint">https 地址或已导入的文件路径</string>
+    <string name="import_pac">导入规则文件</string>
+    <string name="excluded_apps">不经过 VPN 的应用（%1$d 个）</string>
+    <string name="ip_dual">IPv4 和 IPv6</string>
+    <string name="ip_ipv4_only">仅 IPv4</string>
+    <string name="ip_ipv6_only">仅 IPv6</string>
+    <string name="auto_install_server">服务器上没有 sship 时自动安装</string>
+    <string name="peer_sharing">允许其他设备通过本机地址访问</string>
+    <string name="could_not_import_key">无法导入密钥文件</string>
+    <string name="could_not_import_pac">无法导入规则文件</string>
+    <string name="save">保存</string>
+    <string name="saving">正在保存…</string>
+    <string name="unsaved_title">有未保存的修改</string>
+    <string name="unsaved_text">离开后这次的修改会丢失。</string>
+    <string name="discard_changes">放弃修改</string>
+    <string name="keep_editing">继续编辑</string>
+
+    <!-- Logs page -->
+    <string name="log_level">日志级别</string>
+    <string name="share_logs_title">分享 sship 日志</string>
+    <string name="share_logs_subject">sship 日志</string>
+    <string name="jump_to_latest">回到最新</string>
+    <string name="log_empty">还没有日志</string>
+    <string name="more">更多</string>
+
+    <!-- Settings page -->
+    <string name="app_update">应用更新</string>
+    <string name="version">版本 %1$s</string>
+    <string name="check_update">检查更新</string>
+    <string name="install_update">安装更新</string>
+    <string name="download_and_install">下载并安装</string>
+    <string name="up_to_date">已是最新版本（%1$s）</string>
+    <string name="update_available_title">有新版本</string>
+    <string name="update_available_text">sship %1$s 可用（已安装 %2$s）。\n\n安装更新会中断 VPN 连接。</string>
+    <string name="checking">正在检查…</string>
+    <string name="downloading">正在下载…</string>
+    <string name="update_failed">更新失败：%1$s</string>
+    <string name="update_check_failed">检查更新失败：%1$s</string>
+    <string name="update_installed">更新已安装</string>
+    <string name="update_not_installed">更新没有安装，当前应用未改变。</string>
+    <string name="installer_unavailable">无法启动系统安装器，当前应用未改变。</string>
+    <string name="install_permission_granted">已允许安装，请点击“安装更新”。</string>
+    <string name="install_permission_required">请在系统设置里允许 sship 安装应用，再回来点击“安装更新”。</string>
+    <string name="saved_logs">已保存的日志</string>
+    <string name="saved_logs_count">%1$d 个文件</string>
+    <string name="saved_logs_empty">没有已保存的日志文件</string>
+    <string name="delete_log_title">删除这个日志文件？</string>
+    <string name="delete_log_text">%1$s 将被删除，无法恢复。</string>
+    <string name="always_on_vpn">始终开启的 VPN</string>
+    <string name="open_system_settings">打开系统设置</string>
+    <string name="about">关于</string>
+    <string name="project_homepage">项目主页</string>
+
+    <!-- Shared components -->
+    <string name="search_apps">搜索应用</string>
+    <string name="ip_version">IP 版本</string>
+</resources>
