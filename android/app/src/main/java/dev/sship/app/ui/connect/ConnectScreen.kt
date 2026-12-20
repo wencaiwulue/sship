@@ -180,12 +180,12 @@ fun ConnectScreen(openTab: (String) -> Unit) {
             when (view.action) {
                 PrimaryAction.CONNECT -> Button(
                     onClick = { current?.let(::connectWithConsent) },
-                    enabled = view.actionEnabled,
+                    enabled = view.actionEnabled && pendingProfileJson == null,
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.connect)) }
                 PrimaryAction.RETRY -> Button(
                     onClick = { current?.let(::connectWithConsent) },
-                    enabled = view.actionEnabled,
+                    enabled = view.actionEnabled && pendingProfileJson == null,
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.retry)) }
                 PrimaryAction.CANCEL -> OutlinedButton(

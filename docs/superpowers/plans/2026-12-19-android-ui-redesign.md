@@ -993,11 +993,12 @@ fun ConnectScreen(openTab: (String) -> Unit) {
 
     // VPN permission request: unchanged from the previous connect page.
     var pendingProfileJson by rememberSaveable { mutableStateOf<String?>(null) }
-    val consentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    // The system VPN consent screen is started for a result, as the old page does.
+    val consentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val approved = pendingProfileJson?.let { json ->
             runCatching { Profile.fromJson(JSONObject(json)) }.getOrNull()
         }
-        if (granted && approved != null) {
+        if (result.resultCode == android.app.Activity.RESULT_OK && approved != null) {
             VpnController.connect(context, approved)
         } else {
             Mobile.addLog("app: VPN consent denied")
@@ -1075,12 +1076,12 @@ fun ConnectScreen(openTab: (String) -> Unit) {
             when (view.action) {
                 PrimaryAction.CONNECT -> Button(
                     onClick = { current?.let(::connectWithConsent) },
-                    enabled = view.actionEnabled,
+                    enabled = view.actionEnabled && pendingProfileJson == null,
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.connect)) }
                 PrimaryAction.RETRY -> Button(
                     onClick = { current?.let(::connectWithConsent) },
-                    enabled = view.actionEnabled,
+                    enabled = view.actionEnabled && pendingProfileJson == null,
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.retry)) }
                 PrimaryAction.CANCEL -> OutlinedButton(
