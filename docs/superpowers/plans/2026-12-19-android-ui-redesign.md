@@ -1113,7 +1113,11 @@ fun ConnectScreen(openTab: (String) -> Unit) {
                 }
             }
 
-            view.localAddress?.let { address ->
+            // The row is also shown without an address when a reset can fix an
+            // address error, so that the reset stays reachable when the warning
+            // is not among the two listed.
+            if (view.localAddress != null || view.canResetAddress) {
+                val address = view.localAddress
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
                         Text(
@@ -1125,11 +1129,17 @@ fun ConnectScreen(openTab: (String) -> Unit) {
                             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(text = address, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                            TextButton(onClick = {
-                                clipboard.setText(AnnotatedString(address))
-                                notifyRes(R.string.copied)
-                            }) { Text(stringResource(R.string.copy)) }
+                            Text(
+                                text = address ?: "—",
+                                style = MaterialTheme.typography.bodyLarge,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (address != null) {
+                                TextButton(onClick = {
+                                    clipboard.setText(AnnotatedString(address))
+                                    notifyRes(R.string.copied)
+                                }) { Text(stringResource(R.string.copy)) }
+                            }
                             TextButton(onClick = { showResetDialog = true }) { Text(stringResource(R.string.reset)) }
                         }
                     }
