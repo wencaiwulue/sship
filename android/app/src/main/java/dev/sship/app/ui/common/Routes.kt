@@ -8,7 +8,10 @@ object Routes {
     const val SETTINGS = "settings"
     const val PROFILE_EDITOR = "profile/{mode}/{id}"
 
-    /** Route of the profile editor. [id] is empty for a new profile. */
+    /**
+     * Route of the profile editor. [id] must not be empty: a new profile gets
+     * its id before the editor is opened.
+     */
     fun profileEditor(mode: EditorMode, id: String): String =
         "profile/${mode.name.lowercase()}/${android.net.Uri.encode(id)}"
 }
