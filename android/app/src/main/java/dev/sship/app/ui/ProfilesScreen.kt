@@ -54,6 +54,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.sship.app.Profile
 import dev.sship.app.ProfileField
 import dev.sship.app.ProfilesStore
+import dev.sship.app.ui.common.AppPicker
+import dev.sship.app.ui.common.StackSelector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
