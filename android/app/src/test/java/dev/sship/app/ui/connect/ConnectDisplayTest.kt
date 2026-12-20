@@ -92,8 +92,8 @@ class ConnectDisplayTest {
         )
         val view = connectView(state, now, hasProfile = true)
         assertEquals(
-            listOf(WarningAction.UPDATE_APP, WarningAction.VIEW_LOGS, WarningAction.RESET_ADDRESS),
-            view.warnings.map { it.action } + view.moreWarnings,
+            listOf(WarningAction.UPDATE_APP, WarningAction.VIEW_LOGS),
+            view.warnings.map { it.action },
         )
         assertEquals(2, view.warnings.size)
         assertEquals(1, view.moreWarnings)

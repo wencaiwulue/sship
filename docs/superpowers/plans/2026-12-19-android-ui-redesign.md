@@ -455,7 +455,7 @@ The connect page shows a status, a detail line, one main button and a list of pr
 - Produces (used by Task 4):
   - `enum class PrimaryAction { CONNECT, CANCEL, DISCONNECT, RETRY }`
   - `sealed interface ConnectDetail` with `Profile(name)`, `Attempt(number)`, `Minutes(count)`, `Hours(hours, minutes)`, `Reason(text)`
-  - `data class ConnectWarning(titleRes: Int, body: String, actionRes: Int)`
+  - `data class ConnectWarning(titleRes: Int, body: String, action: WarningAction)`
   - `enum class WarningAction { VIEW_LOGS, UPDATE_APP, RESET_ADDRESS }`
   - `data class ConnectView(titleRes: Int, detail: ConnectDetail?, action: PrimaryAction, actionEnabled: Boolean, warnings: List<ConnectWarning>, moreWarnings: Int, localAddress: String?, canResetAddress: Boolean)`
   - `fun connectView(state: VpnState, nowMillis: Long, hasProfile: Boolean): ConnectView`
@@ -560,8 +560,8 @@ class ConnectDisplayTest {
         )
         val view = connectView(state, now, hasProfile = true)
         assertEquals(
-            listOf(WarningAction.UPDATE_APP, WarningAction.VIEW_LOGS, WarningAction.RESET_ADDRESS),
-            view.warnings.map { it.action } + view.moreWarnings,
+            listOf(WarningAction.UPDATE_APP, WarningAction.VIEW_LOGS),
+            view.warnings.map { it.action },
         )
         assertEquals(2, view.warnings.size)
         assertEquals(1, view.moreWarnings)
@@ -720,7 +720,7 @@ git commit -m "feat(android): derive the connect page from the connection state"
   - `object Routes` in `dev.sship.app.ui.common` with `CONNECT = "connect"`, `PROFILES = "profiles"`, `LOGS = "logs"`, `SETTINGS = "settings"`, `PROFILE_EDITOR = "profile/{mode}/{id}"` and `fun profileEditor(mode: EditorMode, id: String): String`
   - `enum class EditorMode { NEW, EDIT }`
   - `@Composable fun GroupTitle(text: String, modifier: Modifier = Modifier)`
-  - `@Composable fun SettingRow(title: String, onClick: () -> Unit, supporting: String? = null, trailing: @Composable (() -> Unit)? = null)`
+  - `@Composable fun SettingRow(title: String, onClick: () -> Unit, modifier: Modifier = Modifier, supporting: String? = null, trailing: (@Composable () -> Unit)? = null)` (pass `supporting` and `trailing` as named arguments)
   - `@Composable fun PageScaffold(snackbarHostState: SnackbarHostState, content: @Composable (PaddingValues) -> Unit)`
 
 - [ ] **Step 1: Create the theme**
