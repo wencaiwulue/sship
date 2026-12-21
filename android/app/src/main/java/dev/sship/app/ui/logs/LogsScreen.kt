@@ -73,7 +73,8 @@ fun LogsScreen() {
     // Starts at "debug" as the previous logs page did.
     var minLevel by rememberSaveable { mutableIntStateOf(0) }
     var menuOpen by remember { mutableStateOf(false) }
-    var followLatest by remember { mutableStateOf(true) }
+    // Saved so that coming back to this page keeps following (or not following) the latest lines.
+    var followLatest by rememberSaveable { mutableStateOf(true) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(lifecycleOwner) {
@@ -102,8 +103,10 @@ fun LogsScreen() {
             }
         }
     }
-    LaunchedEffect(lines) {
-        if (followLatest && lines.isNotEmpty()) listState.scrollToItem(lines.lastIndex)
+    // The list is laid out from the bottom with the newest line first, so index 0 sits at the
+    // bottom edge. Following the latest lines means staying on index 0.
+    LaunchedEffect(lines, followLatest) {
+        if (followLatest && lines.isNotEmpty()) listState.scrollToItem(0)
     }
 
     PageScaffold(snackbarHostState = snackbarHostState) { padding ->
@@ -141,9 +144,12 @@ fun LogsScreen() {
             } else {
                 LazyColumn(
                     state = listState,
+                    // Newest line first and laid out from the bottom: the newest line rests at the
+                    // bottom edge and older lines extend upward.
+                    reverseLayout = true,
                     modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp).nestedScroll(scrollConnection),
                 ) {
-                    itemsIndexed(lines) { _, line ->
+                    itemsIndexed(lines.asReversed()) { _, line ->
                         Text(
                             text = line,
                             style = MaterialTheme.typography.bodySmall,
