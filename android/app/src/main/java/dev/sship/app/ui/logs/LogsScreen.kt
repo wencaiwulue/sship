@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -103,10 +104,14 @@ fun LogsScreen() {
             }
         }
     }
-    // The list is laid out from the bottom with the newest line first, so index 0 sits at the
-    // bottom edge. Following the latest lines means staying on index 0.
+    // Following the latest lines means keeping the newest line last on screen. scrollToItem puts the
+    // newest line at the top of the list; scrolling on by a large amount stops at the end of the
+    // content, so the newest line ends up at the bottom.
     LaunchedEffect(lines, followLatest) {
-        if (followLatest && lines.isNotEmpty()) listState.scrollToItem(0)
+        if (followLatest && lines.isNotEmpty()) {
+            listState.scrollToItem(lines.lastIndex)
+            listState.scrollBy(Float.MAX_VALUE)
+        }
     }
 
     PageScaffold(snackbarHostState = snackbarHostState) { padding ->
@@ -144,12 +149,11 @@ fun LogsScreen() {
             } else {
                 LazyColumn(
                     state = listState,
-                    // Newest line first and laid out from the bottom: the newest line rests at the
-                    // bottom edge and older lines extend upward.
-                    reverseLayout = true,
                     modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp).nestedScroll(scrollConnection),
                 ) {
-                    itemsIndexed(lines.asReversed()) { _, line ->
+                    // Log lines are only appended at the end, so an existing line keeps its index;
+                    // the index is a stable key.
+                    itemsIndexed(lines, key = { index, _ -> index }) { _, line ->
                         Text(
                             text = line,
                             style = MaterialTheme.typography.bodySmall,
