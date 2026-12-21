@@ -56,6 +56,7 @@
     <string name="delete_profile_title">Delete this profile?</string>
     <string name="delete_profile_text">%1$s will be deleted. This cannot be undone.</string>
     <string name="could_not_save_profile">Could not save the profile</string>
+    <string name="profile_not_found">This profile no longer exists.</string>
     <string name="could_not_select_profile">Could not switch profile</string>
     <string name="could_not_delete_profile">Could not delete the profile</string>
     <string name="group_server">Server</string>

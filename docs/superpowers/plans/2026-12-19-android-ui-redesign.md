@@ -1896,6 +1896,17 @@ git add android/app/src/main/java/dev/sship/app/ui
 git commit -m "feat(android): add the profiles page and the full-page profile editor"
 ```
 
+#### Corrections made during implementation
+
+The editor code above was corrected after its review; the committed file is the reference:
+
+- The draft is created once from the profile the editor was opened with, keyed on the profile id, and is not rebuilt when the store rewrites the profile.
+- The draft is saved across rotation and process death with a saver.
+- Files imported during the editing session are tracked in sets: a replaced import is discarded at once, imports the saved profile no longer uses are discarded after saving, and all remaining ones are discarded when the user leaves without saving.
+- A cancelled import rethrows its cancellation exception.
+- An import error is cleared when the next import starts and shows the exception's own message when there is one.
+- A missing profile shows `profile_not_found` instead of the save-failure message.
+
 ---
 
 ### Task 6: Logs page and settings page

@@ -36,6 +36,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +55,7 @@ import dev.sship.app.ui.common.GroupTitle
 import dev.sship.app.ui.common.AppPicker
 import dev.sship.app.ui.common.StackSelector
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /** What the user has typed or chosen in the editor. */
@@ -70,9 +73,6 @@ private data class EditorDraft(
     val installServer: Boolean,
     val peerSharing: Boolean,
     val excludedApps: List<String>,
-    /** Paths copied into private storage during this editing session. */
-    val importedKey: String?,
-    val importedPac: String?,
 ) {
     fun toProfile(base: Profile): Profile = base.copy(
         name = name,
@@ -113,11 +113,67 @@ private data class EditorDraft(
             installServer = profile.installServer,
             peerSharing = profile.peerSharing,
             excludedApps = profile.excludedApps,
-            importedKey = null,
-            importedPac = null,
         )
     }
 }
+
+/** Saves every field of [EditorDraft], so the input survives rotation and process death. */
+private val EditorDraftSaver = listSaver<EditorDraft, Any>(
+    save = { draft ->
+        listOf(
+            draft.name,
+            draft.addr,
+            draft.port,
+            draft.user,
+            draft.password,
+            draft.keyPath,
+            draft.clearPin,
+            draft.mode,
+            draft.pac,
+            draft.stack,
+            draft.installServer,
+            draft.peerSharing,
+            ArrayList(draft.excludedApps),
+        )
+    },
+    restore = { saved ->
+        EditorDraft(
+            name = saved[0] as String,
+            addr = saved[1] as String,
+            port = saved[2] as String,
+            user = saved[3] as String,
+            password = saved[4] as String,
+            keyPath = saved[5] as String,
+            clearPin = saved[6] as Boolean,
+            mode = saved[7] as String,
+            pac = saved[8] as String,
+            stack = saved[9] as String,
+            installServer = saved[10] as Boolean,
+            peerSharing = saved[11] as Boolean,
+            excludedApps = (saved[12] as List<*>).map { it as String },
+        )
+    },
+)
+
+/** Saves a set of paths copied into private storage during this editing session. */
+private val SessionPathsSaver = listSaver<Set<String>, Any>(
+    save = { paths -> ArrayList(paths) },
+    restore = { saved -> saved.map { it as String }.toSet() },
+)
+
+/**
+ * An import failure: the text comes from a resource, so a saved error follows
+ * the system language after it changes. [detail] is the exception's own
+ * message, when it has one.
+ */
+private data class ImportError(val textRes: Int, val detail: String?)
+
+private val ImportErrorSaver = listSaver<ImportError?, Any>(
+    save = { error -> error?.let { listOf(it.textRes, it.detail ?: "") } ?: emptyList() },
+    restore = { saved ->
+        if (saved.isEmpty()) null else ImportError(saved[0] as Int, saved[1] as String)
+    },
+)
 
 /**
  * The profile editor: a full page with three groups. Imported files are
@@ -128,28 +184,54 @@ private data class EditorDraft(
 fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit) {
     val context = LocalContext.current
     val profiles by ProfilesStore.profiles.collectAsStateWithLifecycle()
-    val existing = profiles.firstOrNull { it.id == profileId }
     val isNew = mode == EditorMode.NEW
-    val base = if (isNew) Profile(id = profileId, name = "", addr = "", user = "") else existing
+    // The profile the editor was opened with, read once. The store rewrites the
+    // current profile while the VPN is connected (host key pin, peer address,
+    // lease reset); none of that may wipe what the user is typing, and the
+    // draft is saved against this value, as the dialog editor did.
+    val initial = remember(profileId) {
+        if (isNew) Profile(id = profileId, name = "", addr = "", user = "")
+        else profiles.firstOrNull { it.id == profileId }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    var draft by remember(base) { mutableStateOf(base?.let { EditorDraft.from(it) } ?: EditorDraft.from(Profile(id = profileId, name = "", addr = "", user = ""))) }
+    var draft by rememberSaveable(stateSaver = EditorDraftSaver) {
+        mutableStateOf(EditorDraft.from(initial ?: Profile(id = profileId, name = "", addr = "", user = "")))
+    }
+    // Files copied into private storage during this editing session. A path
+    // that was already part of the stored profile is never in these sets, so
+    // it is never discarded here.
+    var sessionKeys by rememberSaveable(stateSaver = SessionPathsSaver) { mutableStateOf(emptySet<String>()) }
+    var sessionPacs by rememberSaveable(stateSaver = SessionPathsSaver) { mutableStateOf(emptySet<String>()) }
     var showErrors by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var importingKey by remember { mutableStateOf(false) }
     var importingPac by remember { mutableStateOf(false) }
-    var importError by remember { mutableStateOf<Int?>(null) }
+    var importError by rememberSaveable(stateSaver = ImportErrorSaver) { mutableStateOf<ImportError?>(null) }
     var showApps by remember { mutableStateOf(false) }
     var showDiscard by remember { mutableStateOf(false) }
     var committed by remember { mutableStateOf(false) }
 
-    // Leave without saving: drop the files copied during this session.
+    fun discardSessionKey(path: String) {
+        sessionKeys = sessionKeys - path
+        ProfilesStore.discardImportedFile(context, path)
+    }
+
+    fun discardSessionPac(path: String) {
+        sessionPacs = sessionPacs - path
+        ProfilesStore.discardImportedFile(context, path)
+    }
+
+    // Leave without saving: drop the files copied during this session. The
+    // store also refuses any path a saved profile still references. A save in
+    // flight is left to its own result: a recreated composition must not
+    // delete a file the profile being saved is about to reference.
     DisposableEffect(Unit) {
         onDispose {
-            if (!committed) {
-                draft.importedKey?.let { ProfilesStore.discardImportedFile(context, it) }
-                draft.importedPac?.let { ProfilesStore.discardImportedFile(context, it) }
+            if (!committed && !saving) {
+                sessionKeys.forEach { ProfilesStore.discardImportedFile(context, it) }
+                sessionPacs.forEach { ProfilesStore.discardImportedFile(context, it) }
             }
         }
     }
@@ -158,7 +240,7 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     val addressValid = draft.addr.isNotBlank()
     val userValid = draft.user.isNotBlank()
     val valid = portValid && addressValid && userValid
-    val dirty = base != null && draft.differsFrom(base, isNew)
+    val dirty = initial != null && draft.differsFrom(initial, isNew)
 
     fun leave() {
         if (dirty) showDiscard = true else onBack()
@@ -173,10 +255,21 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
         if (uri != null) {
             scope.launch {
                 importingKey = true
-                runCatching { importKeyFile(context, uri) }
-                    .onSuccess { file -> draft = draft.copy(keyPath = file.absolutePath, importedKey = file.absolutePath) }
-                    .onFailure { importError = R.string.could_not_import_key }
-                importingKey = false
+                importError = null
+                try {
+                    val file = importKeyFile(context, uri)
+                    val replaced = draft.keyPath
+                    draft = draft.copy(keyPath = file.absolutePath)
+                    sessionKeys = sessionKeys + file.absolutePath
+                    // The import replaced a file copied in this session.
+                    if (replaced in sessionKeys && replaced != file.absolutePath) discardSessionKey(replaced)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    importError = ImportError(R.string.could_not_import_key, e.message?.takeIf { it.isNotBlank() })
+                } finally {
+                    importingKey = false
+                }
             }
         }
     }
@@ -184,16 +277,26 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
         if (uri != null) {
             scope.launch {
                 importingPac = true
-                runCatching { importPacFile(context, uri) }
-                    .onSuccess { file -> draft = draft.copy(pac = file.absolutePath, importedPac = file.absolutePath) }
-                    .onFailure { importError = R.string.could_not_import_pac }
-                importingPac = false
+                importError = null
+                try {
+                    val file = importPacFile(context, uri)
+                    val replaced = draft.pac
+                    draft = draft.copy(pac = file.absolutePath)
+                    sessionPacs = sessionPacs + file.absolutePath
+                    if (replaced in sessionPacs && replaced != file.absolutePath) discardSessionPac(replaced)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    importError = ImportError(R.string.could_not_import_pac, e.message?.takeIf { it.isNotBlank() })
+                } finally {
+                    importingPac = false
+                }
             }
         }
     }
 
     fun save() {
-        val profileBase = base ?: return
+        val profileBase = initial ?: return
         showErrors = true
         if (!valid || saving || importingKey || importingPac) return
         val profile = draft.toProfile(profileBase)
@@ -201,7 +304,13 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
         val done: (Result<Unit>) -> Unit = { result ->
             saving = false
             if (result.isSuccess) {
+                // The files the saved profile uses are kept; the imports it
+                // no longer references are discarded.
                 committed = true
+                (sessionKeys - profile.keyfilePath).forEach { ProfilesStore.discardImportedFile(context, it) }
+                (sessionPacs - profile.pac).forEach { ProfilesStore.discardImportedFile(context, it) }
+                sessionKeys = emptySet()
+                sessionPacs = emptySet()
                 onBack()
             } else {
                 notify(R.string.could_not_save_profile)
@@ -230,8 +339,8 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
                 modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (base == null) {
-                    Text(stringResource(R.string.could_not_save_profile), color = MaterialTheme.colorScheme.error)
+                if (initial == null) {
+                    Text(stringResource(R.string.profile_not_found), color = MaterialTheme.colorScheme.error)
                     return@Column
                 }
 
@@ -279,7 +388,14 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = !useKey,
-                        onClick = { if (useKey) draft = draft.copy(keyPath = "") },
+                        onClick = {
+                            if (useKey) {
+                                // Switching to the password drops a key file imported in this session.
+                                val replaced = draft.keyPath
+                                draft = draft.copy(keyPath = "")
+                                if (replaced in sessionKeys) discardSessionKey(replaced)
+                            }
+                        },
                         label = { Text(stringResource(R.string.login_password)) },
                     )
                     FilterChip(
@@ -306,7 +422,10 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
-                val pin = base.hostKeyPin
+                // A first-connect pin stored while this editor is open shows at
+                // once; it does not touch the draft, and only the explicit
+                // clear action removes it.
+                val pin = profiles.firstOrNull { it.id == profileId }?.hostKeyPin ?: initial.hostKeyPin
                 if (pin.isNotEmpty() && !draft.clearPin) {
                     Text(
                         text = stringResource(R.string.pinned_host_key, pin),
@@ -314,8 +433,13 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
                     )
                     TextButton(onClick = { draft = draft.copy(clearPin = true) }) { Text(stringResource(R.string.clear_pin)) }
                 }
-                importError?.let { res ->
-                    Text(stringResource(res), color = MaterialTheme.colorScheme.error)
+                importError?.let { error ->
+                    val text = stringResource(error.textRes)
+                    val detail = error.detail
+                    Text(
+                        text = if (detail.isNullOrEmpty()) text else "$text: $detail",
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
 
                 GroupTitle(stringResource(R.string.group_connection), modifier = Modifier.fillMaxWidth())
@@ -339,7 +463,12 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
                 if (draft.mode == "pac") {
                     OutlinedTextField(
                         value = draft.pac,
-                        onValueChange = { draft = draft.copy(pac = it) },
+                        onValueChange = { value ->
+                            // Editing away from a file imported in this session drops it.
+                            val replaced = draft.pac
+                            draft = draft.copy(pac = value)
+                            if (replaced != value && replaced in sessionPacs) discardSessionPac(replaced)
+                        },
                         label = { Text(stringResource(R.string.pac_field)) },
                         placeholder = { Text(stringResource(R.string.pac_field_hint)) },
                         singleLine = true,
