@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -74,6 +75,11 @@ func Serve(ctx context.Context, listener net.Listener, password string) error {
 			acceptErr = fmt.Errorf("sshsim: accept: %w", err)
 			break
 		}
+		if !s.register(conn) {
+			// The shutdown has started: nothing would close this connection.
+			_ = conn.Close()
+			continue
+		}
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.handle(conn) }()
 	}
@@ -90,39 +96,53 @@ type server struct {
 	ctx    context.Context
 	config *gossh.ServerConfig
 
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
-	wg    sync.WaitGroup
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	closing bool
+	wg      sync.WaitGroup
 }
 
 // closeAll closes every accepted connection, including ones still in the SSH
-// handshake; handlers then return and the wait group is released. It reports
-// nothing: Serve reports why the server stopped, and a close that fails still
-// ends the handler through the untrack of the connection.
+// handshake, and refuses the ones Accept may still return; handlers then
+// return and the wait group is released. It reports nothing: Serve reports why
+// the server stopped, and a close that fails still ends the handler through
+// the untrack of the connection.
 func (s *server) closeAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closing = true
 	for conn := range s.conns {
 		_ = conn.Close()
 	}
 }
 
-func (s *server) track(conn net.Conn) func() {
+// register adds a connection the accept loop has just returned. It shares
+// the lock with closeAll, so a shutdown that runs between Accept and this call
+// either closes the connection itself or makes this call refuse it; a
+// connection can never be left open with nothing left to close it.
+func (s *server) register(conn net.Conn) bool {
 	s.mu.Lock()
-	s.conns[conn] = struct{}{}
-	s.mu.Unlock()
-	return func() {
-		s.mu.Lock()
-		delete(s.conns, conn)
-		s.mu.Unlock()
-		// The handler has returned, so the close only frees the socket.
-		_ = conn.Close()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false
 	}
+	s.conns[conn] = struct{}{}
+	return true
 }
 
+// untrack forgets a connection whose handler has returned, and frees the
+// socket: the close of an SSH connection is not what ends its handler.
+func (s *server) untrack(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+	_ = conn.Close()
+}
+
+// handle serves one registered connection. Its caller has registered the
+// connection with register; this function removes it when it returns.
 func (s *server) handle(raw net.Conn) {
-	untrack := s.track(raw)
-	defer untrack()
+	defer s.untrack(raw)
 	_, channels, requests, err := gossh.NewServerConn(raw, s.config)
 	if err != nil {
 		return
@@ -213,9 +233,15 @@ func runSession(ctx context.Context, channel gossh.Channel, requests <-chan *gos
 }
 
 func runCommand(ctx context.Context, channel gossh.Channel, commandLine string, env []string) {
+	// Cancelling ends the shell, but not a program the shell started in the
+	// background: that program keeps the command's output open, and the wait
+	// for it would keep the session, and so Serve, from ending. WaitDelay
+	// bounds that wait; afterwards the output is closed and the wait returns.
+	const outputWaitLimit = 2 * time.Second
 	command := exec.CommandContext(ctx, "/bin/sh", "-c", commandLine)
 	command.Stdout = channel
 	command.Stderr = channel.Stderr()
+	command.WaitDelay = outputWaitLimit
 	if len(env) > 0 {
 		command.Env = append(os.Environ(), env...)
 	}

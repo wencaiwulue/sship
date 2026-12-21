@@ -247,3 +247,71 @@ func TestServeRejectsWrongPassword(t *testing.T) {
 		t.Fatal("Dial with a wrong password succeeded")
 	}
 }
+
+func TestServeReturnsWhenACommandLeavesAChildRunning(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, listener, testPassword) }()
+
+	client, err := gossh.Dial("tcp", listener.Addr().String(), &gossh.ClientConfig{
+		User:            "tester",
+		Auth:            []gossh.AuthMethod{gossh.Password(testPassword)},
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	// The shell starts the child in the background and waits for it, so the
+	// child holds the command's output after the shell is gone, on every
+	// platform.
+	if err := session.Start("sleep 30 & wait"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// Give the shell time to start its child.
+	time.Sleep(500 * time.Millisecond)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return after its context ended")
+	}
+}
+
+func TestServerClosesEveryConnectionItAccepted(t *testing.T) {
+	s := &server{ctx: context.Background(), conns: map[net.Conn]struct{}{}}
+	accepted, peer := net.Pipe()
+	if !s.register(accepted) {
+		t.Fatal("the first connection was refused before the shutdown")
+	}
+	s.closeAll()
+	// A connection that Accept returns while the shutdown is running must be
+	// closed by the accept loop itself, not left waiting for a later shutdown.
+	late, latePeer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close(); _ = latePeer.Close(); _ = late.Close() })
+	if s.register(late) {
+		t.Fatal("a connection was registered after the shutdown")
+	}
+	_ = late.Close()
+	for name, conn := range map[string]net.Conn{"registered": peer, "late": latePeer} {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buffer := make([]byte, 1)
+		if _, err := conn.Read(buffer); !errors.Is(err, io.EOF) {
+			t.Fatalf("%s connection: read = %v, want EOF because the server closed its end", name, err)
+		}
+	}
+}
