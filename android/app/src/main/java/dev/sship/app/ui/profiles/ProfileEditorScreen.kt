@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -260,10 +261,21 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     val valid = portValid && addressValid && userValid
     val dirty = initial != null && draft.differsFrom(initial, isNew)
 
+    // While a save is in progress the editor is left at once, without the
+    // "unsaved changes" dialog: the save goes on and its result is stored.
     fun leave() {
-        if (dirty) showDiscard = true else onBack()
+        if (dirty && !saveState.saving) showDiscard = true else onBack()
     }
-    BackHandler(enabled = dirty) { showDiscard = true }
+    BackHandler(enabled = dirty && !saveState.saving) { showDiscard = true }
+
+    // The editor can be left while it saves. A save that finishes after that
+    // must not go back again, so the "saved, go back" action is given to the
+    // ViewModel only while this page is composed.
+    val currentOnBack by rememberUpdatedState(onBack)
+    DisposableEffect(saveState) {
+        saveState.setSavedAction { currentOnBack() }
+        onDispose { saveState.clearSavedAction() }
+    }
 
     // A failed save is shown once, from the state that outlives the
     // composition, so it is still shown after a rotation.
@@ -328,7 +340,6 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
         val profile = draft.toProfile(profileBase)
         if (!saveState.beginSave()) return
         val done: (Result<Unit>) -> Unit = { result ->
-            saveState.finishSave(result)
             if (result.isSuccess) {
                 // The files the saved profile uses are kept; the imports it
                 // no longer references are discarded.
@@ -336,8 +347,9 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
                 (sessionPacs - profile.pac).forEach { ProfilesStore.discardImportedFile(context, it) }
                 sessionKeys = emptySet()
                 sessionPacs = emptySet()
-                onBack()
             }
+            // Goes back itself only while the editor is still shown.
+            saveState.finishSave(result)
         }
         if (isNew) ProfilesStore.add(context, profile, done)
         else ProfilesStore.update(context, profile, draft.clearPin, done)
