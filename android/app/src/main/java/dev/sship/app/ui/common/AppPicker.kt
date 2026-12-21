@@ -1,4 +1,4 @@
-package dev.sship.app.ui
+package dev.sship.app.ui.common
 
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 
 // AppPicker lists installed applications with a search box and checkboxes.
@@ -44,7 +45,7 @@ fun AppPicker(
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            label = { Text("Search apps") },
+            label = { Text(stringResource(dev.sship.app.R.string.search_apps)) },
             modifier = Modifier.fillMaxWidth(),
         )
         LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {

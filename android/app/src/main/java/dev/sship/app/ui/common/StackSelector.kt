@@ -1,4 +1,4 @@
-package dev.sship.app.ui
+package dev.sship.app.ui.common
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.DropdownMenuItem
@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 
 // StackSelector is a compact dropdown for the VPN IP version: dual / ipv4
 // only / ipv6 only. A dropdown keeps the row single-line on a phone screen
@@ -23,10 +24,12 @@ import androidx.compose.ui.Modifier
 @Composable
 fun StackSelector(selected: String, onSelect: (String) -> Unit) {
     val options = listOf("dual", "ipv4", "ipv6")
+    // The option values are stored in the profile; only their labels are localized.
+    @Composable
     fun labelOf(value: String) = when (value) {
-        "ipv4" -> "ipv4 only"
-        "ipv6" -> "ipv6 only"
-        else -> "dual"
+        "ipv4" -> stringResource(dev.sship.app.R.string.ip_ipv4_only)
+        "ipv6" -> stringResource(dev.sship.app.R.string.ip_ipv6_only)
+        else -> stringResource(dev.sship.app.R.string.ip_dual)
     }
 
     var expanded by remember { mutableStateOf(false) }
@@ -40,7 +43,7 @@ fun StackSelector(selected: String, onSelect: (String) -> Unit) {
             value = labelOf(selected),
             onValueChange = {},
             readOnly = true,
-            label = { Text("IP version") },
+            label = { Text(stringResource(dev.sship.app.R.string.ip_version)) },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
             modifier = Modifier
                 .fillMaxWidth()
