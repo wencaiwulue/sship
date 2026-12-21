@@ -33,6 +33,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -189,7 +190,11 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     // current profile while the VPN is connected (host key pin, peer address,
     // lease reset); none of that may wipe what the user is typing, and the
     // draft is saved against this value, as the dialog editor did.
-    val initial = remember(profileId) {
+    //
+    // After a process restart the store's list is still empty when this page is
+    // first composed, so the snapshot is taken again once the list has loaded.
+    val storeLoaded = isNew || profiles.isNotEmpty()
+    val initial = remember(profileId, storeLoaded) {
         if (isNew) Profile(id = profileId, name = "", addr = "", user = "")
         else profiles.firstOrNull { it.id == profileId }
     }
@@ -198,6 +203,16 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     val scope = rememberCoroutineScope()
     var draft by rememberSaveable(stateSaver = EditorDraftSaver) {
         mutableStateOf(EditorDraft.from(initial ?: Profile(id = profileId, name = "", addr = "", user = "")))
+    }
+    // False only on a fresh open whose stored profile was not loaded yet; the
+    // draft is then filled from the stored profile. It is saved, so a draft
+    // restored after a process restart is kept as it was typed.
+    var draftFilled by rememberSaveable { mutableStateOf(initial != null) }
+    LaunchedEffect(initial) {
+        if (!draftFilled && initial != null) {
+            draft = EditorDraft.from(initial)
+            draftFilled = true
+        }
     }
     // Files copied into private storage during this editing session. A path
     // that was already part of the stored profile is never in these sets, so
