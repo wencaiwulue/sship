@@ -84,7 +84,7 @@
     <string name="mode_all_traffic">全部流量</string>
     <string name="mode_rules">按规则分流</string>
     <string name="mode_all_traffic_desc">所有流量都经过 SSH 服务器</string>
-    <string name="mode_rules_desc">按规则地址决定每个目标是否经过隧道</string>
+    <string name="mode_rules_desc">按规则地址决定每个目标是否经过隧道：DIRECT 不经过隧道，其余都经过隧道</string>
     <string name="pac_field">规则地址或文件路径</string>
     <string name="pac_field_hint">https 地址或已导入的文件路径</string>
     <string name="import_pac">导入规则文件</string>

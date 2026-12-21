@@ -130,7 +130,7 @@
     <string name="install_permission_granted">Install permission granted. Tap Install update.</string>
     <string name="install_permission_required">Allow sship to install apps in Android Settings, then tap Install update.</string>
     <string name="saved_logs">Saved log files</string>
-    <string name="saved_logs_count">%1$d files</string>
+    <string name="saved_logs_count">Files: %1$d</string>
     <string name="saved_logs_empty">No saved log files</string>
     <string name="delete_log_title">Delete this log file?</string>
     <string name="delete_log_text">%1$s will be deleted. This cannot be undone.</string>

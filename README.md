@@ -71,7 +71,7 @@ SSH: it detects the remote OS/arch, downloads the release matching the client
 version, verifies the shipped checksums, installs to `~/.local/bin` (no root
 needed) and starts the server detached. Opt out with
 `--install-server=false` (YAML: `install-server: false`). The Android app
-keeps this behind a per-profile **"Auto-install server if absent"** toggle
+keeps this behind a per-profile **"Install the server on the remote host if absent"** toggle
 (off by default).
 
 ### Install client(On local computer)
@@ -327,8 +327,8 @@ itself is not affected. Reconnect, or reset the peer address, to recover.
 such client can access every TCP/UDP loopback port on a client with sharing
 enabled; there is no user-level ACL or per-service authorization. Set
 `--peer-sharing=false` (YAML: `peer-sharing: false`), or turn off Android's
-**Allow clients on this server to access local services** profile switch, to disable
-inbound sharing. A client with sharing disabled can still access other clients
+**Let other devices reach this device through its local address** profile switch,
+to disable inbound sharing. A client with sharing disabled can still access other clients
 that share.
 
 Every CLI client, including an outbound-only client with `peer-sharing: false`,
@@ -369,7 +369,7 @@ requests the same address after reconnecting or a server restart. If that
 address is already held by another peer or is outside the configured pool, the
 server assigns a different free address instead. The pool itself is still
 validated when the server starts. Use `--reset-peer-lease` on the CLI to reset that server's client
-identity and request a fresh address. On Android, **Reset peer address** clears
+identity and request a fresh address. On Android, **Reset address** clears
 the profile's preferred address and reconnects to request a new one. The server
 itself does not persist leases.
 
@@ -512,7 +512,7 @@ For release validation on a real device, follow the
 
 ### Update the app
 
-On the **Settings** page, under **App update**, tap **Check for updates**. The app compares its
+On the **Settings** page, tap **Check for updates**. The app compares its
 version with the newest official stable release and reports "You are up to
 date" or opens an **Update available** dialog with the installed and target
 version. Tap **Download and install** to continue, or **Not now** to keep the
@@ -596,7 +596,7 @@ The Android app uses per-profile trust on first use (TOFU): after the first
 successful connection it stores the server's SHA256 fingerprint in the profile,
 and later connections must present the same key. A changed key fails with a
 "host key changed" error. If the server key was replaced intentionally, open
-**Profiles → Edit**, tap **Clear host key pin**, save, and reconnect to trust
+**Profiles → Edit**, tap **Clear**, save, and reconnect to trust
 the new key. As with any TOFU system, make the first connection on a trusted
 network or verify the displayed fingerprint independently.
 

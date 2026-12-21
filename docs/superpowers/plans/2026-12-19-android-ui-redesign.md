@@ -249,7 +249,7 @@ Replace the content of `android/app/src/main/res/values/strings.xml` with:
     <string name="install_permission_granted">Install permission granted. Tap Install update.</string>
     <string name="install_permission_required">Allow sship to install apps in Android Settings, then tap Install update.</string>
     <string name="saved_logs">Saved log files</string>
-    <string name="saved_logs_count">%1$d files</string>
+    <string name="saved_logs_count">Files: %1$d</string>
     <string name="saved_logs_empty">No saved log files</string>
     <string name="delete_log_title">Delete this log file?</string>
     <string name="delete_log_text">%1$s will be deleted. This cannot be undone.</string>
@@ -354,7 +354,7 @@ Create `android/app/src/main/res/values-zh/strings.xml` with exactly the same ke
     <string name="mode_all_traffic">全部流量</string>
     <string name="mode_rules">按规则分流</string>
     <string name="mode_all_traffic_desc">所有流量都经过 SSH 服务器</string>
-    <string name="mode_rules_desc">按规则地址决定每个目标是否经过隧道</string>
+    <string name="mode_rules_desc">按规则地址决定每个目标是否经过隧道：DIRECT 不经过隧道，其余都经过隧道</string>
     <string name="pac_field">规则地址或文件路径</string>
     <string name="pac_field_hint">https 地址或已导入的文件路径</string>
     <string name="import_pac">导入规则文件</string>
