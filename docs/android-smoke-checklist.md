@@ -6,9 +6,10 @@ build-check artifact and is not installable.
 
 - [ ] Install `sship-app_<tag>.apk` (sideload; enable installs from the browser
   or file manager when Android prompts).
-- [ ] Add a profile with the SSH address (`host:port`), username, and password
-  or an imported private key. Tap **Connect** and explicitly approve Android's
-  **VPN connection request** consent dialog.
+- [ ] Open **Profiles**, tap **New profile**, and fill in the SSH address
+  (`host:port`), username, and password or an imported private key in the
+  **Server** group; tap **Save**. Open **Connect** and tap **Connect**, then
+  explicitly approve Android's **VPN connection request** consent dialog.
 - [ ] Confirm that status shows **Connected** and the foreground-service
   notification remains visible.
 - [ ] Open a browser: an external IP echo site shows the SSH server's egress IP.
@@ -39,5 +40,8 @@ build-check artifact and is not installable.
 - [ ] Tap **Disconnect** in the notification. Confirm that the TUN interface is
   torn down, status shows **Disconnected**, and normal device networking is
   fully restored.
-- [ ] Open the **Logs** tab and confirm that it contains engine lines for SSH
+- [ ] Open the **Logs** page and confirm that it contains engine lines for SSH
   dialing, tunnel setup, forwarders, and any reconnect/failure diagnostics.
+- [ ] Open the **Settings** page: under **App update**, **Check for updates**
+  reports the installed version; under **Saved log files**, the files are listed
+  and open the system share sheet.

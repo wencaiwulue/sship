@@ -381,6 +381,13 @@ Android App 支持运行 Android 8.0（API 26）或更高版本的 arm64 设备�
 root**。首次连接前 Android 会显示 VPN 授权对话框；隧道运行期间会常驻前台
 服务通知。
 
+App 有四个页面：**Connect**、**Profiles**、**Logs** 和 **Settings**，通过底部的
+导航栏切换。界面文字跟随设备的系统语言（中文或英文）。**Connect** 显示当前
+配置、连接状态、一个主按钮、需要用户处理的问题，以及带有 **Copy** 和 **Reset**
+的本机地址。**Profiles** 列出所有服务器配置；点击一个配置会进入独立的编辑页面，
+分为 **Server**、**Connection** 和 **Advanced** 三组。**Logs** 显示引擎日志。
+**Settings** 包含应用更新、已保存的日志文件、Always-on VPN 入口和版本号。
+
 **按应用排除**：配置编辑器的 **Excluded apps** 选择器可以勾选已安装应用，
 被排除的应用流量完全不经过 VPN（通过 `addDisallowedApplication`）。用于支付宝等
 会检测 VPN 接口并弹出风险提示的金融类应用 —— 排除后它们恢复正常，不需要任何
@@ -396,16 +403,18 @@ PAC/IP 规则。
 1. 从[发布页](https://github.com/wencaiwulue/sship/releases)下载
    `sship-app_<tag>.apk`，在 Android 提示时允许浏览器或文件管理器安装未知
    来源应用，然后安装 APK。发布页只上传已签名的 APK。
-2. 打开 **Profiles → Add profile**，以 `host:port` 格式填写 SSH 服务器地址、
+2. 打开 **Profiles** 并点击 **New profile**。编辑器是独立的页面：在 **Server**
+   组以 `host:port` 格式填写 SSH 服务器地址、
    用户名和 sship 服务器端口（默认 `56788`），并填写密码或点击
-   **Import key file** 导入私钥。导入的私钥会复制到 App 私有存储。
-3. 选择该配置，打开 **Connect** 并点击 **Connect**。在 Android 弹出的
+   **Import key file** 导入私钥。导入的私钥会复制到 App 私有存储。其余选项在
+   **Connection** 和 **Advanced** 组中。点击 **Save** 保存该配置。
+3. 新建的配置即为当前配置。打开 **Connect** 并点击 **Connect**。在 Android 弹出的
    **VPN 连接请求**授权对话框中确认。状态变为 Connected 后，常驻通知中可点击
    **Disconnect** 断开连接。
 
 配置的 **pac** 模式支持导入 PAC 文件（复制到 App 私有存储）或 HTTPS URL。请使用基于 IP 的规则：
 `DIRECT` 连接绕过隧道（包括访问局域网），`PROXY` 连接经 SSH 服务器出口。
-**Logs** 标签页显示 SSH 拨号、隧道建立、转发及重连失败等引擎日志。
+**Logs** 页面显示 SSH 拨号、隧道建立、转发及重连失败等引擎日志。
 首次连接最多尝试 **五次（含首次）**。主动发起连接时立即开始；运行中
 断线后的重试采用 1 至 16 秒的指数退避。认证失败、拒绝或撤销 VPN 授权、连接
 被拒绝，以及永久配置错误（SSH/mode/PAC/密钥设置无效、主机名无法解析、远端
@@ -414,7 +423,8 @@ Failed，等待手动重试。在 Android 上，重连会一直重试，直到�
 **Disconnect**；只有首次连接会在五次尝试后放弃。
 
 **日志文件。** 应用还会把日志持续写入自己的私有目录，因此几个小时之前的记录仍然可以导出。最多保留 3 个
-文件，每个不超过 2 MB。在日志页面点击“Share saved logs”，可以通过系统分享面板把它们发出去。日志不包含
+文件，每个不超过 2 MB。在 **Settings** 页面的 **Saved log files** 组中，点击 **Saved log files**
+一行可以通过系统分享面板把它们全部发出去，点击单个文件则只分享该文件；每个文件还有 **Delete** 操作。日志不包含
 密码和密钥内容，但包含服务器地址、SSH 主机密钥指纹和分配到的 peer 地址。卸载应用时这些文件会被删除。
 
 SSH 密码和导入的私钥保存在 App 私有存储中，而不是硬件支持的密钥库。能够
@@ -428,7 +438,7 @@ SSH 密码和导入的私钥保存在 App 私有存储中，而不是硬件支�
 
 ### 手动更新 App
 
-在 **Connect** 页面点击 **Check for app updates**。App 会把自身版本与最新的
+在 **Settings** 页面的 **App update** 组中点击 **Check for updates**。App 会把自身版本与最新的
 官方稳定版比较：已是最新时提示 "You are up to date"，否则弹出
 **Update available** 对话框，显示当前版本与目标版本。点击
 **Download and install** 继续，或点击 **Not now** 保留当前版本。

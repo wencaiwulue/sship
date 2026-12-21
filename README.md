@@ -435,6 +435,16 @@ so **no root access is required**. Android displays a VPN consent dialog before
 the first connection and keeps a foreground-service notification visible while
 the tunnel is active.
 
+The app has four pages — **Connect**, **Profiles**, **Logs** and **Settings** —
+reached from the bar at the bottom. The interface text follows the device's
+system language (English or Chinese). **Connect** shows the current profile, the
+connection status, one main button, the problems that need the user, and the
+local address with **Copy** and **Reset**. **Profiles** lists the server
+profiles; each one opens an editor page with three groups, **Server**,
+**Connection** and **Advanced**. **Logs** shows the engine messages. **Settings**
+holds the app update, the saved log files, the always-on VPN entry and the
+version.
+
 **Per-app VPN exclusion:** the profile editor's **Excluded apps** picker lets
 you choose installed apps whose traffic bypasses the VPN entirely (via
 `VpnService.addDisallowedApplication`). Use it for banking/payment apps like
@@ -453,18 +463,21 @@ VPN and leaves the rest alone.
    [Releases](https://github.com/wencaiwulue/sship/releases), allow installs
    from your browser or file manager when Android prompts, and install the APK.
    Only signed APKs are attached to releases.
-2. Open **Profiles → Add profile**. Enter the SSH server address as
+2. Open **Profiles** and tap **New profile**. The editor opens as a page of its
+   own: under **Server** enter the SSH server address as
    `host:port`, the username, the sship server port (default `56788`), and
    either a password or **Import key file**. Imported private keys are copied
-   into app-private storage.
-3. Select the profile, open **Connect**, and tap **Connect**. Approve Android's
-   **VPN connection request** consent dialog. The status changes to Connected
+   into app-private storage. **Connection** and **Advanced** hold the remaining
+   options. Tap **Save** to keep the profile.
+3. The new profile becomes the current one. Open **Connect** and tap
+   **Connect**. Approve Android's **VPN connection request** consent dialog. The
+   status changes to Connected
    and the persistent notification provides a **Disconnect** action.
 
 A profile in **pac** mode accepts an imported PAC file (copied into app-private
 storage) or an HTTPS URL. Use IP-based
 rules: `DIRECT` connections bypass the tunnel (including local-network access),
-while `PROXY` connections use the SSH server. The **Logs** tab shows engine
+while `PROXY` connections use the SSH server. The **Logs** page shows engine
 messages for SSH dialing, tunnel setup, forwarding, and reconnect failures.
 A first connection makes at most **five total attempts**. Fresh connects start
 immediately; after a runtime drop, retries use exponential backoff from 1 to 16
@@ -477,8 +490,10 @@ user taps Disconnect; only the first connection gives up after five attempts.
 
 **Saved log files.** The app also writes its log to files in its private
 storage, so events from hours ago can still be exported. Up to three files of
-2 MB each are kept. On the Logs page, “Share saved logs” sends them through
-the system share sheet. The log never contains passwords or key contents, but
+2 MB each are kept. On the **Settings** page, under **Saved log files**, tap
+the **Saved log files** row to send all of them through the system share sheet,
+or tap a single file to share just that one; each file also has a **Delete**
+action. The log never contains passwords or key contents, but
 it does contain the server address, the SSH host key fingerprint and the
 assigned peer addresses. The files
 are removed when the app is uninstalled.
@@ -497,7 +512,7 @@ For release validation on a real device, follow the
 
 ### Update the app
 
-On the **Connect** screen, tap **Check for app updates**. The app compares its
+On the **Settings** page, under **App update**, tap **Check for updates**. The app compares its
 version with the newest official stable release and reports "You are up to
 date" or opens an **Update available** dialog with the installed and target
 version. Tap **Download and install** to continue, or **Not now** to keep the
