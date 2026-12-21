@@ -119,7 +119,6 @@
     <string name="install_update">Install update</string>
     <string name="download_and_install">Download and install</string>
     <string name="up_to_date">You are up to date (%1$s)</string>
-    <string name="update_available_title">Update available</string>
     <string name="update_available_text">sship %1$s is available (installed %2$s).\n\nInstalling the update interrupts the VPN connection.</string>
     <string name="checking">Checking…</string>
     <string name="downloading">Downloading…</string>

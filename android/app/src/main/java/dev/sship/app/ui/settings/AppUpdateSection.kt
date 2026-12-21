@@ -3,13 +3,6 @@ package dev.sship.app.ui.settings
 import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -21,16 +14,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import dev.sship.app.ApkVerifier
 import dev.sship.app.AppUpdater
 import dev.sship.app.BuildConfig
 import dev.sship.app.R
 import dev.sship.app.canRequestInstalls
+import dev.sship.app.ui.common.SettingRow
 import dev.sship.mobile.AppUpdate
 import dev.sship.mobile.Mobile
 import java.io.File
@@ -78,6 +69,8 @@ internal fun AppUpdateSection() {
     // in front: its result is a return from Settings, not an install attempt.
     var awaitingInstallConsent by rememberSaveable { mutableStateOf(false) }
     var release by remember { mutableStateOf<AppUpdate?>(null) }
+    // The update last offered to the row's button, kept so a failed download can be retried.
+    var offeredUpdate by remember { mutableStateOf<AppUpdate?>(null) }
 
     val installLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -194,47 +187,49 @@ internal fun AppUpdateSection() {
         }
     }
 
-    // The page's column has no horizontal padding of its own; the rows around
-    // this section are 16dp wide, so centre the buttons over the full width.
-    Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        message?.let { saved ->
-            Text(
-                text = saved.detail?.let { stringResource(saved.textRes, it) } ?: stringResource(saved.textRes),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        }
-        if (readyPath != null) {
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(enabled = !busy, onClick = { readyPath?.let(::install) }) {
-                Text(stringResource(R.string.install_update))
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        OutlinedButton(enabled = !busy, onClick = ::check) {
-            Text(stringResource(if (busy) busyLabelRes else R.string.check_update))
-        }
+    // The row's second line is the update state; the texts for "up to date"
+    // and "update available" name the installed version themselves, so the
+    // version is shown alone only while nothing has been reported yet.
+    val available = release
+    val reported = message
+    val supporting = when {
+        available != null ->
+            stringResource(R.string.update_available_text, available.getTargetVersion(), available.getCurrentVersion())
+        reported != null ->
+            reported.detail?.let { stringResource(reported.textRes, it) } ?: stringResource(reported.textRes)
+        else -> stringResource(R.string.version, BuildConfig.VERSION_NAME)
     }
-
-    release?.let { update ->
-        AlertDialog(
-            onDismissRequest = { release = null },
-            title = { Text(stringResource(R.string.update_available_title)) },
-            text = {
+    // Retry repeats the step that failed: a check, or the download of the
+    // update that was last offered. After a failed download that is no longer
+    // remembered (the row was recreated), the button checks again instead.
+    val failedDownload = offeredUpdate.takeIf { reported?.textRes == R.string.update_failed }
+    val action: () -> Unit = when {
+        busy -> {}
+        readyPath != null -> { { readyPath?.let(::install) } }
+        available != null -> {
+            { offeredUpdate = available; download(available) }
+        }
+        failedDownload != null -> { { download(failedDownload) } }
+        else -> { { offeredUpdate = null; check() } }
+    }
+    SettingRow(
+        title = stringResource(R.string.app_update),
+        supporting = supporting,
+        onClick = action,
+        trailing = {
+            TextButton(enabled = !busy, onClick = action) {
                 Text(
                     stringResource(
-                        R.string.update_available_text,
-                        update.getTargetVersion(),
-                        update.getCurrentVersion(),
+                        when {
+                            busy -> busyLabelRes
+                            readyPath != null -> R.string.install_update
+                            available != null -> R.string.download_and_install
+                            failedDownload != null -> R.string.retry
+                            else -> R.string.check_update
+                        },
                     ),
                 )
-            },
-            confirmButton = {
-                TextButton(onClick = { download(update) }) { Text(stringResource(R.string.download_and_install)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { release = null }) { Text(stringResource(R.string.not_now)) }
-            },
-        )
-    }
+            }
+        },
+    )
 }
