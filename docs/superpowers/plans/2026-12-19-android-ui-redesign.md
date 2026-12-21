@@ -1995,7 +1995,7 @@ fun LogsScreen() {
     val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     var logs by remember { mutableStateOf("") }
-    var minLevel by rememberSaveable { mutableIntStateOf(1) }
+    var minLevel by rememberSaveable { mutableIntStateOf(0) }
     var menuOpen by remember { mutableStateOf(false) }
     var followLatest by remember { mutableStateOf(true) }
     val listState = rememberLazyListState()
