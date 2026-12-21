@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -232,9 +233,15 @@ func runSession(ctx context.Context, channel gossh.Channel, requests <-chan *gos
 }
 
 func runCommand(ctx context.Context, channel gossh.Channel, commandLine string, env []string) {
+	// Cancelling ends the shell, but not a program the shell started in the
+	// background: that program keeps the command's output open, and the wait
+	// for it would keep the session, and so Serve, from ending. WaitDelay
+	// bounds that wait; afterwards the output is closed and the wait returns.
+	const outputWaitLimit = 2 * time.Second
 	command := exec.CommandContext(ctx, "/bin/sh", "-c", commandLine)
 	command.Stdout = channel
 	command.Stderr = channel.Stderr()
+	command.WaitDelay = outputWaitLimit
 	if len(env) > 0 {
 		command.Env = append(os.Environ(), env...)
 	}

@@ -272,10 +272,13 @@ func TestServeReturnsWhenACommandLeavesAChildRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
-	if err := session.Start("sleep 30"); err != nil {
+	// The shell starts the child in the background and waits for it, so the
+	// child holds the command's output after the shell is gone, on every
+	// platform.
+	if err := session.Start("sleep 30 & wait"); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	// Give the shell time to start its child, which outlives the shell.
+	// Give the shell time to start its child.
 	time.Sleep(500 * time.Millisecond)
 
 	cancel()
