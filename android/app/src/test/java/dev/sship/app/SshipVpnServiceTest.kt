@@ -1,7 +1,9 @@
 package dev.sship.app
 
+import android.app.Application
 import android.app.Service
 import android.content.Intent
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -9,12 +11,14 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -200,4 +204,21 @@ class SshipVpnServiceTest {
         assertEquals("latest", autoInstallReleaseTag("v1.3.0-rc1+202612071530"))
     }
 
+    @Test
+    fun tappingTheStatusNotificationOpensTheApp() {
+        val controller = Robolectric.buildService(SshipVpnService::class.java).create()
+        try {
+            val notification = controller.get().buildNotification("Connected")
+            // Without a content intent the system ignores a tap on the
+            // notification; only the Disconnect action worked.
+            assertNotNull(notification.contentIntent)
+            // What the system would start when the notification is tapped.
+            notification.contentIntent.send(controller.get(), 0, Intent())
+            val opened = shadowOf(ApplicationProvider.getApplicationContext<Application>())
+                .nextStartedActivity
+            assertEquals(MainActivity::class.java.name, opened?.component?.className)
+        } finally {
+            controller.destroy()
+        }
+    }
 }
