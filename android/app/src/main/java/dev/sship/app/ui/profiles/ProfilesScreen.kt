@@ -30,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +42,8 @@ import dev.sship.app.R
 import dev.sship.app.ui.common.EditorMode
 import dev.sship.app.ui.common.PageScaffold
 import java.util.UUID
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
 /** The list of profiles. Tapping one opens the editor. */
@@ -55,12 +58,15 @@ fun ProfilesScreen(openEditor: (EditorMode, String) -> Unit) {
 
     // A save that failed after the editor was left is reported here, where the
     // user is. The notice is taken before it is shown, so it is shown once.
-    val notice = EditorNotice.pending
-    LaunchedEffect(notice) {
-        if (notice != null) {
-            EditorNotice.take()
-            snackbarHostState.showSnackbar(listOfNotNull(notice.text, notice.detail).joinToString("\n"))
-        }
+    // The pending value is observed rather than used as the effect's key:
+    // taking it would otherwise restart the effect and dismiss the message.
+    LaunchedEffect(Unit) {
+        snapshotFlow { EditorNotice.pending }
+            .filterNotNull()
+            .collectLatest { notice ->
+                EditorNotice.take()
+                snackbarHostState.showSnackbar(notice.text)
+            }
     }
 
     PageScaffold(snackbarHostState = snackbarHostState) { padding ->

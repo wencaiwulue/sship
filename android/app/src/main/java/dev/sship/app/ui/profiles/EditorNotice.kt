@@ -13,15 +13,15 @@ import androidx.compose.runtime.setValue
  * been shown yet.
  */
 object EditorNotice {
-    /** [text] is resolved to the display language; [detail] is technical text shown after it. */
-    data class Notice(val text: String, val detail: String? = null)
+    /** [text] is resolved to the display language; a technical reason is part of it. */
+    data class Notice(val text: String)
 
     /** The notice waiting to be shown, or null. Observed by the profiles list. */
     var pending: Notice? by mutableStateOf(null)
         private set
 
-    fun set(text: String, detail: String? = null) {
-        pending = Notice(text, detail)
+    fun set(text: String) {
+        pending = Notice(text)
     }
 
     /** Takes the notice, so that it is shown once. */
