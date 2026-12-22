@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -73,7 +74,8 @@ fun LogsScreen() {
     // Starts at "debug" as the previous logs page did.
     var minLevel by rememberSaveable { mutableIntStateOf(0) }
     var menuOpen by remember { mutableStateOf(false) }
-    var followLatest by remember { mutableStateOf(true) }
+    // Saved so that coming back to this page keeps following (or not following) the latest lines.
+    var followLatest by rememberSaveable { mutableStateOf(true) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(lifecycleOwner) {
@@ -102,8 +104,14 @@ fun LogsScreen() {
             }
         }
     }
-    LaunchedEffect(lines) {
-        if (followLatest && lines.isNotEmpty()) listState.scrollToItem(lines.lastIndex)
+    // Following the latest lines means keeping the newest line last on screen. scrollToItem puts the
+    // newest line at the top of the list; scrolling on by a large amount stops at the end of the
+    // content, so the newest line ends up at the bottom.
+    LaunchedEffect(lines, followLatest) {
+        if (followLatest && lines.isNotEmpty()) {
+            listState.scrollToItem(lines.lastIndex)
+            listState.scrollBy(Float.MAX_VALUE)
+        }
     }
 
     PageScaffold(snackbarHostState = snackbarHostState) { padding ->
@@ -143,7 +151,9 @@ fun LogsScreen() {
                     state = listState,
                     modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp).nestedScroll(scrollConnection),
                 ) {
-                    itemsIndexed(lines) { _, line ->
+                    // Log lines are only appended at the end, so an existing line keeps its index;
+                    // the index is a stable key.
+                    itemsIndexed(lines, key = { index, _ -> index }) { _, line ->
                         Text(
                             text = line,
                             style = MaterialTheme.typography.bodySmall,

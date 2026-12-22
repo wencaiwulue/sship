@@ -56,6 +56,7 @@
     <string name="delete_profile_title">删除这个配置？</string>
     <string name="delete_profile_text">%1$s 将被删除，无法恢复。</string>
     <string name="could_not_save_profile">无法保存配置</string>
+    <string name="save_failed_reason">%1$s</string>
     <string name="profile_not_found">这个配置已不存在。</string>
     <string name="could_not_select_profile">无法切换配置</string>
     <string name="could_not_delete_profile">无法删除配置</string>
@@ -118,7 +119,6 @@
     <string name="install_update">安装更新</string>
     <string name="download_and_install">下载并安装</string>
     <string name="up_to_date">已是最新版本（%1$s）</string>
-    <string name="update_available_title">有新版本</string>
     <string name="update_available_text">sship %1$s 可用（已安装 %2$s）。\n\n安装更新会中断 VPN 连接。</string>
     <string name="checking">正在检查…</string>
     <string name="downloading">正在下载…</string>

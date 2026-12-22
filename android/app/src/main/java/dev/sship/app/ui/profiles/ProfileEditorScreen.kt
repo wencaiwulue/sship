@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.sship.app.Profile
 import dev.sship.app.ProfilesStore
 import dev.sship.app.R
@@ -184,6 +186,9 @@ private val ImportErrorSaver = listSaver<ImportError?, Any>(
 @Composable
 fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit) {
     val context = LocalContext.current
+    // Scoped to this editor's navigation entry: the save state outlives the
+    // composition across a rotation, and goes away when the editor is left.
+    val saveState: ProfileEditorViewModel = viewModel()
     val profiles by ProfilesStore.profiles.collectAsStateWithLifecycle()
     val isNew = mode == EditorMode.NEW
     // The profile the editor was opened with, read once. The store rewrites the
@@ -220,13 +225,11 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     var sessionKeys by rememberSaveable(stateSaver = SessionPathsSaver) { mutableStateOf(emptySet<String>()) }
     var sessionPacs by rememberSaveable(stateSaver = SessionPathsSaver) { mutableStateOf(emptySet<String>()) }
     var showErrors by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
     var importingKey by remember { mutableStateOf(false) }
     var importingPac by remember { mutableStateOf(false) }
     var importError by rememberSaveable(stateSaver = ImportErrorSaver) { mutableStateOf<ImportError?>(null) }
     var showApps by remember { mutableStateOf(false) }
     var showDiscard by remember { mutableStateOf(false) }
-    var committed by remember { mutableStateOf(false) }
 
     fun discardSessionKey(path: String) {
         sessionKeys = sessionKeys - path
@@ -241,12 +244,17 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     // Leave without saving: drop the files copied during this session. The
     // store also refuses any path a saved profile still references. A save in
     // flight is left to its own result: a recreated composition must not
-    // delete a file the profile being saved is about to reference.
+    // delete a file the profile being saved is about to reference. Both flags
+    // are kept by the ViewModel, so this also holds after a rotation. The
+    // session files are handed over to it, so a save that fails after the
+    // editor was left still discards them.
     DisposableEffect(Unit) {
         onDispose {
-            if (!committed && !saving) {
+            if (!saveState.committed && !saveState.saving) {
                 sessionKeys.forEach { ProfilesStore.discardImportedFile(context, it) }
                 sessionPacs.forEach { ProfilesStore.discardImportedFile(context, it) }
+            } else if (saveState.saving) {
+                saveState.keepImportsForFailedSave(sessionKeys + sessionPacs)
             }
         }
     }
@@ -257,13 +265,32 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     val valid = portValid && addressValid && userValid
     val dirty = initial != null && draft.differsFrom(initial, isNew)
 
+    // While a save is in progress the editor is left at once, without the
+    // "unsaved changes" dialog: the save goes on and its result is stored.
     fun leave() {
-        if (dirty) showDiscard = true else onBack()
+        if (dirty && !saveState.saving) showDiscard = true else onBack()
     }
-    BackHandler(enabled = dirty) { showDiscard = true }
+    BackHandler(enabled = dirty && !saveState.saving) { showDiscard = true }
 
-    fun notify(res: Int) {
-        scope.launch { snackbarHostState.showSnackbar(context.getString(res)) }
+    // The editor can be left while it saves. A save that finishes after that
+    // must not go back again, so the "saved, go back" action is given to the
+    // ViewModel only while this page is composed.
+    val currentOnBack by rememberUpdatedState(onBack)
+    DisposableEffect(saveState) {
+        saveState.setSavedAction { currentOnBack() }
+        onDispose { saveState.clearSavedAction() }
+    }
+
+    // A failed save is shown once, from the state that outlives the
+    // composition, so it is still shown after a rotation.
+    val failure = saveState.failure
+    LaunchedEffect(failure?.id) {
+        if (failure != null) {
+            val text = failure.reason?.let { context.getString(R.string.save_failed_reason, it) }
+                ?: context.getString(R.string.could_not_save_profile)
+            snackbarHostState.showSnackbar(text)
+            saveState.failureShown()
+        }
     }
 
     val keyLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -313,23 +340,20 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     fun save() {
         val profileBase = initial ?: return
         showErrors = true
-        if (!valid || saving || importingKey || importingPac) return
+        if (!valid || saveState.saving || importingKey || importingPac) return
         val profile = draft.toProfile(profileBase)
-        saving = true
+        if (!saveState.beginSave()) return
         val done: (Result<Unit>) -> Unit = { result ->
-            saving = false
             if (result.isSuccess) {
                 // The files the saved profile uses are kept; the imports it
                 // no longer references are discarded.
-                committed = true
                 (sessionKeys - profile.keyfilePath).forEach { ProfilesStore.discardImportedFile(context, it) }
                 (sessionPacs - profile.pac).forEach { ProfilesStore.discardImportedFile(context, it) }
                 sessionKeys = emptySet()
                 sessionPacs = emptySet()
-                onBack()
-            } else {
-                notify(R.string.could_not_save_profile)
             }
+            // Goes back itself only while the editor is still shown.
+            saveState.finishSave(result)
         }
         if (isNew) ProfilesStore.add(context, profile, done)
         else ProfilesStore.update(context, profile, draft.clearPin, done)
@@ -345,8 +369,8 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
                     }
                 },
                 actions = {
-                    TextButton(onClick = { save() }, enabled = dirty && !saving && !importingKey && !importingPac) {
-                        Text(stringResource(if (saving) R.string.saving else R.string.save))
+                    TextButton(onClick = { save() }, enabled = dirty && !saveState.saving && !importingKey && !importingPac) {
+                        Text(stringResource(if (saveState.saving) R.string.saving else R.string.save))
                     }
                 },
             )
