@@ -1,9 +1,11 @@
 package dev.sship.app.ui.profiles
 
+import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
+import dev.sship.app.ProfilesStore
 
 /**
  * The save state of one profile editor. It lives in a ViewModel scoped to the
@@ -12,9 +14,11 @@ import androidx.lifecycle.ViewModel
  *
  * [saving] and [committed] also guard the files imported in the session: a
  * composition that goes away while a save is in progress, or after it has
- * committed, must not discard them.
+ * committed, must not discard them. The editor hands those files over to this
+ * ViewModel when it goes away while saving, so a save that then fails still
+ * discards them (see [keepImportsForFailedSave]).
  */
-class ProfileEditorViewModel : ViewModel() {
+class ProfileEditorViewModel(application: Application) : AndroidViewModel(application) {
     /** A failed save. [reason] is the store's own text, when it has one. */
     data class SaveFailure(val id: Long, val reason: String?)
 
@@ -33,9 +37,26 @@ class ProfileEditorViewModel : ViewModel() {
      */
     private var savedAction: (() -> Unit)? = null
 
+    /**
+     * Files imported in the session, kept only while a save the editor no
+     * longer waits for is in progress. Only these paths are ever discarded
+     * here; a path a saved profile references is never among them.
+     */
+    private var leftOverImports: List<String> = emptyList()
+
     /** The editor is shown; a save that succeeds from now on goes back. */
     fun setSavedAction(action: () -> Unit) {
         savedAction = action
+        leftOverImports = emptyList()
+    }
+
+    /**
+     * The editor was left while a save is in progress. The files it imported
+     * in the session are kept here: they are discarded if that save fails
+     * ([finishSave]), and left to the editor again if it is shown once more.
+     */
+    fun keepImportsForFailedSave(paths: Collection<String>) {
+        leftOverImports = paths.filter { it.isNotEmpty() }.distinct()
     }
 
     /** The editor was left; a save that succeeds from now on only completes. */
@@ -57,6 +78,9 @@ class ProfileEditorViewModel : ViewModel() {
     /**
      * Records the outcome of the save started by [beginSave]. A success goes
      * back only while the editor is still shown ([setSavedAction] not cleared).
+     * A failure while the editor is still shown keeps the imported files for
+     * a retry; after the editor was left, it discards the files the editor
+     * handed over ([keepImportsForFailedSave]).
      */
     fun finishSave(result: Result<Unit>) {
         saving = false
@@ -64,6 +88,10 @@ class ProfileEditorViewModel : ViewModel() {
             committed = true
             savedAction?.invoke()
         } else {
+            if (savedAction == null) {
+                leftOverImports.forEach { ProfilesStore.discardImportedFile(getApplication(), it) }
+            }
+            leftOverImports = emptyList()
             val reason = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
             failure = SaveFailure(++nextFailureId, reason)
         }

@@ -245,12 +245,16 @@ fun ProfileEditorScreen(mode: EditorMode, profileId: String, onBack: () -> Unit)
     // store also refuses any path a saved profile still references. A save in
     // flight is left to its own result: a recreated composition must not
     // delete a file the profile being saved is about to reference. Both flags
-    // are kept by the ViewModel, so this also holds after a rotation.
+    // are kept by the ViewModel, so this also holds after a rotation. The
+    // session files are handed over to it, so a save that fails after the
+    // editor was left still discards them.
     DisposableEffect(Unit) {
         onDispose {
             if (!saveState.committed && !saveState.saving) {
                 sessionKeys.forEach { ProfilesStore.discardImportedFile(context, it) }
                 sessionPacs.forEach { ProfilesStore.discardImportedFile(context, it) }
+            } else if (saveState.saving) {
+                saveState.keepImportsForFailedSave(sessionKeys + sessionPacs)
             }
         }
     }
