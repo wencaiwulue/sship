@@ -202,15 +202,18 @@ internal fun AppUpdateSection() {
     // Retry repeats the step that failed: a check, or the download of the
     // update that was last offered. After a failed download that is no longer
     // remembered (the row was recreated), the button checks again instead.
+    val failedCheck = reported?.textRes == R.string.update_check_failed
     val failedDownload = offeredUpdate.takeIf { reported?.textRes == R.string.update_failed }
+    // Nothing checked yet and a failed check both run a check.
     val action: () -> Unit = when {
-        busy -> {}
-        readyPath != null -> { { readyPath?.let(::install) } }
-        available != null -> {
-            { offeredUpdate = available; download(available) }
-        }
-        failedDownload != null -> { { download(failedDownload) } }
-        else -> { { offeredUpdate = null; check() } }
+        busy -> ({})
+        readyPath != null -> ({ readyPath?.let(::install) })
+        available != null -> ({
+            offeredUpdate = available
+            download(available)
+        })
+        failedDownload != null -> ({ download(failedDownload) })
+        else -> ({ offeredUpdate = null; check() })
     }
     SettingRow(
         title = stringResource(R.string.app_update),
@@ -225,6 +228,7 @@ internal fun AppUpdateSection() {
                             readyPath != null -> R.string.install_update
                             available != null -> R.string.download_and_install
                             failedDownload != null -> R.string.retry
+                            failedCheck -> R.string.retry
                             else -> R.string.check_update
                         },
                     ),
