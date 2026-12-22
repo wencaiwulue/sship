@@ -837,13 +837,24 @@ class SshipVpnService : VpnService() {
         nm.notify(NOTIFICATION_ID, buildNotification(text))
     }
 
-    private fun buildNotification(text: String): Notification {
+    // Not private so the unit test can check what a tap on the notification does.
+    internal fun buildNotification(text: String): Notification {
         val stopIntent = PendingIntent.getService(
             this, 1,
             Intent(this, SshipVpnService::class.java).setAction(ACTION_DISCONNECT),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        // A tap on the notification opens the app. Without a content intent
+        // the system ignores the tap, and only the Disconnect action worked.
+        val openApp = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            ),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         return Notification.Builder(this, CHANNEL_ID)
+            .setContentIntent(openApp)
             .setContentTitle("sship")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_lock_lock)

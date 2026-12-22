@@ -9,12 +9,14 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -200,4 +202,18 @@ class SshipVpnServiceTest {
         assertEquals("latest", autoInstallReleaseTag("v1.3.0-rc1+202612071530"))
     }
 
+    @Test
+    fun tappingTheStatusNotificationOpensTheApp() {
+        val service = Robolectric.buildService(SshipVpnService::class.java).create()
+        try {
+            val notification = service.buildNotification("Connected")
+            // Without a content intent the system ignores a tap on the
+            // notification; only the Disconnect action worked.
+            assertNotNull(notification.contentIntent)
+            val opened = shadowOf(notification.contentIntent).savedIntent
+            assertEquals(MainActivity::class.java.name, opened.component?.className)
+        } finally {
+            service.destroy()
+        }
+    }
 }
