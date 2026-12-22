@@ -1,7 +1,9 @@
 package dev.sship.app
 
+import android.app.Application
 import android.app.Service
 import android.content.Intent
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -204,16 +206,19 @@ class SshipVpnServiceTest {
 
     @Test
     fun tappingTheStatusNotificationOpensTheApp() {
-        val service = Robolectric.buildService(SshipVpnService::class.java).create()
+        val controller = Robolectric.buildService(SshipVpnService::class.java).create()
         try {
-            val notification = service.buildNotification("Connected")
+            val notification = controller.get().buildNotification("Connected")
             // Without a content intent the system ignores a tap on the
             // notification; only the Disconnect action worked.
             assertNotNull(notification.contentIntent)
-            val opened = shadowOf(notification.contentIntent).savedIntent
-            assertEquals(MainActivity::class.java.name, opened.component?.className)
+            // What the system would start when the notification is tapped.
+            notification.contentIntent.send(controller.get(), 0, Intent())
+            val opened = shadowOf(ApplicationProvider.getApplicationContext<Application>())
+                .nextStartedActivity
+            assertEquals(MainActivity::class.java.name, opened?.component?.className)
         } finally {
-            service.destroy()
+            controller.destroy()
         }
     }
 }
