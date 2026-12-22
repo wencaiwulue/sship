@@ -24,6 +24,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +52,16 @@ fun ProfilesScreen(openEditor: (EditorMode, String) -> Unit) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var deleting by remember { mutableStateOf<dev.sship.app.Profile?>(null) }
+
+    // A save that failed after the editor was left is reported here, where the
+    // user is. The notice is taken before it is shown, so it is shown once.
+    val notice = EditorNotice.pending
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            EditorNotice.take()
+            snackbarHostState.showSnackbar(listOfNotNull(notice.text, notice.detail).joinToString("\n"))
+        }
+    }
 
     PageScaffold(snackbarHostState = snackbarHostState) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {

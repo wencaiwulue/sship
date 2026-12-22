@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import dev.sship.app.ProfilesStore
+import dev.sship.app.R
 
 /**
  * The save state of one profile editor. It lives in a ViewModel scoped to the
@@ -88,11 +89,18 @@ class ProfileEditorViewModel(application: Application) : AndroidViewModel(applic
             committed = true
             savedAction?.invoke()
         } else {
+            val reason = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
             if (savedAction == null) {
                 leftOverImports.forEach { ProfilesStore.discardImportedFile(getApplication(), it) }
+                // The editor is gone, so its failure message would reach
+                // nobody: the profiles list shows this one instead.
+                val context = getApplication<Application>()
+                EditorNotice.set(
+                    reason?.let { context.getString(R.string.save_failed_reason, it) }
+                        ?: context.getString(R.string.could_not_save_profile),
+                )
             }
             leftOverImports = emptyList()
-            val reason = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
             failure = SaveFailure(++nextFailureId, reason)
         }
     }
