@@ -1,8 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  App icon foreground: a tunnel seen from the inside, with a craft heading
+  for the light. The background is the navy of ic_launcher_background.
+
+  A launcher may cut the icon to any shape, so the drawing is kept inside
+  the circle of 66 dp at the centre (the area every launcher shows). The
+  outer arc reaches 34.5 units from the centre at full size, so the whole
+  drawing is scaled to 94 percent around the centre.
+-->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#38BDF8"
-        android:pathData="M54,30 L78,54 L54,78 L30,54 Z" />
-    <path android:fillColor="#0EA5E9"
-        android:pathData="M54,42 L66,54 L54,66 L42,54 Z" />
+    <group
+        android:scaleX="0.94" android:scaleY="0.94"
+        android:pivotX="54" android:pivotY="54">
+        <!-- The far end of the tunnel. -->
+        <path
+            android:pathData="M60,20 A34,34 0 0 1 60,88"
+            android:strokeColor="#38BDF8"
+            android:strokeWidth="7"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000"
+            android:alpha="0.32" />
+        <!-- A wall of the tunnel nearer to the viewer. -->
+        <path
+            android:pathData="M57,33 A21,21 0 0 1 57,75"
+            android:strokeColor="#38BDF8"
+            android:strokeWidth="7"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000"
+            android:alpha="0.68" />
+        <!-- The light at the end. -->
+        <path
+            android:pathData="M54,45 A9,9 0 0 1 54,63"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="6"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+        <!-- The craft: a shaft and a head, heading for the light. -->
+        <path
+            android:pathData="M28,54 L44,54"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="6"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+        <path
+            android:pathData="M42,46 L52,54 L42,62 Z"
+            android:fillColor="#FFFFFF" />
+    </group>
 </vector>
