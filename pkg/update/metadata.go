@@ -215,8 +215,10 @@ type DownloadProgress struct {
 }
 
 // DownloadProgressFunc receives the progress of a download. It is called on
-// the goroutine that downloads, at most ten times a second and once more at
-// the end, so it must return quickly.
+// the goroutine that downloads, at most ten times a second and once more when
+// the last byte has been read, so it must return quickly. The last report
+// does not mean that the file is in place: the download can still fail after
+// it, so a caller must rely on the returned error.
 type DownloadProgressFunc func(DownloadProgress)
 
 // downloadReportInterval is the shortest time between two progress reports.
@@ -305,6 +307,9 @@ type progressWriter struct {
 func (p *progressWriter) Write(data []byte) (int, error) {
 	n, err := p.writer.Write(data)
 	p.downloaded += int64(n)
+	if err != nil {
+		return n, err
+	}
 	now := time.Now()
 	if p.lastReport.IsZero() || now.Sub(p.lastReport) >= downloadReportInterval {
 		p.lastReport = now
