@@ -132,6 +132,10 @@ Only the local executable is replaced; the remote server is never upgraded.`,
 			report := progressReporter(out, metadata.Tag)
 			actual, err := upgradeDownload(cmd.Context(), client.HTTP, archiveURL, archive, report)
 			if err != nil {
+				// Close the progress line, so that the error is not shown on it.
+				if report != nil {
+					printOut(out, "\n")
+				}
 				return err
 			}
 			// The last progress report is not the end of the download: the
