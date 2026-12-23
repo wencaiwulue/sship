@@ -54,7 +54,7 @@ func stubUpgradeRoute(t *testing.T) *upgradeSpy {
 		spy.target = target
 		return spy.metadata, nil
 	}
-	upgradeDownload = func(_ context.Context, _ *http.Client, rawURL, destination string) (string, error) {
+	upgradeDownload = func(_ context.Context, _ *http.Client, rawURL, destination string, _ update.DownloadProgressFunc) (string, error) {
 		spy.downloads++
 		spy.archiveURL = rawURL
 		if spy.archive != nil {
@@ -253,5 +253,40 @@ func TestUpgradeRejectsInvalidArguments(t *testing.T) {
 	}
 	if _, err := runUpgrade(t, &upgradeSpy{executable: filepath.Join(t.TempDir(), "sship")}, "v1.3.1"); err == nil {
 		t.Fatal("positional argument was accepted")
+	}
+}
+
+func TestDownloadLine(t *testing.T) {
+	one := int64(1)
+	tests := []struct {
+		name              string
+		downloaded, total int64
+		want              string
+	}{
+		{"known size", 3*one<<20 + 150*one<<10, 7<<20 + 400*one<<10, "Downloading v1.5.1: 42% (3.1 MB / 7.4 MB)"},
+		{"unknown size", 3 * one << 20, 0, "Downloading v1.5.1: 3.0 MB"},
+		{"kilobytes", 3 * 512, 0, "Downloading v1.5.1: 1.5 KB"},
+		{"bytes", 512, 0, "Downloading v1.5.1: 512 B"},
+		{"not above one hundred percent", 2 * one << 20, one << 20, "Downloading v1.5.1: 100% (2.0 MB / 1.0 MB)"},
+	}
+	for _, test := range tests {
+		if got := downloadLine("v1.5.1", test.downloaded, test.total); got != test.want {
+			t.Errorf("%s: downloadLine = %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+func TestProgressReporterOnlyForATerminal(t *testing.T) {
+	var buffer bytes.Buffer
+	if progressReporter(&buffer, "v1.5.1") != nil {
+		t.Fatal("a buffer is not a terminal, so no progress must be shown")
+	}
+	file, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if progressReporter(file, "v1.5.1") != nil {
+		t.Fatal("a regular file is not a terminal, so no progress must be shown")
 	}
 }

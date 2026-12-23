@@ -3,6 +3,7 @@ package cmds
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 
@@ -20,9 +21,61 @@ var (
 		}
 		return client.Release(ctx, target)
 	}
-	upgradeDownload   = update.DownloadFile
+	upgradeDownload   = update.DownloadFileWithProgress
 	upgradeExecutable = os.Executable
 )
+
+// formatSize renders a number of bytes in B, KB or MB with one decimal.
+func formatSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+// downloadLine is the one line that shows the progress of a download. With
+// a known size it shows the percentage and both sizes, otherwise the number
+// of bytes received so far.
+func downloadLine(version string, downloaded, total int64) string {
+	received := formatSize(downloaded)
+	if total > 0 {
+		percent := downloaded * 100 / total
+		if percent > 100 {
+			percent = 100
+		}
+		return fmt.Sprintf("Downloading %s: %d%% (%s / %s)", version, percent, received, formatSize(total))
+	}
+	return fmt.Sprintf("Downloading %s: %s", version, received)
+}
+
+// isTerminal reports whether out is an interactive terminal.
+func isTerminal(out io.Writer) bool {
+	file, ok := out.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+// progressReporter returns a function that rewrites one line of a terminal
+// for every progress report, or nil when out is not a terminal: a script or a
+// log file must not receive progress lines.
+func progressReporter(out io.Writer, version string) update.DownloadProgressFunc {
+	if !isTerminal(out) {
+		return nil
+	}
+	return func(p update.DownloadProgress) {
+		_, _ = fmt.Fprint(out, "\r"+downloadLine(version, p.Downloaded, p.Total))
+	}
+}
 
 // CmdUpgrade replaces this sship executable with an official release. It
 // only touches the local executable: no remote server is contacted or
@@ -76,9 +129,15 @@ Only the local executable is replaced; the remote server is never upgraded.`,
 			// The archive lands next to the executable so the installer's
 			// replacement stays on one filesystem.
 			archive := executable + ".download"
-			actual, err := upgradeDownload(cmd.Context(), client.HTTP, archiveURL, archive)
+			report := progressReporter(out, metadata.Tag)
+			actual, err := upgradeDownload(cmd.Context(), client.HTTP, archiveURL, archive, report)
 			if err != nil {
 				return err
+			}
+			// The last progress report is not the end of the download: the
+			// line is only closed once the download has returned without error.
+			if report != nil {
+				printOut(out, "\n")
 			}
 			defer func() { _ = os.Remove(archive) }()
 			if actual != expected {
