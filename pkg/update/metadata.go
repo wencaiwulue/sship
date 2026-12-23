@@ -207,14 +207,36 @@ func doValidated(ctx context.Context, client *http.Client, rawURL string, valida
 	return sender.Do(req)
 }
 
+// DownloadProgress is one report of how far a download has got. Total is
+// zero when the server did not state the size of the file.
+type DownloadProgress struct {
+	Downloaded int64
+	Total      int64
+}
+
+// DownloadProgressFunc receives the progress of a download. It is called on
+// the goroutine that downloads, at most ten times a second and once more at
+// the end, so it must return quickly.
+type DownloadProgressFunc func(DownloadProgress)
+
+// downloadReportInterval is the shortest time between two progress reports.
+const downloadReportInterval = 100 * time.Millisecond
+
 // DownloadFile downloads rawURL into destination and returns the hex SHA-256
-// of the written file. The content is streamed to a temporary file next to
-// destination and renamed into place, so a failed download leaves an
+// of the written file. See DownloadFileWithProgress.
+func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination string) (string, error) {
+	return DownloadFileWithProgress(ctx, client, rawURL, destination, nil)
+}
+
+// DownloadFileWithProgress downloads rawURL into destination, reports its
+// progress to report while it runs (nil is allowed) and returns the hex
+// SHA-256 of the written file. The content is streamed to a temporary file
+// next to destination and renamed into place, so a failed download leaves an
 // existing destination untouched and removes the temporary file.
 // The download ignores client.Timeout, which is sized for metadata requests,
 // and runs under its own downloadTimeout deadline instead; an earlier caller
 // deadline or cancellation still applies and client is left unmodified.
-func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination string) (string, error) {
+func DownloadFileWithProgress(ctx context.Context, client *http.Client, rawURL, destination string, report DownloadProgressFunc) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
 	defer cancel()
 	// The copy keeps the caller's transport and redirect policy but drops
@@ -229,15 +251,27 @@ func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination 
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download %s: %s", rawURL, resp.Status)
 	}
+	// The size counts only when the server states a usable one.
+	total := int64(0)
+	if resp.ContentLength > 0 && resp.ContentLength <= maxArchiveBytes {
+		total = resp.ContentLength
+	}
 	temporary := destination + ".part"
 	file, err := os.OpenFile(temporary, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return "", err
 	}
 	hash := sha256.New()
+	var writer io.Writer = io.MultiWriter(file, hash)
+	if report != nil {
+		writer = &progressWriter{writer: writer, report: report, total: total}
+	}
 	// Read one byte past the limit so an oversized archive is an error rather
 	// than a silent truncation.
-	written, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(resp.Body, maxArchiveBytes+1))
+	written, copyErr := io.Copy(writer, io.LimitReader(resp.Body, maxArchiveBytes+1))
+	if report != nil && copyErr == nil {
+		report(DownloadProgress{Downloaded: written, Total: total})
+	}
 	closeErr := file.Close()
 	if copyErr != nil {
 		_ = os.Remove(temporary)
@@ -256,6 +290,27 @@ func DownloadFile(ctx context.Context, client *http.Client, rawURL, destination 
 		return "", err
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// progressWriter counts what is written and reports it at most once per
+// downloadReportInterval.
+type progressWriter struct {
+	writer     io.Writer
+	report     DownloadProgressFunc
+	total      int64
+	downloaded int64
+	lastReport time.Time
+}
+
+func (p *progressWriter) Write(data []byte) (int, error) {
+	n, err := p.writer.Write(data)
+	p.downloaded += int64(n)
+	now := time.Now()
+	if p.lastReport.IsZero() || now.Sub(p.lastReport) >= downloadReportInterval {
+		p.lastReport = now
+		p.report(DownloadProgress{Downloaded: p.downloaded, Total: p.total})
+	}
+	return n, err
 }
 
 // VerifySHA256 checks a downloaded file against an expected hex digest.

@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -562,5 +564,104 @@ func TestDownloadFileCancellationMidTransferRemovesPartFile(t *testing.T) {
 	}
 	if previous, _ := os.ReadFile(destination); string(previous) != "previous" {
 		t.Fatal("cancelled download must keep the previous file")
+	}
+}
+
+func TestDownloadFileWithProgressReportsSizeAndEnd(t *testing.T) {
+	content := bytes.Repeat([]byte("a"), 300_000)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		_, _ = w.Write(content)
+	}))
+	defer server.Close()
+	allowFixtureURL(t, server.URL)
+
+	var reports []DownloadProgress
+	digest, err := DownloadFileWithProgress(context.Background(), server.Client(),
+		server.URL+"/asset.zip", filepath.Join(t.TempDir(), "asset.zip"),
+		func(p DownloadProgress) { reports = append(reports, p) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := sha256.Sum256(content); digest != hex.EncodeToString(want[:]) {
+		t.Fatal("the digest changed with progress reporting on")
+	}
+	if len(reports) < 2 {
+		t.Fatalf("got %d reports, want at least one during the download and one at its end", len(reports))
+	}
+	if last := reports[len(reports)-1]; last.Downloaded != int64(len(content)) || last.Total != int64(len(content)) {
+		t.Fatalf("last report = %+v, want %d of %d bytes", last, len(content), len(content))
+	}
+	for _, p := range reports {
+		if p.Total != int64(len(content)) {
+			t.Fatalf("report %+v has the wrong total", p)
+		}
+	}
+}
+
+func TestDownloadFileWithProgressUnknownSize(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Flushing before the body starts makes the server send it in chunks,
+		// so the client is not told its size.
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte("sizeless"))
+	}))
+	defer server.Close()
+	allowFixtureURL(t, server.URL)
+
+	var reports []DownloadProgress
+	if _, err := DownloadFileWithProgress(context.Background(), server.Client(),
+		server.URL+"/asset.zip", filepath.Join(t.TempDir(), "asset.zip"),
+		func(p DownloadProgress) { reports = append(reports, p) }); err != nil {
+		t.Fatal(err)
+	}
+	last := reports[len(reports)-1]
+	if last.Total != 0 || last.Downloaded != int64(len("sizeless")) {
+		t.Fatalf("last report = %+v, want 8 bytes of an unknown size", last)
+	}
+}
+
+func TestDownloadFileWithProgressReportsAtMostTenTimesASecond(t *testing.T) {
+	chunk := bytes.Repeat([]byte("b"), 4096)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i < 30; i++ {
+			_, _ = w.Write(chunk)
+			w.(http.Flusher).Flush()
+			time.Sleep(10 * time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	allowFixtureURL(t, server.URL)
+
+	reported := 0
+	if _, err := DownloadFileWithProgress(context.Background(), server.Client(),
+		server.URL+"/asset.zip", filepath.Join(t.TempDir(), "asset.zip"),
+		func(DownloadProgress) { reported++ }); err != nil {
+		t.Fatal(err)
+	}
+	// The download takes about 300 ms, so at most four reports are expected:
+	// three during the download and one at its end. Allow some slack for a
+	// slow machine.
+	if reported > 8 {
+		t.Fatalf("%d reports for a 300 ms download; the reports are not limited to one per 100 ms", reported)
+	}
+}
+
+func TestDownloadFileWithoutReportStillWorks(t *testing.T) {
+	content := []byte("no report")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(content)
+	}))
+	defer server.Close()
+	allowFixtureURL(t, server.URL)
+
+	destination := filepath.Join(t.TempDir(), "asset.zip")
+	if _, err := DownloadFileWithProgress(context.Background(), server.Client(),
+		server.URL+"/asset.zip", destination, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(destination)
+	if err != nil || string(got) != string(content) {
+		t.Fatalf("downloaded %q, %v", got, err)
 	}
 }
