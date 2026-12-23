@@ -28,7 +28,7 @@ var (
 	latestRelease = func(client *update.Client) (update.Metadata, error) {
 		return client.Latest(context.Background())
 	}
-	downloadAppUpdate = update.DownloadFile
+	downloadAppUpdate = update.DownloadFileWithProgress
 )
 
 // CheckAppUpdate compares the installed app version with the newest official
@@ -63,10 +63,25 @@ func CheckAppUpdate(currentVersion string) (*AppUpdate, error) {
 	}, nil
 }
 
-// DownloadAppUpdate downloads the update APK into cacheDir/updates and returns
-// its path. The file must match the release metadata's SHA-256, otherwise the
-// download is an error and nothing is left behind.
+// DownloadProgressListener receives the progress of an app update download.
+// It is called on a mobile-owned goroutine, so implementations must be
+// thread-safe (the Kotlin side hops to the main thread).
+type DownloadProgressListener interface {
+	// OnDownloadProgress reports the bytes received so far and the size of
+	// the file, which is 0 when the server did not state it.
+	OnDownloadProgress(downloaded int64, total int64)
+}
+
+// DownloadAppUpdate downloads the update APK without progress reports.
 func DownloadAppUpdate(appUpdate *AppUpdate, cacheDir string) (string, error) {
+	return DownloadAppUpdateWithProgress(appUpdate, cacheDir, nil)
+}
+
+// DownloadAppUpdateWithProgress downloads the update APK into cacheDir/updates,
+// reports its progress to listener (nil is allowed) and returns its path. The
+// file must match the release metadata's SHA-256, otherwise the download is
+// an error and nothing is left behind.
+func DownloadAppUpdateWithProgress(appUpdate *AppUpdate, cacheDir string, listener DownloadProgressListener) (string, error) {
 	if appUpdate == nil {
 		return "", errors.New("no app update to download")
 	}
@@ -79,7 +94,13 @@ func DownloadAppUpdate(appUpdate *AppUpdate, cacheDir string) (string, error) {
 	}
 	destination := filepath.Join(directory, "sship-update.apk")
 	client := update.NewClient(update.DefaultBaseURL, nil)
-	digest, err := downloadAppUpdate(context.Background(), client.HTTP, appUpdate.APKURL, destination)
+	var report update.DownloadProgressFunc
+	if listener != nil {
+		report = func(p update.DownloadProgress) {
+			listener.OnDownloadProgress(p.Downloaded, p.Total)
+		}
+	}
+	digest, err := downloadAppUpdate(context.Background(), client.HTTP, appUpdate.APKURL, destination, report)
 	if err != nil {
 		return "", err
 	}

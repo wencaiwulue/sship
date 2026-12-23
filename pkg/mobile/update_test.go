@@ -34,7 +34,7 @@ func stubDownload(t *testing.T, body string, err error) (calls *[]string) {
 	t.Helper()
 	previous := downloadAppUpdate
 	urls := &[]string{}
-	downloadAppUpdate = func(_ context.Context, _ *http.Client, rawURL, destination string) (string, error) {
+	downloadAppUpdate = func(_ context.Context, _ *http.Client, rawURL, destination string, _ update.DownloadProgressFunc) (string, error) {
 		*urls = append(*urls, rawURL)
 		if err != nil {
 			return "", err
@@ -218,7 +218,7 @@ func TestDownloadAppUpdateRejectsUnsafeArgumentsBeforeNetworking(t *testing.T) {
 func TestDownloadAppUpdateRejectsUnofficialURL(t *testing.T) {
 	// The real download validates the URL before touching the network.
 	previous := downloadAppUpdate
-	downloadAppUpdate = update.DownloadFile
+	downloadAppUpdate = update.DownloadFileWithProgress
 	t.Cleanup(func() { downloadAppUpdate = previous })
 	cacheDir := t.TempDir()
 
@@ -233,5 +233,39 @@ func TestDownloadAppUpdateRejectsUnofficialURL(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cacheDir, "updates", "sship-update.apk")); !os.IsNotExist(err) {
 		t.Errorf("a rejected URL must not leave a file behind (stat error %v)", err)
+	}
+}
+
+type recordingProgress struct {
+	reports []update.DownloadProgress
+}
+
+func (r *recordingProgress) OnDownloadProgress(downloaded int64, total int64) {
+	r.reports = append(r.reports, update.DownloadProgress{Downloaded: downloaded, Total: total})
+}
+
+func TestDownloadAppUpdateWithProgressReportsToTheListener(t *testing.T) {
+	content := []byte("apk bytes")
+	sum := sha256.Sum256(content)
+	previous := downloadAppUpdate
+	downloadAppUpdate = func(_ context.Context, _ *http.Client, _, destination string, report update.DownloadProgressFunc) (string, error) {
+		if report != nil {
+			report(update.DownloadProgress{Downloaded: int64(len(content)), Total: int64(len(content))})
+		}
+		return hex.EncodeToString(sum[:]), os.WriteFile(destination, content, 0600)
+	}
+	t.Cleanup(func() { downloadAppUpdate = previous })
+
+	listener := &recordingProgress{}
+	appUpdate := &AppUpdate{APKURL: "https://github.com/wencaiwulue/sship/releases/download/v9.9.9/sship-app_v9.9.9.apk", APKSHA256: hex.EncodeToString(sum[:])}
+	path, err := DownloadAppUpdateWithProgress(appUpdate, t.TempDir(), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(content) {
+		t.Fatalf("downloaded %q, %v", got, err)
+	}
+	if len(listener.reports) != 1 || listener.reports[0].Downloaded != int64(len(content)) {
+		t.Fatalf("listener reports = %+v, want one report with the size of the file", listener.reports)
 	}
 }
