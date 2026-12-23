@@ -3,6 +3,9 @@ package dev.sship.app.ui.settings
 import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -14,8 +17,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import dev.sship.app.ApkVerifier
 import dev.sship.app.AppUpdater
 import dev.sship.app.BuildConfig
@@ -23,6 +28,7 @@ import dev.sship.app.R
 import dev.sship.app.canRequestInstalls
 import dev.sship.app.ui.common.SettingRow
 import dev.sship.mobile.AppUpdate
+import dev.sship.mobile.DownloadProgressListener
 import dev.sship.mobile.Mobile
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -36,6 +42,9 @@ import kotlinx.coroutines.withContext
  * interpolated into the resource, when the message explains a failure.
  */
 private data class UpdateMessage(val textRes: Int, val detail: String?)
+
+/** One progress report of the update download. */
+internal data class UpdateDownloadProgress(val downloaded: Long, val total: Long)
 
 /** Saves an [UpdateMessage] as its resource and detail, so it survives activity recreation. */
 private val UpdateMessageSaver = listSaver<UpdateMessage?, Any>(
@@ -71,6 +80,17 @@ internal fun AppUpdateSection() {
     var release by remember { mutableStateOf<AppUpdate?>(null) }
     // The update last offered to the row's button, kept so a failed download can be retried.
     var offeredUpdate by remember { mutableStateOf<AppUpdate?>(null) }
+    var downloadProgress by remember { mutableStateOf<UpdateDownloadProgress?>(null) }
+    // The Go side calls this on its own goroutine; the row is changed on the main thread.
+    val downloadListener = remember {
+        object : DownloadProgressListener {
+            override fun onDownloadProgress(downloaded: Long, total: Long) {
+                scope.launch {
+                    downloadProgress = UpdateDownloadProgress(downloaded, total)
+                }
+            }
+        }
+    }
 
     val installLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -135,10 +155,11 @@ internal fun AppUpdateSection() {
         busy = true
         busyLabelRes = R.string.downloading
         message = null
+        downloadProgress = null
         scope.launch {
             val result = runCatching {
                 val path = withContext(Dispatchers.IO) {
-                    Mobile.downloadAppUpdate(update, context.cacheDir.absolutePath)
+                    Mobile.downloadAppUpdateWithProgress(update, context.cacheDir.absolutePath, downloadListener)
                 }
                 try {
                     val pinned = checkNotNull(verifier) { "Cannot read the installed app signature" }
@@ -151,6 +172,7 @@ internal fun AppUpdateSection() {
                 path
             }
             busy = false
+            downloadProgress = null
             val path = result.getOrElse {
                 if (it is CancellationException) throw it
                 Mobile.addLog("app: update download failed: ${it.message}")
@@ -190,9 +212,11 @@ internal fun AppUpdateSection() {
     // The row's second line is the update state; the texts for "up to date"
     // and "update available" name the installed version themselves, so the
     // version is shown alone only while nothing has been reported yet.
+    // While the update downloads, the second line is the download progress
+    // and the bar under the row shows it as well; the button stays disabled.
     val available = release
     val reported = message
-    val supporting = when {
+    val supporting = downloadProgress?.let { downloadProgressText(context, it.downloaded, it.total) } ?: when {
         available != null ->
             stringResource(R.string.update_available_text, available.getTargetVersion(), available.getCurrentVersion())
         reported != null ->
@@ -236,4 +260,14 @@ internal fun AppUpdateSection() {
             }
         },
     )
+    downloadProgress?.let { progress ->
+        if (progress.total > 0) {
+            LinearProgressIndicator(
+                progress = { (progress.downloaded.toFloat() / progress.total).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            )
+        } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+        }
+    }
 }

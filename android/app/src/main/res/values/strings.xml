@@ -122,6 +122,8 @@
     <string name="update_available_text">sship %1$s is available (installed %2$s).\n\nInstalling the update interrupts the VPN connection.</string>
     <string name="checking">Checking…</string>
     <string name="downloading">Downloading…</string>
+    <string name="download_progress_percent">Downloading… %1$d%%</string>
+    <string name="download_progress_bytes">Downloading… %1$s</string>
     <string name="update_failed">Update failed: %1$s</string>
     <string name="update_check_failed">Update check failed: %1$s</string>
     <string name="update_installed">Update installed</string>
