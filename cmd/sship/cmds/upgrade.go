@@ -23,6 +23,8 @@ var (
 	}
 	upgradeDownload   = update.DownloadFileWithProgress
 	upgradeExecutable = os.Executable
+	// Whether the command's output is an interactive terminal.
+	upgradeIsTerminal = isTerminal
 )
 
 // formatSize renders a number of bytes in B, KB or MB with one decimal.
@@ -69,7 +71,7 @@ func isTerminal(out io.Writer) bool {
 // for every progress report, or nil when out is not a terminal: a script or a
 // log file must not receive progress lines.
 func progressReporter(out io.Writer, version string) update.DownloadProgressFunc {
-	if !isTerminal(out) {
+	if !upgradeIsTerminal(out) {
 		return nil
 	}
 	return func(p update.DownloadProgress) {
@@ -131,17 +133,14 @@ Only the local executable is replaced; the remote server is never upgraded.`,
 			archive := executable + ".download"
 			report := progressReporter(out, metadata.Tag)
 			actual, err := upgradeDownload(cmd.Context(), client.HTTP, archiveURL, archive, report)
-			if err != nil {
-				// Close the progress line, so that the error is not shown on it.
-				if report != nil {
-					printOut(out, "\n")
-				}
-				return err
-			}
 			// The last progress report is not the end of the download: the
-			// line is only closed once the download has returned without error.
+			// progress line is closed once the download has returned, whether
+			// it succeeded or not, so that nothing is printed on that line.
 			if report != nil {
 				printOut(out, "\n")
+			}
+			if err != nil {
+				return err
 			}
 			defer func() { _ = os.Remove(archive) }()
 			if actual != expected {

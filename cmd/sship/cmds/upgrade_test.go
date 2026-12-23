@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -288,5 +290,55 @@ func TestProgressReporterOnlyForATerminal(t *testing.T) {
 	defer file.Close()
 	if progressReporter(file, "v1.5.1") != nil {
 		t.Fatal("a regular file is not a terminal, so no progress must be shown")
+	}
+}
+
+// A terminal gets one progress line while the archive downloads. The line is
+// closed with a newline whether the download succeeds or fails, so that what
+// is printed next starts on its own line.
+func TestUpgradeProgressLineEndsWithANewline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binary is a shell script")
+	}
+	for _, test := range []struct {
+		name          string
+		downloadFails bool
+	}{
+		{"successful download", false},
+		{"failed download", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			spy := stubUpgradeRoute(t)
+			releaseMetadata(t, "v1.3.1", upgradeTo, spy)
+			oldTerminal := upgradeIsTerminal
+			upgradeIsTerminal = func(io.Writer) bool { return true }
+			upgradeDownload = func(_ context.Context, _ *http.Client, _, destination string, report update.DownloadProgressFunc) (string, error) {
+				report(update.DownloadProgress{Downloaded: 1 << 20, Total: 2 << 20})
+				if test.downloadFails {
+					return "", errors.New("network is down")
+				}
+				if err := os.WriteFile(destination, spy.archive, 0600); err != nil {
+					return "", err
+				}
+				return spy.hash, nil
+			}
+			t.Cleanup(func() { upgradeIsTerminal = oldTerminal })
+
+			out, err := runUpgrade(t, spy)
+
+			progress := "\rDownloading v1.3.1: 50% (1.0 MB / 2.0 MB)"
+			if !strings.Contains(out, progress) {
+				t.Errorf("output %q does not show the progress line", out)
+			}
+			if !strings.Contains(out, progress+"\n") {
+				t.Errorf("output %q does not close the progress line with a newline", out)
+			}
+			if test.downloadFails && (err == nil || !strings.Contains(err.Error(), "network is down")) {
+				t.Fatalf("err = %v, want the download error", err)
+			}
+			if !test.downloadFails && err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
