@@ -264,7 +264,8 @@ func DownloadFileWithProgress(ctx context.Context, client *http.Client, rawURL, 
 		return "", err
 	}
 	hash := sha256.New()
-	var writer io.Writer = io.MultiWriter(file, hash)
+	// io.Writer is the declared type so the progress writer can replace it.
+	writer := io.Writer(io.MultiWriter(file, hash))
 	if report != nil {
 		writer = &progressWriter{writer: writer, report: report, total: total}
 	}
