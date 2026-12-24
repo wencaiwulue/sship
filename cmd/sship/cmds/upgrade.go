@@ -3,6 +3,7 @@ package cmds
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 
@@ -20,9 +21,93 @@ var (
 		}
 		return client.Release(ctx, target)
 	}
-	upgradeDownload   = update.DownloadFile
+	upgradeDownload   = update.DownloadFileWithProgress
 	upgradeExecutable = os.Executable
+	// Whether the command's output is an interactive terminal.
+	upgradeIsTerminal = isTerminal
 )
+
+// formatSize renders a number of bytes in B, KB or MB with one decimal.
+func formatSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+// downloadLine is the one line that shows the progress of a download. With
+// a known size it shows the percentage and both sizes, otherwise the number
+// of bytes received so far.
+func downloadLine(version string, downloaded, total int64) string {
+	received := formatSize(downloaded)
+	if total > 0 {
+		percent := downloaded * 100 / total
+		if percent > 100 {
+			percent = 100
+		}
+		return fmt.Sprintf("Downloading %s: %d%% (%s / %s)", version, percent, received, formatSize(total))
+	}
+	return fmt.Sprintf("Downloading %s: %s", version, received)
+}
+
+// downloadLineWidth is the width every progress line is padded to.
+const downloadLineWidth = 60
+
+// isTerminal reports whether out is an interactive terminal.
+func isTerminal(out io.Writer) bool {
+	file, ok := out.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+// downloadProgress redraws the one progress line of a terminal. It is nil
+// when the output is not a terminal: a script or a log file must not receive
+// progress lines.
+type downloadProgress struct {
+	out     io.Writer
+	version string
+	// shown tells whether a line was drawn, so that a download which fails
+	// before its first report does not leave an empty line behind.
+	shown bool
+}
+
+// newDownloadProgress returns the progress line of a terminal, or nil when
+// out is not a terminal.
+func newDownloadProgress(out io.Writer, version string) *downloadProgress {
+	if !upgradeIsTerminal(out) {
+		return nil
+	}
+	return &downloadProgress{out: out, version: version}
+}
+
+// report draws the line for one progress report.
+func (p *downloadProgress) report(d update.DownloadProgress) {
+	// The line is padded, so a shorter line does not leave the end of the
+	// previous one on the screen.
+	line := downloadLine(p.version, d.Downloaded, d.Total)
+	for len(line) < downloadLineWidth {
+		line += " "
+	}
+	_, _ = fmt.Fprint(p.out, "\r"+line)
+	p.shown = true
+}
+
+// closeLine ends the progress line, but only when one was drawn.
+func (p *downloadProgress) closeLine() {
+	if p != nil && p.shown {
+		printOut(p.out, "\n")
+	}
+}
 
 // CmdUpgrade replaces this sship executable with an official release. It
 // only touches the local executable: no remote server is contacted or
@@ -76,7 +161,16 @@ Only the local executable is replaced; the remote server is never upgraded.`,
 			// The archive lands next to the executable so the installer's
 			// replacement stays on one filesystem.
 			archive := executable + ".download"
-			actual, err := upgradeDownload(cmd.Context(), client.HTTP, archiveURL, archive)
+			progress := newDownloadProgress(out, metadata.Tag)
+			var report update.DownloadProgressFunc
+			if progress != nil {
+				report = progress.report
+			}
+			actual, err := upgradeDownload(cmd.Context(), client.HTTP, archiveURL, archive, report)
+			// The last progress report is not the end of the download: the
+			// progress line is closed once the download has returned, whether
+			// it succeeded or not, so that nothing is printed on that line.
+			progress.closeLine()
 			if err != nil {
 				return err
 			}

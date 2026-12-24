@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -54,7 +57,7 @@ func stubUpgradeRoute(t *testing.T) *upgradeSpy {
 		spy.target = target
 		return spy.metadata, nil
 	}
-	upgradeDownload = func(_ context.Context, _ *http.Client, rawURL, destination string) (string, error) {
+	upgradeDownload = func(_ context.Context, _ *http.Client, rawURL, destination string, _ update.DownloadProgressFunc) (string, error) {
 		spy.downloads++
 		spy.archiveURL = rawURL
 		if spy.archive != nil {
@@ -253,5 +256,148 @@ func TestUpgradeRejectsInvalidArguments(t *testing.T) {
 	}
 	if _, err := runUpgrade(t, &upgradeSpy{executable: filepath.Join(t.TempDir(), "sship")}, "v1.3.1"); err == nil {
 		t.Fatal("positional argument was accepted")
+	}
+}
+
+func TestDownloadLine(t *testing.T) {
+	one := int64(1)
+	tests := []struct {
+		name              string
+		downloaded, total int64
+		want              string
+	}{
+		{"known size", 3*one<<20 + 150*one<<10, 7<<20 + 400*one<<10, "Downloading v1.5.1: 42% (3.1 MB / 7.4 MB)"},
+		{"unknown size", 3 * one << 20, 0, "Downloading v1.5.1: 3.0 MB"},
+		{"kilobytes", 3 * 512, 0, "Downloading v1.5.1: 1.5 KB"},
+		{"bytes", 512, 0, "Downloading v1.5.1: 512 B"},
+		{"not above one hundred percent", 2 * one << 20, one << 20, "Downloading v1.5.1: 100% (2.0 MB / 1.0 MB)"},
+	}
+	for _, test := range tests {
+		if got := downloadLine("v1.5.1", test.downloaded, test.total); got != test.want {
+			t.Errorf("%s: downloadLine = %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+func TestDownloadProgressOnlyForATerminal(t *testing.T) {
+	var buffer bytes.Buffer
+	if newDownloadProgress(&buffer, "v1.5.1") != nil {
+		t.Fatal("a buffer is not a terminal, so no progress must be shown")
+	}
+	file, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if newDownloadProgress(file, "v1.5.1") != nil {
+		t.Fatal("a regular file is not a terminal, so no progress must be shown")
+	}
+}
+
+// A terminal gets one progress line while the archive downloads. The line is
+// closed with a newline whether the download succeeds or fails, so that what
+// is printed next starts on its own line.
+func TestUpgradeProgressLineEndsWithANewline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binary is a shell script")
+	}
+	for _, test := range []struct {
+		name          string
+		downloadFails bool
+	}{
+		{"successful download", false},
+		{"failed download", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			spy := stubUpgradeRoute(t)
+			releaseMetadata(t, "v1.3.1", upgradeTo, spy)
+			oldTerminal := upgradeIsTerminal
+			upgradeIsTerminal = func(io.Writer) bool { return true }
+			upgradeDownload = func(_ context.Context, _ *http.Client, _, destination string, report update.DownloadProgressFunc) (string, error) {
+				report(update.DownloadProgress{Downloaded: 1 << 20, Total: 2 << 20})
+				if test.downloadFails {
+					return "", errors.New("network is down")
+				}
+				if err := os.WriteFile(destination, spy.archive, 0600); err != nil {
+					return "", err
+				}
+				return spy.hash, nil
+			}
+			t.Cleanup(func() { upgradeIsTerminal = oldTerminal })
+
+			out, err := runUpgrade(t, spy)
+
+			progress := "\rDownloading v1.3.1: 50% (1.0 MB / 2.0 MB)"
+			if !strings.Contains(out, progress) {
+				t.Errorf("output %q does not show the progress line", out)
+			}
+			// The line is padded with spaces and closed with a newline.
+			closed := regexp.MustCompile(regexp.QuoteMeta(progress) + " *\n")
+			if at := closed.FindStringIndex(out); at == nil {
+				t.Errorf("output %q does not close the progress line with a newline", out)
+			} else if test.downloadFails && strings.Index(out, "network is down") < at[1] {
+				t.Errorf("output %q shows the error before the progress line is closed", out)
+			}
+			if test.downloadFails && (err == nil || !strings.Contains(err.Error(), "network is down")) {
+				t.Fatalf("err = %v, want the download error", err)
+			}
+			if !test.downloadFails && err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// When the output is not a terminal, nothing is printed while the archive
+// downloads: a script or a log file must stay clean.
+func TestUpgradePrintsNothingDuringADownloadOutsideATerminal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binary is a shell script")
+	}
+	spy := stubUpgradeRoute(t)
+	releaseMetadata(t, "v1.3.1", upgradeTo, spy)
+	oldTerminal := upgradeIsTerminal
+	upgradeIsTerminal = func(io.Writer) bool { return false }
+	upgradeDownload = func(_ context.Context, _ *http.Client, _, destination string, report update.DownloadProgressFunc) (string, error) {
+		// Outside a terminal the command passes no report function.
+		if report != nil {
+			report(update.DownloadProgress{Downloaded: 1 << 20, Total: 2 << 20})
+		}
+		if err := os.WriteFile(destination, spy.archive, 0600); err != nil {
+			return "", err
+		}
+		return spy.hash, nil
+	}
+	t.Cleanup(func() { upgradeIsTerminal = oldTerminal })
+
+	out, err := runUpgrade(t, spy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "\r") || strings.Contains(out, "Downloading") {
+		t.Errorf("output %q shows the download although it is not a terminal", out)
+	}
+}
+
+// In a terminal, a download that fails before its first progress report
+// leaves no empty line behind.
+func TestUpgradePrintsNoEmptyLineForADownloadThatFailsAtOnce(t *testing.T) {
+	spy := stubUpgradeRoute(t)
+	releaseMetadata(t, "v1.3.1", upgradeTo, spy)
+	oldTerminal := upgradeIsTerminal
+	upgradeIsTerminal = func(io.Writer) bool { return true }
+	upgradeDownload = func(_ context.Context, _ *http.Client, _, _ string, _ update.DownloadProgressFunc) (string, error) {
+		return "", errors.New("download 404")
+	}
+	t.Cleanup(func() { upgradeIsTerminal = oldTerminal })
+
+	out, err := runUpgrade(t, spy)
+	if err == nil || !strings.Contains(err.Error(), "download 404") {
+		t.Fatalf("err = %v, want the download error", err)
+	}
+	// runUpgrade writes the error to the same buffer: the error line must be
+	// the only output, with no empty line before it.
+	if out != "Error: download 404\n" {
+		t.Errorf("output %q, want only the error for a download that failed at once", out)
 	}
 }

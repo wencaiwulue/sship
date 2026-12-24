@@ -122,6 +122,8 @@
     <string name="update_available_text">sship %1$s 可用（已安装 %2$s）。\n\n安装更新会中断 VPN 连接。</string>
     <string name="checking">正在检查…</string>
     <string name="downloading">正在下载…</string>
+    <string name="download_progress_percent">正在下载… %1$d%%</string>
+    <string name="download_progress_bytes">正在下载… %1$s</string>
     <string name="update_failed">更新失败：%1$s</string>
     <string name="update_check_failed">检查更新失败：%1$s</string>
     <string name="update_installed">更新已安装</string>
