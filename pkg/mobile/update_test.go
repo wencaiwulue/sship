@@ -265,7 +265,7 @@ func TestDownloadAppUpdateWithProgressReportsToTheListener(t *testing.T) {
 	if got, err := os.ReadFile(path); err != nil || string(got) != string(content) {
 		t.Fatalf("downloaded %q, %v", got, err)
 	}
-	if len(listener.reports) != 1 || listener.reports[0].Downloaded != int64(len(content)) {
+	if len(listener.reports) != 1 || listener.reports[0].Downloaded != int64(len(content)) || listener.reports[0].Total != int64(len(content)) {
 		t.Fatalf("listener reports = %+v, want one report with the size of the file", listener.reports)
 	}
 }

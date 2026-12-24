@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -330,8 +331,12 @@ func TestUpgradeProgressLineEndsWithANewline(t *testing.T) {
 			if !strings.Contains(out, progress) {
 				t.Errorf("output %q does not show the progress line", out)
 			}
-			if !strings.Contains(out, progress+"\n") {
+			// The line is padded with spaces and closed with a newline.
+			closed := regexp.MustCompile(regexp.QuoteMeta(progress) + " *\n")
+			if at := closed.FindStringIndex(out); at == nil {
 				t.Errorf("output %q does not close the progress line with a newline", out)
+			} else if test.downloadFails && strings.Index(out, "network is down") < at[1] {
+				t.Errorf("output %q shows the error before the progress line is closed", out)
 			}
 			if test.downloadFails && (err == nil || !strings.Contains(err.Error(), "network is down")) {
 				t.Fatalf("err = %v, want the download error", err)

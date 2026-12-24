@@ -54,6 +54,9 @@ func downloadLine(version string, downloaded, total int64) string {
 	return fmt.Sprintf("Downloading %s: %s", version, received)
 }
 
+// downloadLineWidth is the width every progress line is padded to.
+const downloadLineWidth = 60
+
 // isTerminal reports whether out is an interactive terminal.
 func isTerminal(out io.Writer) bool {
 	file, ok := out.(*os.File)
@@ -75,7 +78,13 @@ func progressReporter(out io.Writer, version string) update.DownloadProgressFunc
 		return nil
 	}
 	return func(p update.DownloadProgress) {
-		_, _ = fmt.Fprint(out, "\r"+downloadLine(version, p.Downloaded, p.Total))
+		// The line is padded, so a shorter line does not leave the end of
+		// the previous one on the screen.
+		line := downloadLine(version, p.Downloaded, p.Total)
+		for len(line) < downloadLineWidth {
+			line += " "
+		}
+		_, _ = fmt.Fprint(out, "\r"+line)
 	}
 }
 
