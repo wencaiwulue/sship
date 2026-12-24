@@ -50,7 +50,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.sship.app.Profile
 import dev.sship.app.R
-import dev.sship.app.VPN_CONSENT_GUIDANCE
 import dev.sship.app.VpnController
 import dev.sship.app.VpnState
 import dev.sship.app.ui.common.PageScaffold
@@ -106,7 +105,7 @@ fun ConnectScreen(openTab: (String) -> Unit) {
             VpnController.connect(context, approved)
         } else {
             Mobile.addLog("app: VPN consent denied")
-            VpnController.update(VpnState.Failed(VPN_CONSENT_GUIDANCE))
+            VpnController.update(VpnState.Failed(context.getString(R.string.vpn_consent_guidance)))
         }
         pendingProfileJson = null
     }
