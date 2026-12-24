@@ -70,21 +70,42 @@ func isTerminal(out io.Writer) bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-// progressReporter returns a function that rewrites one line of a terminal
-// for every progress report, or nil when out is not a terminal: a script or a
-// log file must not receive progress lines.
-func progressReporter(out io.Writer, version string) update.DownloadProgressFunc {
+// downloadProgress redraws the one progress line of a terminal. It is nil
+// when the output is not a terminal: a script or a log file must not receive
+// progress lines.
+type downloadProgress struct {
+	out     io.Writer
+	version string
+	// shown tells whether a line was drawn, so that a download which fails
+	// before its first report does not leave an empty line behind.
+	shown bool
+}
+
+// newDownloadProgress returns the progress line of a terminal, or nil when
+// out is not a terminal.
+func newDownloadProgress(out io.Writer, version string) *downloadProgress {
 	if !upgradeIsTerminal(out) {
 		return nil
 	}
-	return func(p update.DownloadProgress) {
-		// The line is padded, so a shorter line does not leave the end of
-		// the previous one on the screen.
-		line := downloadLine(version, p.Downloaded, p.Total)
-		for len(line) < downloadLineWidth {
-			line += " "
-		}
-		_, _ = fmt.Fprint(out, "\r"+line)
+	return &downloadProgress{out: out, version: version}
+}
+
+// report draws the line for one progress report.
+func (p *downloadProgress) report(d update.DownloadProgress) {
+	// The line is padded, so a shorter line does not leave the end of the
+	// previous one on the screen.
+	line := downloadLine(p.version, d.Downloaded, d.Total)
+	for len(line) < downloadLineWidth {
+		line += " "
+	}
+	_, _ = fmt.Fprint(p.out, "\r"+line)
+	p.shown = true
+}
+
+// closeLine ends the progress line, but only when one was drawn.
+func (p *downloadProgress) closeLine() {
+	if p != nil && p.shown {
+		printOut(p.out, "\n")
 	}
 }
 
@@ -140,14 +161,16 @@ Only the local executable is replaced; the remote server is never upgraded.`,
 			// The archive lands next to the executable so the installer's
 			// replacement stays on one filesystem.
 			archive := executable + ".download"
-			report := progressReporter(out, metadata.Tag)
+			progress := newDownloadProgress(out, metadata.Tag)
+			var report update.DownloadProgressFunc
+			if progress != nil {
+				report = progress.report
+			}
 			actual, err := upgradeDownload(cmd.Context(), client.HTTP, archiveURL, archive, report)
 			// The last progress report is not the end of the download: the
 			// progress line is closed once the download has returned, whether
 			// it succeeded or not, so that nothing is printed on that line.
-			if report != nil {
-				printOut(out, "\n")
-			}
+			progress.closeLine()
 			if err != nil {
 				return err
 			}

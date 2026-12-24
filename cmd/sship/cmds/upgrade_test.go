@@ -279,9 +279,9 @@ func TestDownloadLine(t *testing.T) {
 	}
 }
 
-func TestProgressReporterOnlyForATerminal(t *testing.T) {
+func TestDownloadProgressOnlyForATerminal(t *testing.T) {
 	var buffer bytes.Buffer
-	if progressReporter(&buffer, "v1.5.1") != nil {
+	if newDownloadProgress(&buffer, "v1.5.1") != nil {
 		t.Fatal("a buffer is not a terminal, so no progress must be shown")
 	}
 	file, err := os.CreateTemp(t.TempDir(), "out")
@@ -289,7 +289,7 @@ func TestProgressReporterOnlyForATerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if progressReporter(file, "v1.5.1") != nil {
+	if newDownloadProgress(file, "v1.5.1") != nil {
 		t.Fatal("a regular file is not a terminal, so no progress must be shown")
 	}
 }
@@ -345,5 +345,59 @@ func TestUpgradeProgressLineEndsWithANewline(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// When the output is not a terminal, nothing is printed while the archive
+// downloads: a script or a log file must stay clean.
+func TestUpgradePrintsNothingDuringADownloadOutsideATerminal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binary is a shell script")
+	}
+	spy := stubUpgradeRoute(t)
+	releaseMetadata(t, "v1.3.1", upgradeTo, spy)
+	oldTerminal := upgradeIsTerminal
+	upgradeIsTerminal = func(io.Writer) bool { return false }
+	upgradeDownload = func(_ context.Context, _ *http.Client, _, destination string, report update.DownloadProgressFunc) (string, error) {
+		// Outside a terminal the command passes no report function.
+		if report != nil {
+			report(update.DownloadProgress{Downloaded: 1 << 20, Total: 2 << 20})
+		}
+		if err := os.WriteFile(destination, spy.archive, 0600); err != nil {
+			return "", err
+		}
+		return spy.hash, nil
+	}
+	t.Cleanup(func() { upgradeIsTerminal = oldTerminal })
+
+	out, err := runUpgrade(t, spy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "\r") || strings.Contains(out, "Downloading") {
+		t.Errorf("output %q shows the download although it is not a terminal", out)
+	}
+}
+
+// In a terminal, a download that fails before its first progress report
+// leaves no empty line behind.
+func TestUpgradePrintsNoEmptyLineForADownloadThatFailsAtOnce(t *testing.T) {
+	spy := stubUpgradeRoute(t)
+	releaseMetadata(t, "v1.3.1", upgradeTo, spy)
+	oldTerminal := upgradeIsTerminal
+	upgradeIsTerminal = func(io.Writer) bool { return true }
+	upgradeDownload = func(_ context.Context, _ *http.Client, _, _ string, _ update.DownloadProgressFunc) (string, error) {
+		return "", errors.New("download 404")
+	}
+	t.Cleanup(func() { upgradeIsTerminal = oldTerminal })
+
+	out, err := runUpgrade(t, spy)
+	if err == nil || !strings.Contains(err.Error(), "download 404") {
+		t.Fatalf("err = %v, want the download error", err)
+	}
+	// runUpgrade writes the error to the same buffer: the error line must be
+	// the only output, with no empty line before it.
+	if out != "Error: download 404\n" {
+		t.Errorf("output %q, want only the error for a download that failed at once", out)
 	}
 }
