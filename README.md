@@ -144,6 +144,10 @@ Upgraded v1.3.0+202612071530 to v1.3.1+202612081000
 - The target is the newest official stable release, or the release given by
   `--version vX.Y.Z`. Pre-releases are never selected.
 - `--dry-run` prints the upgrade plan and downloads nothing.
+- While the archive downloads, a terminal shows the progress on one line, for
+  example `Downloading v1.3.1: 42% (3.1 MB / 7.4 MB)`. When the output is
+  redirected to a file or read by a script, nothing is printed during the
+  download.
 - `upgrade` reads `release-metadata.json` from the release, downloads the
   archive for this OS/architecture and installs it only when its SHA-256
   matches the metadata. Metadata without a version or without the hash of the
@@ -513,10 +517,11 @@ For release validation on a real device, follow the
 ### Update the app
 
 On the **Settings** page, tap **Check for updates**. The app compares its
-version with the newest official stable release and reports "You are up to
-date" or opens an **Update available** dialog with the installed and target
-version. Tap **Download and install** to continue, or **Not now** to keep the
-current version.
+version with the newest official stable release and shows the result on the
+same row. When an update is available, the row's button reads **Download and
+install**. While the app downloads it, the row shows the progress, for
+example "Downloading… 42%", and a progress bar; the button then becomes
+**Install update**. A failed check or download can be repeated with **Retry**.
 
 The update is verified before Android sees it: the APK is downloaded into the
 app's private cache, its SHA-256 must match the release's

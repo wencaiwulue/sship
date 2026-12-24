@@ -136,6 +136,9 @@ Upgraded v1.3.0+202612071530 to v1.3.1+202612081000
 - 目标默认是最新的官方稳定版，也可以用 `--version vX.Y.Z` 指定；预发布版
   永远不会被选中。
 - `--dry-run` 只打印升级计划，不下载任何文件。
+- 下载压缩包期间，终端会在一行内显示进度，例如
+  `Downloading v1.3.1: 42% (3.1 MB / 7.4 MB)`。输出被重定向到文件或被脚本读取时，
+  下载期间不打印任何内容。
 - `upgrade` 读取该 release 的 `release-metadata.json`，下载对应
   操作系统/架构的压缩包，只有当其 SHA-256 与元数据一致时才会安装。缺少
   版本号、或缺少所需产物哈希的元数据被视为不完整，会被拒绝。
@@ -440,9 +443,10 @@ SSH 密码和导入的私钥保存在 App 私有存储中，而不是硬件支�
 ### 手动更新 App
 
 在 **Settings** 页面点击 **Check for updates**。App 会把自身版本与最新的
-官方稳定版比较：已是最新时提示 "You are up to date"，否则弹出
-**Update available** 对话框，显示当前版本与目标版本。点击
-**Download and install** 继续，或点击 **Not now** 保留当前版本。
+官方稳定版比较，并在同一行显示结果。有新版本时，该行的按钮变为
+**Download and install**。下载期间，这一行显示进度（例如 "Downloading… 42%"）
+和一条进度条；下载完成后按钮变为 **Install update**。检查或下载失败时，
+可以点击 **Retry** 重试。
 
 更新包在交给 Android 之前会先校验：APK 下载到 App 私有缓存，其 SHA-256
 必须与 release 的 `release-metadata.json` 一致，签名证书也必须与已安装的
