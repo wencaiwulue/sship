@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  App icon foreground: a tunnel seen from the inside, with a craft heading
-  for the light. The background is the navy of ic_launcher_background.
+  App icon foreground: a tunnel seen from the inside, with a round dot
+  travelling towards the light. The background is the navy of
+  ic_launcher_background.
 
   A launcher may cut the icon to any shape, so the drawing is kept inside
   the circle of 66 dp at the centre (the area every launcher shows). The
@@ -37,15 +38,9 @@
             android:strokeWidth="6"
             android:strokeLineCap="round"
             android:fillColor="#00000000" />
-        <!-- The craft: a shaft and a head, heading for the light. -->
+        <!-- The dot, on its way towards the light. -->
         <path
-            android:pathData="M28,54 L44,54"
-            android:strokeColor="#FFFFFF"
-            android:strokeWidth="6"
-            android:strokeLineCap="round"
-            android:fillColor="#00000000" />
-        <path
-            android:pathData="M42,46 L52,54 L42,62 Z"
+            android:pathData="M40,46 A8,8 0 1 1 40,62 A8,8 0 1 1 40,46 Z"
             android:fillColor="#FFFFFF" />
     </group>
 </vector>
