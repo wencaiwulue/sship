@@ -101,10 +101,18 @@ internal fun compatibilityWarning(serverVersion: String, compatibility: String):
 }
 
 /**
- * Shown when the tunnel is up but name resolution through the server fails.
+ * Log line for a tunnel that is up while name resolution through the server
+ * fails. The user is shown `connectivity_warning` in the phone's language.
  */
 internal const val CONNECTIVITY_WARNING =
     "Connected to the server, but name resolution through the tunnel fails"
+
+/**
+ * Log text for a denied VPN permission. The user is shown
+ * `vpn_consent_guidance` in the phone's language instead.
+ */
+private const val VPN_PERMISSION_DENIED_GUIDANCE =
+    "VPN permission denied — open Android Settings → Network → VPN and allow sship"
 
 /** What the service does with one connectivity report from the engine. */
 internal enum class ConnectivityAction { IGNORE, RECONNECT, WARN, RECOVERED }
@@ -250,11 +258,11 @@ class SshipVpnService : VpnService() {
                         // be stale or corrupt. Never let schema/JSON exceptions
                         // escape onto Android's main thread.
                         val reason = "Invalid profile data; edit and save the profile again"
-                        startAsForeground("Connection failed")
+                        startAsForeground(getString(R.string.status_failed))
                         scope.launch { failConnect(reason) }
                         return START_NOT_STICKY
                     }
-                    startAsForeground("Connecting… ${p.displayName}")
+                    startAsForeground(getString(R.string.notification_connecting, p.displayName))
                     scope.launch { replaceConnectCycle(p) }
                 } else {
                     startPersistedConnect()
@@ -279,7 +287,7 @@ class SshipVpnService : VpnService() {
      */
     private fun startPersistedConnect() {
         Mobile.addLog("app: system/always-on start; loading saved profile")
-        startAsForeground("Connecting…")
+        startAsForeground(getString(R.string.notification_connecting_no_profile))
         scope.launch {
             ProfilesStore.load(applicationContext)
             // load() selects the persisted current id and already falls back to
@@ -292,7 +300,7 @@ class SshipVpnService : VpnService() {
                 stopSelf()
                 return@launch
             }
-            notify("Connecting… ${p.displayName}")
+            notify(getString(R.string.notification_connecting, p.displayName))
             replaceConnectCycle(p)
         }
     }
@@ -322,7 +330,7 @@ class SshipVpnService : VpnService() {
             teardown()
             if (generation != connectGeneration) return@withLock
             VpnController.update(VpnState.Failed(reason))
-            notify("Failed: $reason")
+            notify(getString(R.string.notification_failed, reason))
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -420,10 +428,12 @@ class SshipVpnService : VpnService() {
         val reason = if (last == null || isRetriable(last)) {
             "reconnect failed after $MAX_ATTEMPTS attempts: ${last?.let { humanReason(it) } ?: "unknown error"}"
         } else {
-            humanReason(last)
+            // Technical text, except the VPN permission guidance, which the
+            // user reads in the phone's language.
+            displayReason(last)
         }
         VpnController.update(VpnState.Failed(reason))
-        notify("Failed: $reason")
+        notify(getString(R.string.notification_failed, reason))
     }
 
     /**
@@ -532,7 +542,7 @@ class SshipVpnService : VpnService() {
                 ),
             )
             Mobile.addLog("app: VPN connected")
-            notify("Connected · ${activeProfile.displayName}")
+            notify(getString(R.string.notification_connected, activeProfile.displayName))
             return null
         } catch (ce: CancellationException) {
             cleanupFailedCycle(eng, fd)
@@ -702,7 +712,11 @@ class SshipVpnService : VpnService() {
                 }
                 ConnectivityAction.WARN -> {
                     Mobile.addLog("app: $CONNECTIVITY_WARNING")
-                    VpnController.update(applyConnectivityWarning(VpnController.state.value, CONNECTIVITY_WARNING))
+                    VpnController.update(
+                        applyConnectivityWarning(
+                            VpnController.state.value, getString(R.string.connectivity_warning),
+                        ),
+                    )
                 }
                 ConnectivityAction.RECOVERED -> {
                     connectivityReconnected = false
@@ -763,7 +777,7 @@ class SshipVpnService : VpnService() {
                 "Profile changed while connecting; reconnect to use the latest settings"
             e is ProfileNotFoundException ->
                 "Profile was deleted while connecting; reconnect with another saved profile"
-            e is VpnPermissionDeniedException -> VPN_CONSENT_GUIDANCE
+            e is VpnPermissionDeniedException -> VPN_PERMISSION_DENIED_GUIDANCE
             isAuthFailure(msg) -> "Authentication failed — check the password or key"
             msg.contains("connect: connection refused", ignoreCase = true) ->
                 "Server unreachable — is sship server running?"
@@ -772,6 +786,18 @@ class SshipVpnService : VpnService() {
             else -> msg
         }
     }
+
+    /**
+     * The reason the user is shown for a failed connection. [humanReason]
+     * stays English for the log lines; the VPN permission guidance is the one
+     * reason that follows the phone's language.
+     */
+    internal fun displayReason(e: Exception): String =
+        if (e is VpnPermissionDeniedException) {
+            getString(R.string.vpn_consent_guidance)
+        } else {
+            humanReason(e)
+        }
 
     private fun isAuthFailure(msg: String): Boolean =
         msg.contains("unable to authenticate", ignoreCase = true) ||
@@ -860,14 +886,16 @@ class SshipVpnService : VpnService() {
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(null, "Disconnect", stopIntent).build())
+            .addAction(Notification.Action.Builder(null, getString(R.string.disconnect), stopIntent).build())
             .build()
     }
 
     private fun createChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "VPN status", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(
+                CHANNEL_ID, getString(R.string.notification_channel), NotificationManager.IMPORTANCE_LOW,
+            )
         )
     }
 

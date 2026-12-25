@@ -26,6 +26,11 @@
     <string name="status_connecting">Connecting…</string>
     <string name="status_reconnecting">Reconnecting</string>
     <string name="status_failed">Connection failed</string>
+    <string name="notification_channel">VPN status</string>
+    <string name="notification_connecting">Connecting… %1$s</string>
+    <string name="notification_connecting_no_profile">Connecting…</string>
+    <string name="notification_connected">Connected · %1$s</string>
+    <string name="notification_failed">Failed: %1$s</string>
     <string name="detail_profile">Profile: %1$s</string>
     <string name="detail_reconnect_attempt">Attempt %1$d</string>
     <string name="duration_minutes">%1$d min connected</string>
@@ -34,6 +39,8 @@
     <string name="disconnect">Disconnect</string>
     <string name="retry">Retry</string>
     <string name="no_profile_hint">Add a profile to connect.</string>
+    <string name="vpn_consent_guidance">VPN permission denied — open Android Settings → Network → VPN and allow sship</string>
+    <string name="connectivity_warning">Connected to the server, but name resolution through the tunnel fails</string>
     <string name="no_profile_action">Add profile</string>
     <string name="warning_version_title">Server version incompatible</string>
     <string name="warning_dns_title">Name resolution not working</string>

@@ -44,6 +44,20 @@ class StringResourcesTest {
     }
 
     @Test
+    fun `the vpn notification and its two messages are translated`() {
+        val english = strings(File(resDir, "values/strings.xml"))
+        val chinese = strings(File(resDir, "values-zh/strings.xml"))
+        val keys = listOf(
+            "notification_channel", "notification_connecting", "notification_connecting_no_profile",
+            "notification_connected", "notification_failed", "vpn_consent_guidance", "connectivity_warning",
+        )
+        for (key in keys) {
+            assertTrue("$key missing from the English file", key in english)
+            assertTrue("$key missing from the Chinese file", key in chinese)
+        }
+    }
+
+    @Test
     fun `placeholders match in both languages`() {
         val english = strings(File(resDir, "values/strings.xml"))
         val chinese = strings(File(resDir, "values-zh/strings.xml"))

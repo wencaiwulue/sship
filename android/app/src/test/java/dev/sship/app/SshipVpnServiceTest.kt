@@ -137,13 +137,15 @@ class SshipVpnServiceTest {
     @Test
     fun `connectivity warning is shown on the connected state only`() {
         val connected = VpnState.Connected(profileName = "work", since = 1L)
+        // The warning text comes from the string resources, so any text will do.
+        val warning = "names cannot be resolved"
         // The helper returns the base type; the warning lives on Connected.
-        val warned = applyConnectivityWarning(connected, CONNECTIVITY_WARNING) as VpnState.Connected
-        assertEquals(CONNECTIVITY_WARNING, warned.connectivityWarning)
+        val warned = applyConnectivityWarning(connected, warning) as VpnState.Connected
+        assertEquals(warning, warned.connectivityWarning)
         val cleared = applyConnectivityWarning(warned, null) as VpnState.Connected
         assertEquals(null, cleared.connectivityWarning)
         val disconnected: VpnState = VpnState.Disconnected
-        assertSame(disconnected, applyConnectivityWarning(disconnected, CONNECTIVITY_WARNING))
+        assertSame(disconnected, applyConnectivityWarning(disconnected, warning))
     }
 
     @Test

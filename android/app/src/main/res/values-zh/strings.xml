@@ -26,6 +26,11 @@
     <string name="status_connecting">正在连接…</string>
     <string name="status_reconnecting">正在重连</string>
     <string name="status_failed">连接失败</string>
+    <string name="notification_channel">VPN 状态</string>
+    <string name="notification_connecting">正在连接 %1$s…</string>
+    <string name="notification_connecting_no_profile">正在连接…</string>
+    <string name="notification_connected">已连接 · %1$s</string>
+    <string name="notification_failed">连接失败：%1$s</string>
     <string name="detail_profile">配置：%1$s</string>
     <string name="detail_reconnect_attempt">第 %1$d 次尝试</string>
     <string name="duration_minutes">已连接 %1$d 分钟</string>
@@ -34,6 +39,8 @@
     <string name="disconnect">断开连接</string>
     <string name="retry">重试</string>
     <string name="no_profile_hint">先添加一个配置，再连接。</string>
+    <string name="vpn_consent_guidance">未获得 VPN 权限——请在 Android 设置 → 网络 → VPN 中允许 sship</string>
+    <string name="connectivity_warning">已连接到服务器，但无法通过隧道解析域名</string>
     <string name="no_profile_action">添加配置</string>
     <string name="warning_version_title">服务器版本不兼容</string>
     <string name="warning_dns_title">无法解析域名</string>
